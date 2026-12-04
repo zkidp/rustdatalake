@@ -33,7 +33,8 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 
 ## 开发环境
 
-- 开发者本机是 Windows 11 + Docker Desktop（WSL2 后端）。CI 和云上基准在 Linux x86_64 上跑。代码和路径处理必须同时兼容 Windows 和 Linux。
+- 开发者本机是 Windows 11，Rust 工具链为 `x86_64-pc-windows-gnu`，**没有 Docker**。所有需要 Docker 的操作（`docker compose`、`cargo test -- --ignored`）都通过 `ssh rdl-dev` 在开发服务器上执行，并在报告里注明是在哪台机器上跑的。CI 和云上基准在 Linux x86_64 上跑。代码和路径处理必须同时兼容 Windows 和 Linux。
+- 某个依赖在 windows-gnu 上编译失败（常见于 aws-lc-rs 一类带 C 代码的 crate）时，不要为此更换依赖，可以改在 `rdl-dev` 上编译和测试，并在报告里说明。
 - 仓库已用 `.gitattributes` 统一 LF 换行（T01 建立）。
 
 ### 开发服务器 `rdl-dev`
