@@ -1,0 +1,134 @@
+# rustdatalake 开发规划
+
+整个开发拆成 6 个里程碑、17 张任务卡。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+
+## 里程碑与任务
+
+| 里程碑 | 任务 | 前置 | 谁来做 | 产出 |
+| --- | --- | --- | --- | --- |
+| **M0 骨架与调研** | T01 仓库骨架 | — | 代理 | Cargo workspace、CI、许可证 |
+|  | T02 调研与版本冻结 | — | 代理（需联网） | `versions.lock`、`docs/research.md` |
+| **M1 基础栈** | T03 基础 compose | T01、T02 | 代理 | `deploy/compose.yaml`（RustFS、PG、Lakekeeper） |
+|  | T04 `rdl init` | T03 | 代理 | `rdl-init` crate，幂等初始化 |
+|  | T05 `rdl up/down/status` | T04 | 代理 | CLI 编排、`.env` 生成 |
+| **M2 批查询** | T06 `rdl sql` | T04 | 代理 | `rdl-sql` crate |
+|  | T07 加载器与 `seed tpch-sf1` | T04 | 代理 | `rdl-loader` crate |
+|  | T08 TPC-H 正确性套件 | T06、T07 | 代理 | 22 条查询加参考答案比对 |
+| **M3 流写入** | T09 RisingWave profile | T05 | 代理 | profile `risingwave`、`demo.orders_rw` |
+|  | T10 Arroyo profile | T05 | 代理 | profile `arroyo`、`demo.orders_arroyo` |
+| **M4 合并与端到端** | T11 iceberg-compaction | T09 或 T10 | 代理 | profile `compaction`、`rdl compact` |
+|  | T12 端到端与 CI | T08、T09、T10、T11 | 代理 | `rdl up` 全流程、CI 冒烟测试、README |
+| **M5 基准（本机）** | T13 基线栈 J 和 M | T02、T07 | 代理 | `bench/stacks/` |
+|  | T14 基准框架 | T08、T13 | 代理 | `rdl-bench` crate、`rdl bench` |
+|  | T15 本机阶段试跑 | T12、T14 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
+| **M6 基准（云上）与发布** | T16 AWS 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/aws/` |
+|  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
+
+## 依赖与并行
+
+```mermaid
+graph LR
+  T01 --> T03
+  T02 --> T03
+  T03 --> T04 --> T05
+  T04 --> T06
+  T04 --> T07
+  T06 --> T08
+  T07 --> T08
+  T05 --> T09
+  T05 --> T10
+  T09 --> T11
+  T10 -.或.-> T11
+  T08 --> T12
+  T09 --> T12
+  T10 --> T12
+  T11 --> T12
+  T02 --> T13
+  T07 --> T13
+  T08 --> T14
+  T13 --> T14
+  T12 --> T15
+  T14 --> T15
+  T14 --> T16
+  T15 --> T17
+  T16 --> T17
+```
+
+可以同时分给不同代理的几组（每组内的任务互不修改对方的文件）：
+
+1. T01 和 T02。
+2. T06 和 T07，都在 T04 之后。
+3. T09、T10 和 T13，在 T05 和 T07 之后。
+4. T14 和 T11。
+
+## 闸门
+
+| 闸门 | 位置 | 通过条件 | 不通过时 |
+| --- | --- | --- | --- |
+| G0 | T02 完成后 | 调研问题都有明确的"是/否"和证据；没有发现已有同等的对比基准 | 发现已有同等基准：停止开发，重新评估项目定位；Arroyo 不支持 Iceberg REST：T10 推迟到 v1.1 |
+| G1 | T08 完成后 | SF1 上 22 条查询全部与参考答案一致 | 列出失败的查询，评估是否需要向上游提 issue；不改写查询 |
+| G2 | T12 完成后 | CI 在干净的 runner 上通过，`rdl up` 到"就绪"不超过 5 分钟 | 定位最慢的步骤，单独开任务处理 |
+| G3 | T15 完成后 | 本机阶段三套栈全部跑完，没有 FAIL 和 MISMATCH | 不开云实例，先修问题 |
+| G4 | T16 执行中 | AWS 累计费用低于 20 美元 | 立即终止实例，汇报 |
+
+## 派发方式
+
+1. 打开本仓库根目录，对代理说：
+   > 读 AGENTS.md、docs/DESIGN.md、docs/PLAN.md，然后完成 docs/tasks/T04-rdl-init.md。完成后按报告模板写报告。
+
+   Codex 会自动读取根目录的 `AGENTS.md`。Antigravity 也请让它先读 `AGENTS.md`，因为它是否会自动加载这个文件取决于版本。
+2. 一张卡对应一个分支和一个 PR。合并前看报告里的"验收结果"和"与设计不一致之处"两栏。
+3. 进度记录在下表；每合并一张卡就更新一行。
+
+## 进度
+
+| 任务 | 状态 | 分支 / PR | 报告 |
+| --- | --- | --- | --- |
+| T01 | 未开始 |  |  |
+| T02 | 未开始 |  |  |
+| T03 | 未开始 |  |  |
+| T04 | 未开始 |  |  |
+| T05 | 未开始 |  |  |
+| T06 | 未开始 |  |  |
+| T07 | 未开始 |  |  |
+| T08 | 未开始 |  |  |
+| T09 | 未开始 |  |  |
+| T10 | 未开始 |  |  |
+| T11 | 未开始 |  |  |
+| T12 | 未开始 |  |  |
+| T13 | 未开始 |  |  |
+| T14 | 未开始 |  |  |
+| T15 | 未开始 |  |  |
+| T16 | 未开始 |  |  |
+| T17 | 未开始 |  |  |
+
+## 目标仓库结构
+
+```
+rustdatalake/
+├── AGENTS.md
+├── Cargo.toml                # workspace
+├── rust-toolchain.toml
+├── versions.lock             # 镜像 digest 与关键 crate 版本（T02）
+├── crates/
+│   ├── rdl-cli/              # 二进制 rustdatalake 与 rdl
+│   ├── rdl-common/           # 配置、.env、HTTP/S3 客户端、错误类型
+│   ├── rdl-init/             # 幂等初始化
+│   ├── rdl-sql/              # DataFusion + iceberg-rust
+│   ├── rdl-loader/           # 数据生成与 Iceberg 写入
+│   └── rdl-bench/            # 基准框架
+├── deploy/
+│   ├── compose.yaml          # 常驻服务
+│   ├── compose.risingwave.yaml
+│   ├── compose.arroyo.yaml
+│   ├── compose.compaction.yaml
+│   └── aws/                  # 云上基准脚本（T16）
+├── bench/
+│   ├── stacks/{j,m}/         # 基线栈
+│   └── queries/tpch/         # 22 条查询与参考答案
+├── results/                  # 基准结果（T15、T17）
+└── docs/
+    ├── DESIGN.md  PLAN.md  research.md
+    ├── tasks/                # 任务卡
+    └── reports/              # 每张卡完成后的报告
+```

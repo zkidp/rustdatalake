@@ -1,0 +1,47 @@
+# AGENTS.md — rustdatalake 开发代理须知
+
+本文件写给执行开发的编码代理（Codex、Antigravity 等）。开工前完整读完本文件、`docs/DESIGN.md`、`docs/PLAN.md`，以及分配给你的那一张任务卡 `docs/tasks/Txx-*.md`。
+
+## 项目一句话
+
+rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储）+ Lakekeeper（Iceberg REST Catalog）+ DataFusion（批查询）+ RisingWave / Arroyo（流写入）+ iceberg-compaction（小文件合并），由一个 Rust CLI `rustdatalake`（别名 `rdl`）一条命令拉起、初始化、灌数、查询、跑基准。许可证 Apache-2.0。
+
+## 工作方式
+
+1. **一次只做一张任务卡。** 只改任务卡"范围"里列出的文件和目录；需要越界时先停下，在报告里说明。
+2. **先看依赖。** 任务卡的"前置任务"没有完成（仓库里没有它的产出）就不要开工，直接报告。
+3. **一个任务一个分支一个 PR。** 分支名 `task/Txx-<短名>`；提交信息用英文祈使句，例如 `T04: add idempotent warehouse bootstrap`。
+4. **验收命令必须真的跑过。** 任务卡"验收"里的每条命令都要执行，把输出摘要贴进报告。跑不了的（例如没有 Docker）要明说"未验证"，不能写"应该能过"。
+5. **遇到停止条件就停。** 任务卡里的"停止规则"优先于"把任务做完"。不要用以下方式绕过问题：
+   - 把 RustFS 换成 MinIO、把 Lakekeeper 换成别的 catalog、把 DataFusion 换成 DuckDB/Spark（基准对照栈 `bench/stacks/` 里按设计使用的 MinIO、HMS、Spark 除外）；
+   - 给失败的步骤加重试来掩盖失败；
+   - 改写 TPC-H 查询文本让它能跑；
+   - 降低任务卡里写明的通过标准。
+6. **完成后按 `docs/tasks/_REPORT_TEMPLATE.md` 写报告**，放在 PR 描述里，同时保存为 `docs/reports/Txx.md`。
+
+## 代码约定
+
+- Rust edition 2024，工具链版本见 `rust-toolchain.toml`（T01 建立）。
+- Cargo workspace，crate 都放在 `crates/` 下，命名 `rdl-*`；二进制名 `rustdatalake`，同时生成别名二进制 `rdl`（同一个 `main`）。
+- 错误处理：库 crate 用 `thiserror`，二进制用 `anyhow`；非测试代码禁止 `unwrap()` / `expect()`（启动期常量除外，需注释原因）。
+- 日志用 `tracing`；面向用户的输出走 CLI 层，不在库里 `println!`。
+- 异步运行时统一 `tokio`。
+- 依赖版本以 `versions.lock`（T02 产出）为准；新增依赖要在报告里说明理由。
+- 每次提交前：`cargo fmt --all`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
+- 需要 Docker 的集成测试放在 `tests/` 下，并标 `#[ignore]`，用 `cargo test -- --ignored` 运行；CI 中单独一个 job 跑。
+- 项目自身代码全部用 Rust。不要新增 Python / Node / Go 脚本；compose 和 YAML 配置除外。shell 脚本只允许出现在 `deploy/aws/`（云上基准的开机脚本）。
+
+## 开发环境
+
+- 开发者本机是 Windows 11 + Docker Desktop（WSL2 后端）。CI 和云上基准在 Linux x86_64 上跑。代码和路径处理必须同时兼容 Windows 和 Linux。
+- 仓库已用 `.gitattributes` 统一 LF 换行（T01 建立）。
+
+## 安全与费用
+
+- 不要把任何密钥、口令、`.env` 提交进仓库；默认凭据由 `rdl up` 首次运行时随机生成。
+- **不要自行创建任何云资源，也不要花钱。** 云上基准（T16）的脚本由代理编写，由开发者本人执行；预算上限 20 美元。
+- 不要关闭或绕过 CI 检查。
+
+## 遇到设计没覆盖的情况
+
+选最保守、最容易回滚的做法，并在报告"与设计不一致之处"里写明。涉及组件替换、通过标准变化、费用的事项一律先停下询问。
