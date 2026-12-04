@@ -10,3 +10,9 @@ A zero-JVM lakehouse in a box: one command brings up RustFS, Lakekeeper, DataFus
 - Design / 设计：[docs/DESIGN.md](docs/DESIGN.md)
 - Agent guide / 代理须知：[AGENTS.md](AGENTS.md)
 - License / 许可证：Apache-2.0
+
+## 构建
+
+```sh
+cargo build --workspace
+```

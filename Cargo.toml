@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rdl-cli",
+    "crates/rdl-common",
+    "crates/rdl-init",
+    "crates/rdl-sql",
+    "crates/rdl-loader",
+    "crates/rdl-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }

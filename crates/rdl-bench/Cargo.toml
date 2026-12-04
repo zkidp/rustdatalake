@@ -1,0 +1,5 @@
+[package]
+name = "rdl-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
