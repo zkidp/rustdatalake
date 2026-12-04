@@ -11,14 +11,20 @@
 
 ## 步骤（开发者执行）
 
-```powershell
+在开发服务器 `rdl-dev` 上运行。它是 Linux 加 cgroup v2，采样准确，详见 AGENTS.md。
+
+```sh
+ssh rdl-dev
+cd ~/work/rustdatalake && git pull
 rdl down --volumes --yes
 rdl bench all --profile local
 ```
 
+`rdl-dev` 只有 4 核、15 GB 内存，所以 local profile 的资源限额默认设为 4 核、12 GB（见 T14）。
+
 ## 代理的工作
 
-1. 运行前检查：Docker Desktop 分配的内存至少为 16 GB，磁盘剩余空间至少 50 GB，并关闭其他占用资源的程序（写成检查清单交给开发者）。
+1. 运行前检查：`rdl-dev` 上可用内存至少 13 GB，磁盘剩余空间至少 50 GB，没有其他容器在运行。把这些写成检查清单交给开发者。
 2. 运行后分析 `summary.csv` 和 `queries.csv`：
    - 是否有 FAIL 或 MISMATCH；
    - 同一查询 5 轮热查询之间的离散度（最大值除以最小值），超过 1.5 的标出来；

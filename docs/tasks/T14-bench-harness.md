@@ -10,7 +10,7 @@
 
 ## 要求
 
-1. **profile 文件**：内容包括规模列表（local 为 `[1]`，cloud 为 `[1, 10]`）、热查询轮数（5）、每条查询的超时（600 秒）、cgroup 限额（CPU 核数、内存），以及随机种子。
+1. **profile 文件**：内容包括规模列表（local 为 `[1]`，cloud 为 `[1, 10]`）、热查询轮数（5）、每条查询的超时（600 秒）、cgroup 限额（CPU 核数、内存），以及随机种子。local profile 的限额默认 4 核、12 GB，以适配开发服务器 `rdl-dev`；cloud profile 的限额默认 8 核、28 GB。
 2. **执行流程**（对每个规模、每套栈）：
    1. 用 `docker compose down -v` 清场；
    2. 记录开始时间，然后执行 `compose up`；

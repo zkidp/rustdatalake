@@ -36,6 +36,17 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 开发者本机是 Windows 11 + Docker Desktop（WSL2 后端）。CI 和云上基准在 Linux x86_64 上跑。代码和路径处理必须同时兼容 Windows 和 Linux。
 - 仓库已用 `.gitattributes` 统一 LF 换行（T01 建立）。
 
+### 开发服务器 `rdl-dev`
+
+- 一台 Linux 开发服务器，用 SSH 别名访问：局域网内用 `ssh rdl-dev`，通过 Tailscale 用 `ssh rdl-dev-ts`。别名和密钥配置在开发者本机的 `~/.ssh/config` 里，使用密钥登录，不需要密码。
+- 规格：Ubuntu 22.04、4 核、15 GB 内存、根分区剩余约 60 GB、Docker 29 + Compose v2、cgroup v2，账号已加入 `docker` 组。
+- 用途：
+  - 跑需要 Docker 的集成测试（`cargo test -- --ignored`）；
+  - 跑 T15 本机阶段基准。这台机器能直接读 cgroup，采样比 Windows 上的 Docker Desktop 准。
+- 工作目录放在 `~/work/rustdatalake`。同步代码用 `git clone` 或 `git pull`，不要用 scp 覆盖。
+- 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
+- **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
+
 ## 安全与费用
 
 - 不要把任何密钥、口令、`.env` 提交进仓库；默认凭据由 `rdl up` 首次运行时随机生成。
