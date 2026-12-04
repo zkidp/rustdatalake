@@ -1,0 +1,17 @@
+[package]
+name = "rdl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+
+[[bin]]
+name = "rustdatalake"
+path = "src/main.rs"
+
+[[bin]]
+name = "rdl"
+path = "src/main.rs"
