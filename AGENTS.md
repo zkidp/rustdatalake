@@ -40,7 +40,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 ### 开发服务器 `rdl-dev`
 
 - 一台 Linux 开发服务器，用 SSH 别名访问：局域网内用 `ssh rdl-dev`，通过 Tailscale 用 `ssh rdl-dev-ts`。别名和密钥配置在开发者本机的 `~/.ssh/config` 里，使用密钥登录，不需要密码。
-- 规格：Ubuntu 22.04、4 核、15 GB 内存、根分区剩余约 60 GB、Docker 29 + Compose v2、cgroup v2，账号已加入 `docker` 组。
+- 规格：Ubuntu 22.04、4 核、15 GB 内存、根分区共约 200 GB，多个任务共用，空间紧张、Docker 29 + Compose v2、cgroup v2，账号已加入 `docker` 组。
 - 用途：
   - 跑需要 Docker 的集成测试（`cargo test -- --ignored`）；
   - 跑 T15 本机阶段基准。这台机器能直接读 cgroup，采样比 Windows 上的 Docker Desktop 准。
@@ -50,6 +50,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   ssh rdl-dev 'cd ~/work/rustdatalake-Txx && flock /tmp/rdl-docker.lock -c "cargo test -- --ignored; docker compose -f deploy/compose.yaml down -v"'
   ```
   锁里的最后一步必须是清理，保证释放锁时不留下任何容器或数据卷。不要在锁外启动 compose。
+- **磁盘占用：** 每个任务目录的 `target` 可达 10–20 GB。在 `rdl-dev` 上编译时一律设 `CARGO_PROFILE_DEV_DEBUG=0`（release 构建不受影响）。动手编译前先看 `df -h ~`，剩余不足 25 GB 时停下上报，不要删别人的目录。任务的 PR 合并后，删掉自己目录下的 `target`。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
