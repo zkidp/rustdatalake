@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dirs = "7.0.0"
+rdl-bench = { path = "../rdl-bench" }
 rdl-common = { path = "../rdl-common" }
 rdl-init = { path = "../rdl-init" }
 rdl-loader = { path = "../rdl-loader" }
@@ -19,7 +20,6 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread"] }
 
 [dev-dependencies]
 iceberg = "=0.11.0"
-rdl-bench = { path = "../rdl-bench" }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["io-util", "process", "time"] }

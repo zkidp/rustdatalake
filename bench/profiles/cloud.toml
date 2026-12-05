@@ -1,0 +1,66 @@
+# Cloud benchmark profile (AWS m7i.2xlarge: 8 vCPU, 32 GB RAM host -> 8 vCPU / 28 GiB stack budget).
+# All three stacks (R, M, J) share identical total CPU and memory budgets, split symmetrically
+# across object storage, catalog, metadata DB, and query engine.
+
+name = "cloud"
+scales = [1, 10]
+warm_rounds = 5
+query_timeout_secs = 600
+idle_wait_secs = 300
+sample_interval_ms = 1000
+seed = 20261206
+
+[limits]
+cpus = 8.0
+memory_gb = 28
+
+# Stack R (RustFS + Lakekeeper + Postgres + DataFusion): sum = 8.0 CPUs, 28672 MiB (28 GiB)
+[limits.stacks.r.rustfs]
+cpus = 1.25
+memory_mb = 4096
+
+[limits.stacks.r.lakekeeper]
+cpus = 0.75
+memory_mb = 3072
+
+[limits.stacks.r.postgres]
+cpus = 0.50
+memory_mb = 1024
+
+[limits.stacks.r.datafusion]
+cpus = 5.50
+memory_mb = 20480
+
+# Stack M (MinIO + Lakekeeper + Postgres + DataFusion): sum = 8.0 CPUs, 28672 MiB (28 GiB)
+[limits.stacks.m.minio]
+cpus = 1.25
+memory_mb = 4096
+
+[limits.stacks.m.lakekeeper]
+cpus = 0.75
+memory_mb = 3072
+
+[limits.stacks.m.postgres]
+cpus = 0.50
+memory_mb = 1024
+
+[limits.stacks.m.datafusion]
+cpus = 5.50
+memory_mb = 20480
+
+# Stack J (MinIO + Hive Metastore + Postgres + Spark): sum = 8.0 CPUs, 28672 MiB (28 GiB)
+[limits.stacks.j.minio]
+cpus = 1.25
+memory_mb = 4096
+
+[limits.stacks.j.hive-metastore]
+cpus = 0.75
+memory_mb = 3072
+
+[limits.stacks.j.postgres]
+cpus = 0.50
+memory_mb = 1024
+
+[limits.stacks.j.spark]
+cpus = 5.50
+memory_mb = 20480
