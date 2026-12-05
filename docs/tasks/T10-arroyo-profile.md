@@ -2,7 +2,7 @@
 
 - **里程碑：** M3
 - **前置任务：** T05；还要求 G0 关于 Arroyo 的结论为"支持"
-- **范围：** `deploy/compose.arroyo.yaml`、`deploy/sql/arroyo/*.sql`、`crates/rdl-init` 中新增的 Arroyo 步骤、`tests/it_stream_arroyo.rs`。
+- **范围：** `deploy/compose.arroyo.yaml`、`deploy/sql/arroyo/*.sql`、`crates/rdl-init` 中新增的 Arroyo 步骤、`crates/rdl-cli/tests/it_stream_arroyo.rs`。
 
 ## 目标
 

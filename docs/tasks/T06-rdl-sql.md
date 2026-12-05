@@ -19,7 +19,7 @@
 
 ## 验收
 
-- 在 T04 环境中，先用临时的测试代码通过 iceberg-rust 建一张小表并写入 3 行（这段测试代码放在 `tests/`），再执行 `rdl sql -e "select count(*) from demo.t"`，输出 3。
+- 在 T04 环境中，先用临时的测试代码通过 iceberg-rust 建一张小表并写入 3 行（这段测试代码放在 `crates/rdl-cli/tests/`），再执行 `rdl sql -e "select count(*) from demo.t"`，输出 3。
 - 交互模式可以手动验证：`\d` 能列出这张表。
 - 单元测试覆盖元命令解析和输出格式切换。
 

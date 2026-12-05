@@ -2,7 +2,7 @@
 
 - **里程碑：** M4
 - **前置任务：** T08、T09、T10（推迟时可跳过）、T11
-- **范围：** `crates/rdl-init` 中的冒烟检查步骤、`.github/workflows/`、`README.md`、`tests/it_e2e.rs`。
+- **范围：** `crates/rdl-init` 中的冒烟检查步骤、`.github/workflows/`、`README.md`、`crates/rdl-cli/tests/it_e2e.rs`。
 
 ## 目标
 

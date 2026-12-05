@@ -2,7 +2,7 @@
 
 - **里程碑：** M4
 - **前置任务：** T09 或 T10 至少完成一个
-- **范围：** `deploy/compose.compaction.yaml`、`crates/rdl-cli` 中的 `compact` 子命令（如有需要，可新建 `crates/rdl-compact`）、`tests/it_compaction.rs`。
+- **范围：** `deploy/compose.compaction.yaml`、`crates/rdl-cli` 中的 `compact` 子命令（如有需要，可新建 `crates/rdl-compact`）、`crates/rdl-cli/tests/it_compaction.rs`。
 
 ## 目标
 

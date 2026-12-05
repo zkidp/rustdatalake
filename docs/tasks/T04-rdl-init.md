@@ -2,7 +2,7 @@
 
 - **里程碑：** M1
 - **前置任务：** T03
-- **范围：** `crates/rdl-common`（配置、HTTP 客户端、S3 客户端）、`crates/rdl-init`、`crates/rdl-cli` 里 `init` 子命令的接线、`tests/it_init.rs`。
+- **范围：** `crates/rdl-common`（配置、HTTP 客户端、S3 客户端）、`crates/rdl-init`、`crates/rdl-cli` 里 `init` 子命令的接线、`crates/rdl-cli/tests/it_init.rs`。
 
 ## 目标
 

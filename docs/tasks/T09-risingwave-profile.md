@@ -2,7 +2,7 @@
 
 - **里程碑：** M3
 - **前置任务：** T05
-- **范围：** `deploy/compose.risingwave.yaml`、`deploy/sql/risingwave/*.sql`、`crates/rdl-init` 中新增的流初始化步骤、`tests/it_stream_rw.rs`。
+- **范围：** `deploy/compose.risingwave.yaml`、`deploy/sql/risingwave/*.sql`、`crates/rdl-init` 中新增的流初始化步骤、`crates/rdl-cli/tests/it_stream_rw.rs`。
 
 ## 目标
 

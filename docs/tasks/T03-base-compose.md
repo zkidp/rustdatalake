@@ -2,7 +2,7 @@
 
 - **里程碑：** M1
 - **前置任务：** T01、T02
-- **范围：** `deploy/compose.yaml`、`deploy/.env.example`、`tests/it_compose.rs`（集成测试）。
+- **范围：** `deploy/compose.yaml`、`deploy/.env.example`、`crates/rdl-cli/tests/it_compose.rs`（集成测试）。
 
 ## 目标
 

@@ -2,7 +2,7 @@
 
 - **里程碑：** M2
 - **前置任务：** T06、T07
-- **范围：** `bench/queries/tpch/`（22 个 `.sql` 文件与参考答案）、`crates/rdl-bench` 中的结果比对模块、`tests/it_tpch.rs`。
+- **范围：** `bench/queries/tpch/`（22 个 `.sql` 文件与参考答案）、`crates/rdl-bench` 中的结果比对模块、`crates/rdl-cli/tests/it_tpch.rs`。
 
 ## 目标
 
