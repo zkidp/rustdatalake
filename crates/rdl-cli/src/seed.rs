@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use rdl_common::Config;
@@ -25,8 +27,21 @@ pub(crate) struct SeedArgs {
     replace: bool,
 }
 
+impl SeedArgs {
+    pub(crate) fn for_dataset(dataset: Dataset) -> Self {
+        Self {
+            dataset,
+            scale: Scale::Sf1,
+            namespace: None,
+            target_file_size: rdl_loader::DEFAULT_TARGET_FILE_SIZE,
+            compression: Codec::Zstd,
+            replace: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
-enum Dataset {
+pub(crate) enum Dataset {
     #[value(name = "tpch-sf1")]
     TpchSf1,
 }
@@ -54,12 +69,11 @@ fn target_bytes(input: &str) -> Result<usize, String> {
         .ok_or_else(|| "specify a positive size in bytes or MB/MiB".to_owned())
 }
 
-#[tokio::main(flavor = "current_thread")]
-pub(crate) async fn run(args: SeedArgs) -> Result<()> {
+pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
     match args.dataset {
         Dataset::TpchSf1 => {}
     }
-    let config = Config::from_env().context("read lakehouse configuration")?;
+    let config = Config::from_project(root).context("read lakehouse configuration")?;
     let namespace = args.namespace.as_deref().unwrap_or(&config.namespace);
     let options = WriteOptions {
         target_file_size_bytes: args.target_file_size,

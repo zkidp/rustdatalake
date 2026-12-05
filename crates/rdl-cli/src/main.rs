@@ -29,8 +29,8 @@ enum Command {
         stream: Option<Stream>,
         #[arg(long)]
         compaction: bool,
-        #[arg(long)]
-        seed: Option<String>,
+        #[arg(long, value_enum)]
+        seed: Option<seed::Dataset>,
         /// Maximum health wait per service, in seconds.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
@@ -135,6 +135,11 @@ async fn run_init_cmd(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
 }
 
 #[tokio::main(flavor = "current_thread")]
+async fn run_seed_cmd(root: &std::path::Path, args: seed::SeedArgs) -> anyhow::Result<()> {
+    seed::run(root, args).await
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn run_lifecycle_cmd(root: &std::path::Path, command: Command) -> anyhow::Result<()> {
     lifecycle::run(root, command).await
 }
@@ -150,14 +155,14 @@ fn main() -> ExitCode {
     };
     match cli.command {
         Command::Init { timeout_secs } => run_init_cmd(&root, timeout_secs),
-        Command::Seed(args) => match seed::run(args) {
+        Command::Seed(args) => match run_seed_cmd(&root, args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error:#}");
                 ExitCode::FAILURE
             }
         },
-        Command::Sql(args) => match sql::run(args) {
+        Command::Sql(args) => match sql::run(&root, args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error:#}");
@@ -167,7 +172,7 @@ fn main() -> ExitCode {
         command => match run_lifecycle_cmd(&root, command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("error: {error}");
+                eprintln!("error: {error:#}");
                 ExitCode::from(2)
             }
         },
@@ -202,5 +207,7 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["rdl", "up", "--stream", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "tpch-sf1"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "unknown"]).is_err());
     }
 }

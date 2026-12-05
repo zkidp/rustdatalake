@@ -123,9 +123,6 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             timeout,
         } => {
             let (files, profiles) = up_files(root, stream, compaction)?;
-            if seed.is_some() {
-                bail!("seed: not implemented (requires T07 rdl-loader)");
-            }
             check_docker()?;
             let started = Instant::now();
             let versions = VersionsLock::read(root)?;
@@ -145,6 +142,9 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                 run_init(root, timeout).await == ExitCode::SUCCESS,
                 "initialization failed"
             );
+            if let Some(dataset) = seed {
+                crate::seed::run(root, crate::seed::SeedArgs::for_dataset(dataset)).await?;
+            }
             endpoints(&Config::from_project(root)?);
             println!("Ready in {:.1}s", started.elapsed().as_secs_f64());
         }
