@@ -1,0 +1,33 @@
+# rustdatalake 版本冻结清单（T02 产出，2026-12-05 核验）
+# 所有容器镜像固定到多架构 manifest list digest（linux/amd64 + linux/arm64）。
+# 升级请单独开 PR，并同步更新 docs/research.md 中的兼容性说明。
+
+[images]
+rustfs = "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c" # RustFS 1.0.7
+lakekeeper = "quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec" # Lakekeeper v0.15.1
+postgres = "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a" # PostgreSQL 16.16
+risingwave = "risingwavelabs/risingwave:v3.1.2@sha256:7efe24b9006baf4b40cd9623557ebc1c344d3740b81f0b16dac7605aed082d38" # RisingWave v3.1.2
+arroyo = "ghcr.io/arroyosystems/arroyo:0.16.0@sha256:e107387dd7520e199bde3c404c407a242512140b49104f02afb82ff0dcff353f" # Arroyo v0.16.0
+# 基线栈（Stack J / Stack M）
+# 说明：上游 minio/minio（Docker Hub 404）与 quay.io/minio/minio（401）已停止公开分发预构建镜像，
+# 此处改用 Chainguard 公开构建的上游 MinIO 镜像（内含原生 MinIO 二进制）。
+minio = "cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7" # MinIO RELEASE.2026-11-23T00-10-37Z (Chainguard build)
+hive_metastore = "apache/hive:standalone-metastore-4.2.1@sha256:f11de992645702a028bf514e3d23400162fff65e7480dad9722b9ef78cdc6142" # Apache Hive Standalone Metastore 4.2.1
+spark = "apache/spark:3.5.10-scala2.12-java17-ubuntu@sha256:41da384441fd153220c33f6a73f95a7b44ae0a2ecf188d57cf265eec465b9dd8" # Apache Spark 3.5.10 (Scala 2.12, Java 17)
+
+[crates]
+iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)
+iceberg-catalog-rest = "0.11.0" # apache/iceberg-rust v0.11.0
+iceberg-datafusion = "0.11.0" # apache/iceberg-rust v0.11.0 (依赖 datafusion ^54)
+iceberg-storage-opendal = "0.11.0" # apache/iceberg-rust v0.11.0 (S3 FileIO 实现，0.11.0 独立成 crate)
+datafusion = "54.2.0" # apache/datafusion 54.2.0（与 iceberg-datafusion 0.11.0 兼容的 54.x 最新版）
+tpchgen = "4.0.0" # datafusion-contrib/tpcgen-rs v4.0.0（零依赖核心生成器；不直接引入 tpchgen-arrow 4.0.0 以避开 arrow 59/60 与 arrow 58.4 冲突）
+
+[git_crates]
+# nimtable/iceberg-compaction 尚未发布到 crates.io，仅支持 git 依赖；且其依赖 risingwavelabs/iceberg-rust fork 与 nightly 工具链（见 docs/research.md Q8）。
+iceberg-compaction-core = { git = "https://github.com/nimtable/iceberg-compaction.git", rev = "65998fee970e1f4745c32655f39818bae9b8ceb5" } # nimtable/iceberg-compaction main (2026-11-09)
+
+[maven]
+# 基线栈 J（T13）Spark 3.5 + Iceberg 官方维护组合
+iceberg-spark-runtime = "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.12.0" # Apache Iceberg 1.12.0 for Spark 3.5 / Scala 2.12
+iceberg-aws-bundle = "org.apache.iceberg:iceberg-aws-bundle:1.12.0" # Apache Iceberg 1.12.0 AWS S3FileIO bundle
