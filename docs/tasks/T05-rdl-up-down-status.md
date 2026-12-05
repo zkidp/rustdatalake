@@ -18,6 +18,8 @@
    - Unix 上把文件权限设为 0600。
    - T03 的 `it_compose` 测试改为复用这里的解析器和凭据生成，不再依赖外部的 `openssl` 命令。
 2. **定位项目目录：** 从当前目录向上查找 `deploy/compose.yaml`；也可以通过 `--project-dir` 指定。
+   - T04 的 `Config::from_env()` 目前读取的是相对**当前目录**的 `deploy/.env`。T05 要给 `rdl-common` 加一个 `Config::from_project(root)`，让所有子命令都用定位到的项目根来读配置，这样在子目录里执行 `rdl init` 也能找到 `.env`。`RDL_ENV_FILE` 覆盖机制保持不变。
+   - T04 的健康等待超时固定为 120 秒。T05 在 `up` 和 `init` 上加 `--timeout <秒>` 参数，默认仍为 120 秒。
 3. **`rdl up` 的参数：**
    - `--stream risingwave|arroyo|both`：额外加载对应的 compose 文件，这些文件由 T09 和 T10 提供。文件不存在时给出清楚的报错。
    - `--compaction`：加载 `compose.compaction.yaml`，由 T11 提供。
