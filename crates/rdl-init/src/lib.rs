@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use rdl_common::Config;
+use rdl_common::{Config, s3_error_code};
 use reqwest::Url;
 use thiserror::Error;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
@@ -33,8 +33,9 @@ pub enum InitError {
         service: &'static str,
         timeout: Duration,
     },
-    #[error("cannot create S3 bucket {bucket}: {reason}")]
+    #[error("cannot {operation} S3 bucket {bucket}: {reason}")]
     Bucket {
+        operation: &'static str,
         bucket: &'static str,
         reason: String,
     },
@@ -65,6 +66,21 @@ pub async fn step_buckets(config: &Config) -> Result<StepOutcome> {
     let s3 = config.s3();
     let mut created = false;
     for bucket in ["lake", "stream-state"] {
+        // RustFS can return 200 for a repeated CreateBucket in us-east-1.
+        match s3.head_bucket().bucket(bucket).send().await {
+            Ok(_) => continue,
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 404) => {}
+            Err(error) => {
+                return Err(InitError::Bucket {
+                    operation: "check",
+                    bucket,
+                    reason: s3_error_code(&error),
+                });
+            }
+        }
         match s3.create_bucket().bucket(bucket).send().await {
             Ok(_) => created = true,
             Err(error) => {
@@ -73,8 +89,8 @@ pub async fn step_buckets(config: &Config) -> Result<StepOutcome> {
                 {
                     continue;
                 }
-                use rdl_common::s3_error_code;
                 return Err(InitError::Bucket {
+                    operation: "create",
                     bucket,
                     reason: s3_error_code(&error),
                 });

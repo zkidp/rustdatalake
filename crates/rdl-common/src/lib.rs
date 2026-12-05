@@ -9,10 +9,10 @@ use thiserror::Error;
 
 pub const S3_REGION: &str = "us-east-1";
 
-pub fn s3_error_code(
-    error: &aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::create_bucket::CreateBucketError>,
+pub fn s3_error_code<E: aws_sdk_s3::error::ProvideErrorMetadata>(
+    error: &aws_sdk_s3::error::SdkError<E>,
 ) -> String {
-    use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+    use aws_sdk_s3::error::SdkError;
 
     match error {
         SdkError::ServiceError(service) => {
