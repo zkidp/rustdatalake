@@ -24,7 +24,7 @@
 | Q6 | RisingWave Iceberg REST sink / 关闭单表内置 compaction / RustFS 状态存储 | **是** | T09、T11 |
 | Q7 | Arroyo Iceberg sink / REST + S3 endpoint / 默认端口 / 近 6 月活跃度 | **部分（有 REST sink、端口 5115、活跃；S3 path-style 映射有源码 bug 需显式传 `storage.*`）** | T10 |
 | Q8 | `iceberg-compaction` 对接 REST catalog / 调用形式 / 并发冲突处理 | **部分（纯库、可接 REST、带乐观锁重试；但绑定 fork 与 nightly）** | T11 |
-| Q9 | 基线栈 J（Spark + Iceberg + HMS standalone + MinIO）兼容组合 | **是（Spark 3.5.10 + Iceberg 1.12.0 + HMS 4.2.1；MinIO 需改用 Chainguard 构建）** | T13 |
+| Q9 | 基线栈 J（Spark + Iceberg + HMS standalone + MinIO）兼容组合 | **是（T13 实测确认：Spark 4.1.4 + Iceberg 1.12.0 + HMS 3.1.3；MinIO 使用 Chainguard 构建并规划转存至 GHCR）** | T13 |
 | Q10 | `ostrium-labs/loams` 或其他项目是否已有同等 JVM 湖仓对比基准 | **否（不触发停止规则）** | G0 |
 
 ---
@@ -280,36 +280,42 @@
 
 ### 结论
 
-**是（官方维护组合清晰，但 MinIO 镜像需采用 Chainguard 公开构建）。**
+**是（T13 决策并实测验证：Spark 4.1.4 + Iceberg 1.12.0 + Hive Metastore 3.1.3 + Chainguard MinIO）。**
 
-1. **Spark + Iceberg Runtime（官方维护矩阵）**：
-   - Apache Iceberg 最新稳定版为 **`1.12.0`**（2026-09-30 发布）。官方文档 `Multi-Engine Support` 中将 Spark `3.5`、`4.0`、`4.1` 均列为 **Maintained**。
-   - 推荐冻结 **Apache Spark `3.5.10`（Scala 2.12，Java 17）**（镜像 `apache/spark:3.5.10-scala2.12-java17-ubuntu`）搭配 Maven Central 已核验存在的：
-     - `org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.12.0`
-     - `org.apache.iceberg:iceberg-aws-bundle:1.12.0`（用于 `org.apache.iceberg.aws.s3.S3FileIO` 直连 MinIO，避免 Hadoop S3A 依赖冲突）。
-   - 选 Spark 3.5.10 而非 Spark 4.0/4.1 的理由：Spark 3.5 + Scala 2.12 是当前生产湖仓最普遍的 JVM 基线，与 Hive Metastore Thrift 客户端、Iceberg `HiveCatalog` 生态兼容最成熟，作为“JVM 基线”更具代表性。
-2. **Hive Metastore Standalone**：
-   - 官方 `apache/hive` 镜像现已发布专用的轻量独立 Metastore 变体 **`apache/hive:standalone-metastore-4.2.1`**（支持 `linux/amd64` 与 `linux/arm64`），相比完整 `apache/hive:4.0.1` 不携带 HiveServer2/Tez，能避免给基线栈 J 引入不公平的镜像体积与内存负担。
-   - 需在 T13 中挂载 PostgreSQL JDBC 驱动到 `/opt/hive/lib/`（使用 Postgres 16 作为 HMS 后端，与 Stack R / M 保持同等元数据库架构），并验证 Spark 3.5 `HiveCatalog` 与 HMS 4.2.1 的 Thrift 互操作（若遇到 Thrift 能力校验差异，设置 `hive.metastore.client.capability.check=false` 或按需在 T13 验证回退至 `apache/hive:4.0.1`）。
-3. **MinIO 镜像变更（重要发现）**：
+1. **Spark 4.1 + Iceberg 1.12 Runtime（T13 升级决策与实测验证）**：
+   - Apache Iceberg 最新稳定版为 **`1.12.0`**（2026-09-30 发布）。官方文档 `Multi-Engine Support` 将 Spark `3.5`、`4.0`、`4.1` 均列为 **Maintained**。
+   - **改用 Spark 4.1 的决定与理由**：T02 调研阶段曾暂定 Spark 3.5.10，但在进入 T13 实施前决定改为 **Apache Spark `4.1.4`（Scala 2.13，Java 21）**，原因如下：
+     1. 选用 Iceberg 1.12 官方维护矩阵中最新的 Spark 4.1 分支，避免基准测试遭受“拿旧版本 Spark 当靶子”的质疑；
+     2. Spark 4.1 官方默认镜像已全面转向 Scala 2.13 与 Java 21 LTS，具备最新 Catalyst/AQE 与向量化执行改进，能代表当下最强的开源 JVM 湖仓基线。
+   - 核验并冻结镜像与 Maven Central 坐标：
+     - 官方多架构镜像（`linux/amd64` + `linux/arm64`）：`apache/spark:4.1.4-scala2.13-java21-ubuntu@sha256:d7a09d9408dbae2a85f312d0768eacfe9f66727f56102c031f843e881bc44be5`
+     - `org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0`（HTTP 200 核验存在，SHA-256 已校验）
+     - `org.apache.iceberg:iceberg-aws-bundle:1.12.0`（用于 `org.apache.iceberg.aws.s3.S3FileIO` 直连 MinIO，避免 Spark 侧 Hadoop S3A 依赖冲突）。
+2. **Hive Metastore 兼容性实测发现（HMS 4.2.1 → HMS 3.1.3）**：
+   - T02 原拟采用 `apache/hive:standalone-metastore-4.2.1`，但 T13 在 `rdl-dev` 实测发现：Spark 4.1.4 内置的 Hive 客户端仍为 `hive-metastore-2.3.10.jar`，Iceberg 1.12 `HiveCatalog` 在调用 `tableExists` / `register_table` 时会发起 Thrift RPC `get_table`；而 **Apache Hive 4.0+（HIVE-26537，包含 4.0.1 与 `standalone-metastore-4.2.1`）已移除旧版 `get_table` 接口**，导致服务端返回 `org.apache.thrift.TApplicationException: Invalid method name: 'get_table'`（上游追踪见 Iceberg Issue #12878）。
+   - 按 T13 停止规则保持 Spark 4.1 不变，改用官方 **`apache/hive:3.1.3@sha256:d102ba29ad07e93c303894896203a80b903c0001d80221f1cb9fea92dcac06e4`**（`SERVICE_NAME=metastore`，仅运行独立 Metastore 服务，不启动 HiveServer2；注意该官方镜像为 `linux/amd64`，与 `rdl-dev`、CI 及 AWS `m7i.2xlarge` 一致）。
+   - 在 `bench/stacks/j/Dockerfile.hms` 中将镜像自带的旧版 `postgresql-9.4.1208.jre7.jar` 替换为经 SHA-256 校验的 `org.postgresql:postgresql:42.7.15`（以支持 PostgreSQL 16 默认的 `scram-sha-256` 认证），并链接镜像内置的 `hadoop-aws-3.1.0.jar` 与 `aws-java-sdk-bundle-1.11.271.jar` 到 `/opt/hive/lib/`，使 HMS 可正常注册 `s3://lake/...` 路径下的 Iceberg 表。实测 Spark 4.1.4 + Iceberg 1.12.0 + HMS 3.1.3 互操作完全正常，且无需关闭 `hive.metastore.client.capability.check`。
+3. **MinIO 镜像变更与转存计划**：
    - 上游 `minio/minio` GitHub 仓库已于 2026 年归档（最后 Release 为 `RELEASE.2025-10-15T17-29-55Z`），Docker Hub `minio/minio` 返回 `404`，`quay.io/minio/minio` 返回 `401 Unauthorized`，均无法匿名拉取。
-   - 为严格遵循“基线栈 J/M 仍使用 MinIO 而不擅自替换组件”的原则，冻结 Chainguard 公开提供的多架构上游 MinIO 构建镜像 **`cgr.dev/chainguard/minio@sha256:33c0bd05...`**（经实测拉取运行 `minio --version` 确认内含原生 `minio version RELEASE.2026-11-23T00-10-37Z`，Go 1.27.4，Apache/AGPLv3 开源构建，镜像精简且免鉴权可复现）。
+   - 为严格遵循“基线栈 J/M 仍使用 MinIO 而不擅自替换组件”的原则，T02 冻结了 Chainguard 公开构建的上游 MinIO 镜像 **`cgr.dev/chainguard/minio@sha256:33c0bd05...`**（内含原生 `minio version RELEASE.2026-11-23T00-10-37Z`，AGPLv3 开源构建，自带 `mc` 与 `bash`）。T13 已使用该镜像调通 Stack J 与 Stack M，并在 `bench/stacks/README.md` 提供转存至 `ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z` 的命令，由开发者本人执行推送后更新 `versions.lock` 以保障长期复现。
 
 ### 证据链接
 
 - [Apache Iceberg Multi-Engine Support 官方文档](https://github.com/apache/iceberg/blob/main/site/docs/multi-engine-support.md)
 - [apache/iceberg 1.12.0 Release](https://github.com/apache/iceberg/releases/tag/apache-iceberg-1.12.0)
-- [Maven Central: iceberg-spark-runtime-3.5_2.12 1.12.0](https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.12.0/iceberg-spark-runtime-3.5_2.12-1.12.0.jar)（HTTP 200 实测存在）
+- [Maven Central: iceberg-spark-runtime-4.1_2.13 1.12.0](https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar)（HTTP 200 实测存在）
 - [Maven Central: iceberg-aws-bundle 1.12.0](https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/1.12.0/iceberg-aws-bundle-1.12.0.jar)（HTTP 200 实测存在）
-- [Apache Hive Docker 官方文档](https://github.com/apache/hive/blob/master/packaging/src/docker/README.md) 与 [Docker Hub: apache/hive tags](https://hub.docker.com/r/apache/hive/tags)（提供 `standalone-metastore-4.2.1`）
+- [Maven Central: postgresql 42.7.15](https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar)（HTTP 200 实测存在）
+- [Apache Iceberg Issue #12878（Hive 4 HMS 移除 Thrift `get_table` 导致 Spark HiveCatalog 报错）](https://github.com/apache/iceberg/issues/12878)
+- [Apache Hive Docker 官方文档](https://github.com/apache/hive/blob/master/packaging/src/docker/README.md) 与 [Docker Hub: apache/hive tags](https://hub.docker.com/r/apache/hive/tags)
 - [minio/minio GitHub 仓库（已归档）](https://github.com/minio/minio)
 
 ### 对设计的影响
 
 - **T13（基线栈 J / M）**：
-  - Stack J 使用 `cgr.dev/chainguard/minio` + `postgres:16` + `apache/hive:standalone-metastore-4.2.1` + `apache/spark:3.5.10-scala2.12-java17-ubuntu`（加载 `iceberg-spark-runtime-3.5_2.12:1.12.0` 与 `iceberg-aws-bundle:1.12.0`）。
-  - Stack M（消融）使用同一份 `cgr.dev/chainguard/minio` 镜像 + `lakekeeper` + `rdl-sql (DataFusion)`，保证 Stack R vs M（RustFS vs MinIO）与 Stack M vs J（Lakekeeper+DataFusion vs HMS+Spark）的消融对比完全公平可复现。
-  - 在 T13 启动 Spark 时建议通过 `org.apache.iceberg.aws.s3.S3FileIO` + `s3.endpoint` + `s3.path-style-access=true` 直连 MinIO，同时在 `bench/stacks/j/` 保留默认配置与调优配置两组参数（满足 `DESIGN.md` 基准方法要求）。
+  - Stack J 使用 `cgr.dev/chainguard/minio`（待开发者转存至 GHCR）+ `postgres:16` + `apache/hive:3.1.3`（metastore 模式，注入 `postgresql-42.7.15.jar` 与内置 S3A）+ `apache/spark:4.1.4-scala2.13-java21-ubuntu`（预置 `iceberg-spark-runtime-4.1_2.13:1.12.0` 与 `iceberg-aws-bundle:1.12.0`）。
+  - Stack M（消融）使用同一份 MinIO 镜像 + `postgres:16` + `lakekeeper` + `rdl-sql (DataFusion)`，保证 Stack R vs M（RustFS vs MinIO）与 Stack M vs J（Lakekeeper+DataFusion vs HMS+Spark）的消融对比公平可复现。
+  - Stack J 的 `bench/stacks/j/conf/` 同时提供 `default.conf`（纯官方默认参数）与 `tuned.conf`（公开写明内存、shuffle 分区数、AQE 等调优项），满足 `DESIGN.md` 基准方法要求。
 
 ---
 
