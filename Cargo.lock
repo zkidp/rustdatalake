@@ -4301,6 +4301,16 @@ dependencies = [
 [[package]]
 name = "rdl-bench"
 version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-cast",
+ "arrow-schema",
+ "hex",
+ "reqwest 0.13.5",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "rdl-cli"
@@ -4310,6 +4320,7 @@ dependencies = [
  "clap",
  "dirs",
  "iceberg",
+ "rdl-bench",
  "rdl-common",
  "rdl-init",
  "rdl-loader",
