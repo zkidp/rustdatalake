@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rdl_common::Config;
 use rdl_init::{InitError, StepOutcome};
 
+mod seed;
+
 #[derive(Parser)]
 #[command(
     about = "A zero-JVM lakehouse in a box",
@@ -32,7 +34,7 @@ enum Command {
         timeout_secs: u64,
     },
     /// Load a sample dataset.
-    Seed { dataset: String },
+    Seed(seed::SeedArgs),
     /// Open a SQL terminal or execute a query.
     Sql {
         #[arg(short = 'e', value_name = "QUERY")]
@@ -131,10 +133,19 @@ fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
 }
 
 fn main() -> ExitCode {
-    let command = Cli::parse().command;
-    if let Command::Init { timeout_secs } = command {
-        return run_init(timeout_secs);
-    }
+    let command = match Cli::parse().command {
+        Command::Init { timeout_secs } => return run_init(timeout_secs),
+        Command::Seed(args) => {
+            return match seed::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        command => command,
+    };
     match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
