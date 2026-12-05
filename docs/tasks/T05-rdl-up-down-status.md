@@ -2,7 +2,7 @@
 
 - **里程碑：** M1
 - **前置任务：** T04
-- **范围：** `crates/rdl-cli`（编排部分）、`crates/rdl-common`（`.env` 生成）。
+- **范围：** `crates/rdl-cli`（编排部分）、`crates/rdl-common`（`.env` 生成、`versions.lock` 解析）、`crates/rdl-cli/tests/it_compose.rs`（只改为复用 `rdl-common` 的解析和凭据生成）。
 
 ## 目标
 
@@ -10,7 +10,13 @@
 
 ## 要求
 
-1. **`.env` 生成：** 如果项目目录下没有 `.env`，就生成一个。密码用 `rand` 的 CSPRNG 生成，32 位字母数字。镜像 digest 从 `versions.lock` 读取。已经存在的 `.env` 绝不覆盖；缺少的键要补齐，并打印出补了哪些键。
+1. **`.env` 生成：**
+   - 位置固定为 **`deploy/.env`**。T03 的 compose 以 `-f deploy/compose.yaml` 启动，默认就从这里读取。键名与 `deploy/.env.example` 完全一致。
+   - 文件不存在时就生成一个。密码用 `rand` 的 CSPRNG 生成：Postgres 密码只用十六进制字符，避免连接 URL 里出现特殊字符，其他凭据用 32 位字母数字。
+   - 镜像 digest 从 `versions.lock` 读取。在 `rdl-common` 里用 `toml` crate 实现一个 `VersionsLock` 解析器，替换 T03 测试里逐行匹配的写法。
+   - 已经存在的 `.env` 绝不覆盖；缺少的键要补齐，并打印出补了哪些键。
+   - Unix 上把文件权限设为 0600。
+   - T03 的 `it_compose` 测试改为复用这里的解析器和凭据生成，不再依赖外部的 `openssl` 命令。
 2. **定位项目目录：** 从当前目录向上查找 `deploy/compose.yaml`；也可以通过 `--project-dir` 指定。
 3. **`rdl up` 的参数：**
    - `--stream risingwave|arroyo|both`：额外加载对应的 compose 文件，这些文件由 T09 和 T10 提供。文件不存在时给出清楚的报错。
