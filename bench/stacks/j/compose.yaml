@@ -97,7 +97,13 @@ services:
     environment:
       SERVICE_NAME: metastore
       DB_DRIVER: postgres
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?required}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?required}
+      AWS_REGION: us-east-1
       SERVICE_OPTS: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${POSTGRES_USER:?required} -Djavax.jdo.option.ConnectionPassword=${POSTGRES_PASSWORD:?required} -Dhive.metastore.warehouse.dir=file:///opt/hive/data/warehouse -Dhive.metastore.disallow.incompatible.col.type.changes=false"
+    configs:
+      - source: hms-core-site
+        target: /opt/hive/conf/core-site.xml
     depends_on:
       postgres:
         condition: service_healthy
@@ -183,6 +189,35 @@ configs:
     content: |
       CREATE DATABASE metastore;
       CREATE DATABASE lakekeeper;
+  hms-core-site:
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <configuration>
+        <property>
+          <name>fs.s3.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.endpoint</name>
+          <value>http://minio:9000</value>
+        </property>
+        <property>
+          <name>fs.s3a.path.style.access</name>
+          <value>true</value>
+        </property>
+        <property>
+          <name>fs.s3a.connection.ssl.enabled</name>
+          <value>false</value>
+        </property>
+        <property>
+          <name>fs.s3a.aws.credentials.provider</name>
+          <value>com.amazonaws.auth.EnvironmentVariableCredentialsProvider</value>
+        </property>
+      </configuration>
 
 networks:
   rdl-j:
