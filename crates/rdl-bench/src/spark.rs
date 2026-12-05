@@ -12,13 +12,27 @@ use tokio::{
 
 use crate::{BenchError, plan::StackConfig};
 
+const CLEARED_ENV_KEYS: [&str; 12] = [
+    "MINIO_IMAGE",
+    "POSTGRES_IMAGE",
+    "HIVE_METASTORE_IMAGE",
+    "SPARK_IMAGE",
+    "LAKEKEEPER_IMAGE",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "LAKEKEEPER__PG_ENCRYPTION_KEY",
+    "MINIO_ROOT_USER",
+    "MINIO_ROOT_PASSWORD",
+    "RUSTFS_ACCESS_KEY",
+    "RUSTFS_SECRET_KEY",
+];
+
 /// Output and timing captured from one query executed inside a persistent `spark-sql` session.
 #[derive(Clone, Debug)]
 pub struct SparkQueryOutput {
-    /// Pure TSV rows emitted to stdout (excludes sentinel line).
+    /// Pure TSV rows emitted to stdout (excludes echoed prompts, SQL, and sentinel).
     pub tsv: String,
-    /// Pure query execution time (ms): parsed from Spark's `Time taken:` when available,
-    /// otherwise wall-clock time inside the warm JVM session.
+    /// Pure query execution time (ms) from Spark's `Time taken:` (excluding JVM startup and sentinel).
     pub exec_ms: f64,
     /// End-to-end wall time (ms) measured by Rust for this statement.
     pub wall_ms: f64,
@@ -73,11 +87,15 @@ impl SparkSession {
                 "-T",
                 "spark",
                 "/opt/spark/bin/spark-sql",
+                "--silent",
                 "--properties-file",
                 props_file,
             ]);
         for conf in extra_confs {
             cmd.args(["--conf", conf]);
+        }
+        for key in CLEARED_ENV_KEYS {
+            cmd.env_remove(key);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -149,12 +167,14 @@ impl SparkSession {
     ) -> Result<SparkQueryOutput, BenchError> {
         self.seq += 1;
         let marker = format!("__RDL_QUERY_DONE_{}__", self.seq);
+        let sentinel_sql = format!("SELECT '{marker}';");
 
         // Drain any stale stderr lines emitted before this statement.
         while self.stderr_rx.try_recv().is_ok() {}
 
         let stmt = normalize_statement_termination(sql);
-        let payload = format!("{stmt}\nSELECT '{marker}';\n");
+        let input_lines: Vec<String> = stmt.lines().map(str::to_owned).collect();
+        let payload = format!("{stmt}\n{sentinel_sql}\n");
 
         let wall_start = Instant::now();
         self.stdin
@@ -169,7 +189,7 @@ impl SparkSession {
             .map_err(|e| BenchError::Spark(format!("failed flushing spark-sql stdin: {e}")))?;
 
         let read_fut = async {
-            let mut out_lines = Vec::new();
+            let mut raw_lines = Vec::new();
             let mut line = String::new();
             loop {
                 line.clear();
@@ -186,12 +206,12 @@ impl SparkSession {
                 if trimmed_end == marker {
                     break;
                 }
-                out_lines.push(trimmed_end.to_owned());
+                raw_lines.push(trimmed_end.to_owned());
             }
-            Ok::<Vec<String>, BenchError>(out_lines)
+            Ok::<Vec<String>, BenchError>(raw_lines)
         };
 
-        let out_lines = tokio::time::timeout(query_timeout, read_fut)
+        let raw_lines = tokio::time::timeout(query_timeout, read_fut)
             .await
             .map_err(|_| {
                 BenchError::Spark(format!(
@@ -201,7 +221,6 @@ impl SparkSession {
             })??;
         let wall_ms = wall_start.elapsed().as_secs_f64() * 1_000.0;
 
-        // Give stderr pipe a tiny moment so Spark's `Time taken:` / error lines for the query arrive.
         let stderr_lines = self.collect_stderr_for_statement().await;
 
         if let Some(error_msg) = detect_spark_error(&stderr_lines) {
@@ -211,9 +230,16 @@ impl SparkSession {
         // Spark prints `Time taken: X.XXX seconds` once for the user query and once for the sentinel.
         // The first `Time taken:` belongs strictly to the user query (excluding sentinel execution).
         let time_takens = extract_time_taken_ms(&stderr_lines);
-        let exec_ms = time_takens.first().copied().unwrap_or(wall_ms);
+        let exec_ms = if time_takens.len() >= 2 {
+            time_takens[0]
+        } else {
+            // Non-DML statements like `USE hms.demo` or `CREATE NAMESPACE` may or may not emit a
+            // separate `Time taken:`; fall back to wall_ms if only the sentinel reported timing.
+            wall_ms
+        };
 
-        let mut tsv = out_lines.join("\n");
+        let data_lines = strip_spark_interactive_echo(&raw_lines, &input_lines, &sentinel_sql);
+        let mut tsv = data_lines.join("\n");
         if !tsv.is_empty() {
             tsv.push('\n');
         }
@@ -230,9 +256,8 @@ impl SparkSession {
         while let Ok(line) = self.stderr_rx.try_recv() {
             lines.push(line);
         }
-        // Expect two `Time taken:` lines on success (one for the query, one for the sentinel),
-        // or an error line plus the sentinel's `Time taken:` on query failure. Waiting up to 300ms
-        // prevents the sentinel's trailing `Time taken:` from leaking into the next query.
+        // Wait briefly (up to 300ms) for both the query's and sentinel's `Time taken:` lines
+        // (or an error plus the sentinel's `Time taken:`) so nothing bleeds into the next query.
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             let time_count = extract_time_taken_ms(&lines).len();
@@ -288,6 +313,48 @@ pub fn normalize_statement_termination(sql: &str) -> String {
     }
 }
 
+/// Strip interactive `spark-sql (...)> <input>` / `         > <input>` echoed lines from stdout
+/// while leaving all pure TSV result rows untouched.
+pub fn strip_spark_interactive_echo(
+    raw_stdout_lines: &[String],
+    input_lines: &[String],
+    sentinel_sql: &str,
+) -> Vec<String> {
+    let mut data_lines = Vec::new();
+    let mut echo_idx = 0usize;
+
+    for line in raw_stdout_lines {
+        if echo_idx < input_lines.len() && is_echoed_spark_prompt(line, &input_lines[echo_idx]) {
+            echo_idx += 1;
+            continue;
+        }
+        if is_echoed_spark_prompt(line, sentinel_sql) {
+            continue;
+        }
+        data_lines.push(line.clone());
+    }
+
+    data_lines
+}
+
+fn is_echoed_spark_prompt(line: &str, expected_input: &str) -> bool {
+    // Match `spark-sql (<db>)> <text>` or continuation `<spaces>> <text>` (and empty prompt lines).
+    if let Some(rest) = line.strip_prefix("spark-sql (")
+        && let Some((_, after)) = rest.split_once(")>")
+    {
+        let after = after.strip_prefix(' ').unwrap_or(after);
+        return after == expected_input;
+    }
+    if let Some((prefix, after)) = line.split_once('>')
+        && !prefix.is_empty()
+        && prefix.bytes().all(|b| b == b' ')
+    {
+        let after = after.strip_prefix(' ').unwrap_or(after);
+        return after == expected_input;
+    }
+    false
+}
+
 /// Extract all `Time taken: <seconds> seconds` durations (converted to ms) from Spark stderr lines.
 pub fn extract_time_taken_ms(stderr_lines: &[String]) -> Vec<f64> {
     let mut out = Vec::new();
@@ -306,7 +373,7 @@ pub fn extract_time_taken_ms(stderr_lines: &[String]) -> Vec<f64> {
     out
 }
 
-/// Detect query execution errors emitted by Spark SQL CLI on stderr.
+/// Detect query execution errors emitted by Spark 4.1 SQL CLI on stderr.
 pub fn detect_spark_error(stderr_lines: &[String]) -> Option<String> {
     let mut matched = Vec::new();
     for line in stderr_lines {
@@ -314,23 +381,27 @@ pub fn detect_spark_error(stderr_lines: &[String]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        // Ignore harmless Spark/Hadoop/JLine startup notices.
-        if trimmed.starts_with("Setting default log level")
+        // Ignore harmless Spark/JVM/Hive history startup notices and timing summaries.
+        if trimmed.starts_with("WARNING:")
+            || trimmed.starts_with("Setting default log level")
             || trimmed.starts_with("To adjust logging level")
             || trimmed.starts_with("Spark Web UI available")
             || trimmed.starts_with("Spark master:")
             || trimmed.starts_with("Time taken:")
-            || trimmed.starts_with("spark-sql>")
+            || trimmed.starts_with("spark-sql")
+            || trimmed.contains("WARN SparkSQLCLIDriver: Directory for Hive history file")
         {
             continue;
         }
         if trimmed.contains("Error in query:")
+            || trimmed.contains("SQLSTATE:")
             || trimmed.contains("AnalysisException")
             || trimmed.contains("ParseException")
             || trimmed.contains("SparkException")
             || trimmed.contains("OutOfMemoryError")
             || trimmed.contains(" ERROR ")
             || trimmed.starts_with("Error:")
+            || starts_with_spark_error_class(trimmed)
         {
             matched.push(trimmed.to_owned());
         }
@@ -340,6 +411,19 @@ pub fn detect_spark_error(stderr_lines: &[String]) -> Option<String> {
     } else {
         Some(matched.into_iter().take(4).collect::<Vec<_>>().join(" | "))
     }
+}
+
+fn starts_with_spark_error_class(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some((code, _)) = rest.split_once(']') else {
+        return false;
+    };
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
 }
 
 #[cfg(test)]
@@ -359,19 +443,39 @@ mod tests {
     }
 
     #[test]
-    fn detects_spark_query_errors_and_ignores_benign_stderr() {
+    fn detects_spark_41_query_errors_and_ignores_benign_stderr() {
         let ok_lines = vec![
+            "WARNING: Using incubator modules: jdk.incubator.vector\n".to_owned(),
             "Setting default log level to \"WARN\".\n".to_owned(),
+            "26/12/05 21:50:48 WARN SparkSQLCLIDriver: Directory for Hive history file: /nonexistent does not exist.\n".to_owned(),
             "Time taken: 2.500 seconds, Fetched 10 row(s)\n".to_owned(),
         ];
         assert!(detect_spark_error(&ok_lines).is_none());
 
         let err_lines = vec![
-            "Error in query: Table or view not found: lineitem\n".to_owned(),
-            "Time taken: 0.025 seconds, Fetched 1 row(s)\n".to_owned(),
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `nonexistent_table_xyz` cannot be found.\n".to_owned(),
+            "SQLSTATE: 42P01; line 1 pos 14;\n".to_owned(),
+            "Time taken: 0.086 seconds, Fetched 1 row(s)\n".to_owned(),
         ];
-        let err = detect_spark_error(&err_lines).expect("error should be detected");
-        assert!(err.contains("Table or view not found"));
+        let err = detect_spark_error(&err_lines).expect("Spark 4.1 error should be detected");
+        assert!(err.contains("TABLE_OR_VIEW_NOT_FOUND"));
+    }
+
+    #[test]
+    fn strips_spark_interactive_prompts_and_keeps_pure_tsv_rows() {
+        let sql = "-- comment line\nselect\n    1,\n    'hello';";
+        let input_lines: Vec<String> = sql.lines().map(str::to_owned).collect();
+        let sentinel_sql = "SELECT '__RDL_QUERY_DONE_1__';";
+        let raw_stdout = vec![
+            "spark-sql (demo)> -- comment line".to_owned(),
+            "spark-sql (demo)> select".to_owned(),
+            "                >     1,".to_owned(),
+            "                >     'hello';".to_owned(),
+            "1\thello".to_owned(),
+            "spark-sql (demo)> SELECT '__RDL_QUERY_DONE_1__';".to_owned(),
+        ];
+        let data = strip_spark_interactive_echo(&raw_stdout, &input_lines, sentinel_sql);
+        assert_eq!(data, vec!["1\thello"]);
     }
 
     #[test]
