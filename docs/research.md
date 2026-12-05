@@ -131,7 +131,7 @@
 **是。** Lakekeeper 当前最新稳定版为 **`v0.15.1`**（2026-11-15 发布，镜像 `quay.io/lakekeeper/catalog:v0.15.1`，支持 `linux/amd64` 与 `linux/arm64`）。
 
 1. **Bootstrap API**：`POST /management/v1/bootstrap`
-   - 最小请求体：`{"accept-terms-of-use": true}`（无鉴权 / `LAKEKEEPER__AUTHZ_BACKEND=allowall` 时无需 `Authorization` 头；若已初始化则拒绝重复 bootstrap，返回冲突状态码）。
+   - 最小请求体：`{"accept-terms-of-use": true}`。无鉴权 / `LAKEKEEPER__AUTHZ_BACKEND=allowall` 时无需 `Authorization` 头。T04 用锁定的 v0.15.1 镜像实测首次返回 HTTP 204，重复调用返回 HTTP 400，且 `error.type` 为 `CatalogAlreadyBootstrapped`。T04 也按任务卡兼容 HTTP 409。
    - `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` 默认为 `true`，会自动创建 NIL Project ID（`00000000-0000-0000-0000-000000000000`），使客户端可按裸 warehouse 名称连接。
    - **前置步骤**：启动 `serve` 前须运行一次 `lakekeeper migrate`（需要 Postgres 扩展 `uuid-ossp`、`pgcrypto`、`pg_trgm`、`btree_gin`、`btree_gist`，若连接角色具备 `CREATE` 权限会自动安装）。
 2. **Warehouse API**：`POST /management/v1/warehouse`（`s3-compat` flavor 完整配置）
@@ -175,7 +175,8 @@
 ### 对设计的影响
 
 - **T03**：`deploy/compose.yaml` 中须包含 `lakekeeper-migrate` 一次性服务（`command: ["migrate"]`），主服务 `lakekeeper` 通过 `depends_on: { lakekeeper-migrate: { condition: service_completed_successfully } }` 启动，并配置 `LAKEKEEPER__PG_DATABASE_URL_READ`、`LAKEKEEPER__PG_DATABASE_URL_WRITE`、`LAKEKEEPER__PG_ENCRYPTION_KEY`、`LAKEKEEPER__AUTHZ_BACKEND=allowall`。
-- **T04**：`rdl init` 需按上述精确 JSON schema 调用 `/management/v1/bootstrap` 与 `/management/v1/warehouse`，并在 warehouse 已存在时通过 `GET /management/v1/warehouse` 校验 `bucket`、`endpoint`、`path-style-access` 等配置一致性。注意 `storage-profile` 中 `sts-enabled` 是必填布尔字段。
+- **T04**：锁定的 RustFS 1.0.7 与 Lakekeeper v0.15.1 实测支持 STS。以 `sts-enabled: true` 创建 warehouse 返回 HTTP 201，创建表时发送 `X-Iceberg-Access-Delegation: vended-credentials` 可得到含 `s3.session-token` 的临时凭据。无需改用 remote signing，保留 `remote-signing-enabled: true` 供支持该模式的客户端显式选择。
+- **T04 的 REST 响应**：`GET /management/v1/warehouse` 列出 `warehouses`，其中通过 `name` 读取已有项的 `warehouse-id`，再用 `GET /management/v1/warehouse/{id}` 获取 `storage-profile`、`delete-profile` 和 `storage-credential-type`，不返回密钥。用该 ID 请求 `POST /catalog/v1/{id}/namespaces`，首建返回 HTTP 200，同名冲突返回 HTTP 409（`AlreadyExistsException`）。
 - **并发提示**：`querygraph/catalog-bench` 曾报告 Lakekeeper 0.13.3 在 8 并发写同一表时出现 Postgres deadlock（HTTP 503）；本项目的流引擎按设计各写独立表（`demo.orders_rw`、`demo.orders_arroyo`），且已采用最新 `v0.15.1`。
 
 ---

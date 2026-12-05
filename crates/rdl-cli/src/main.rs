@@ -1,6 +1,8 @@
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use rdl_common::Config;
+use rdl_init::{InitError, StepOutcome};
 
 #[derive(Parser)]
 #[command(
@@ -24,7 +26,11 @@ enum Command {
         seed: Option<UpDataset>,
     },
     /// Initialize the lakehouse.
-    Init,
+    Init {
+        /// Maximum health wait per service, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_secs: u64,
+    },
     /// Load a sample dataset.
     Seed { dataset: String },
     /// Open a SQL terminal or execute a query.
@@ -84,8 +90,52 @@ fn run(_command: Command) -> anyhow::Result<()> {
     anyhow::bail!("not implemented")
 }
 
+#[tokio::main(flavor = "current_thread")]
+async fn run_init(timeout_secs: u64) -> ExitCode {
+    let mut config = match Config::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("✗ 读取配置：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    config.health_timeout = Duration::from_secs(timeout_secs);
+
+    if report_step("创建存储桶", rdl_init::step_buckets(&config).await)
+        && report_step("引导 Lakekeeper", rdl_init::step_bootstrap(&config).await)
+        && report_step("创建仓库", rdl_init::step_warehouse(&config).await)
+        && report_step("创建命名空间", rdl_init::step_namespace(&config).await)
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
+    match result {
+        Ok(outcome) => {
+            let mark = if outcome == StepOutcome::Created {
+                "✓"
+            } else {
+                "•"
+            };
+            println!("{mark} {name}：{outcome}");
+            true
+        }
+        Err(error) => {
+            eprintln!("✗ {name}：{error}");
+            false
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    let command = Cli::parse().command;
+    if let Command::Init { timeout_secs } = command {
+        return run_init(timeout_secs);
+    }
+    match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
