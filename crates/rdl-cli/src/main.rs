@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rdl_common::Config;
 use rdl_init::{InitError, StepOutcome};
 
+mod sql;
+
 #[derive(Parser)]
 #[command(
     about = "A zero-JVM lakehouse in a box",
@@ -34,10 +36,7 @@ enum Command {
     /// Load a sample dataset.
     Seed { dataset: String },
     /// Open a SQL terminal or execute a query.
-    Sql {
-        #[arg(short = 'e', value_name = "QUERY")]
-        query: Option<String>,
-    },
+    Sql(sql::SqlArgs),
     /// Compact an Iceberg table.
     Compact {
         table: String,
@@ -131,10 +130,19 @@ fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
 }
 
 fn main() -> ExitCode {
-    let command = Cli::parse().command;
-    if let Command::Init { timeout_secs } = command {
-        return run_init(timeout_secs);
-    }
+    let command = match Cli::parse().command {
+        Command::Init { timeout_secs } => return run_init(timeout_secs),
+        Command::Sql(args) => {
+            return match sql::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        command => command,
+    };
     match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
