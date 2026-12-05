@@ -1,9 +1,10 @@
-use std::{process::ExitCode, time::Duration};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rdl_common::Config;
 use rdl_init::{InitError, StepOutcome};
 
+mod lifecycle;
 mod seed;
 mod sql;
 
@@ -13,6 +14,9 @@ mod sql;
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Project root (otherwise search upward for deploy/compose.yaml).
+    #[arg(long, global = true)]
+    project_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -26,12 +30,15 @@ enum Command {
         #[arg(long)]
         compaction: bool,
         #[arg(long, value_enum)]
-        seed: Option<UpDataset>,
+        seed: Option<seed::Dataset>,
+        /// Maximum health wait per service, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
     /// Initialize the lakehouse.
     Init {
         /// Maximum health wait per service, in seconds.
-        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long = "timeout", alias = "timeout-secs", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
     },
     /// Load a sample dataset.
@@ -50,6 +57,8 @@ enum Command {
     Down {
         #[arg(long)]
         volumes: bool,
+        #[arg(long)]
+        yes: bool,
     },
     /// Run benchmarks.
     Bench {
@@ -68,11 +77,6 @@ enum Stream {
 }
 
 #[derive(Clone, ValueEnum)]
-enum UpDataset {
-    TpchSf1,
-}
-
-#[derive(Clone, ValueEnum)]
 enum Stack {
     R,
     J,
@@ -86,13 +90,8 @@ enum Profile {
     Cloud,
 }
 
-fn run(_command: Command) -> anyhow::Result<()> {
-    anyhow::bail!("not implemented")
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn run_init(timeout_secs: u64) -> ExitCode {
-    let mut config = match Config::from_env() {
+async fn run_init(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
+    let mut config = match Config::from_project(root) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("✗ 读取配置：{error}");
@@ -130,34 +129,85 @@ fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
     }
 }
 
+#[tokio::main(flavor = "current_thread")]
+async fn run_init_cmd(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
+    run_init(root, timeout_secs).await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn run_seed_cmd(root: &std::path::Path, args: seed::SeedArgs) -> anyhow::Result<()> {
+    seed::run(root, args).await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn run_lifecycle_cmd(root: &std::path::Path, command: Command) -> anyhow::Result<()> {
+    lifecycle::run(root, command).await
+}
+
 fn main() -> ExitCode {
-    let command = match Cli::parse().command {
-        Command::Init { timeout_secs } => return run_init(timeout_secs),
-        Command::Seed(args) => {
-            return match seed::run(args) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("error: {error:#}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        Command::Sql(args) => {
-            return match sql::run(args) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("error: {error:#}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        command => command,
-    };
-    match run(command) {
-        Ok(()) => ExitCode::SUCCESS,
+    let cli = Cli::parse();
+    let root = match lifecycle::project_root(cli.project_dir) {
+        Ok(root) => root,
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+    match cli.command {
+        Command::Init { timeout_secs } => run_init_cmd(&root, timeout_secs),
+        Command::Seed(args) => match run_seed_cmd(&root, args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Sql(args) => match sql::run(&root, args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        command => match run_lifecycle_cmd(&root, command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_arguments() {
+        for name in ["up", "init"] {
+            assert!(Cli::try_parse_from(["rdl", name, "--timeout", "0"]).is_err());
+            assert!(Cli::try_parse_from(["rdl", name, "--timeout", "7"]).is_ok());
+        }
+        let cli = Cli::try_parse_from([
+            "rdl",
+            "down",
+            "--volumes",
+            "--yes",
+            "--project-dir",
+            "a path with spaces",
+        ])
+        .unwrap();
+        assert_eq!(cli.project_dir, Some(PathBuf::from("a path with spaces")));
+        assert!(matches!(
+            cli.command,
+            Command::Down {
+                volumes: true,
+                yes: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["rdl", "up", "--stream", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "tpch-sf1"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "unknown"]).is_err());
     }
 }

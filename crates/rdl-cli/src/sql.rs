@@ -1,4 +1,8 @@
-use std::{fs, io, path::PathBuf, sync::Arc};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -52,8 +56,8 @@ impl From<Format> for OutputFormat {
 }
 
 #[tokio::main(flavor = "multi_thread")]
-pub(crate) async fn run(args: SqlArgs) -> Result<()> {
-    let config = Config::from_env().context("read lakehouse configuration")?;
+pub(crate) async fn run(root: &Path, args: SqlArgs) -> Result<()> {
+    let config = Config::from_project(root).context("read lakehouse configuration")?;
     let ctx = rdl_sql::connect(&config)
         .await
         .context("connect to the Lakekeeper warehouse")?;
