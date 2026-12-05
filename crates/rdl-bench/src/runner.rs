@@ -1509,10 +1509,13 @@ async fn seed_stack_j(
                 Duration::from_secs(60),
             )
             .await?;
+        reg_session
+            .execute("USE hms.demo", Duration::from_secs(60))
+            .await?;
         for (tbl, loc) in locations {
             let escaped_loc = loc.replace('\'', "''");
             let sql = format!(
-                "CALL hms.system.register_table(table => 'demo.{tbl}', metadata_file => '{escaped_loc}')"
+                "CALL hms.system.register_table(table => 'hms.demo.{tbl}', metadata_file => '{escaped_loc}')"
             );
             reg_session.execute(&sql, Duration::from_secs(60)).await?;
         }
