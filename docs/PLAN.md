@@ -86,7 +86,7 @@ graph LR
 | --- | --- | --- | --- |
 | T01 | 已合并 | [#1](https://github.com/zkidp/rustdatalake/pull/1) | [T01](reports/T01.md) |
 | T02 | 已合并（G0 通过） | [#2](https://github.com/zkidp/rustdatalake/pull/2) | [T02](reports/T02.md) |
-| T03 | 未开始 |  |  |
+| T03 | 已合并 | [#3](https://github.com/zkidp/rustdatalake/pull/3) | [T03](reports/T03.md) |
 | T04 | 未开始 |  |  |
 | T05 | 未开始 |  |  |
 | T06 | 未开始 |  |  |
