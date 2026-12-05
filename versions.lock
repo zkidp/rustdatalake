@@ -12,9 +12,10 @@ arroyo = "ghcr.io/arroyosystems/arroyo:0.16.0@sha256:e107387dd7520e199bde3c404c4
 # 说明：上游 minio/minio（Docker Hub 404）与 quay.io/minio/minio（401）已停止公开分发预构建镜像，
 # 此处改用 Chainguard 公开构建的上游 MinIO 镜像（内含原生 MinIO 二进制）。
 minio = "cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7" # MinIO RELEASE.2026-11-23T00-10-37Z (Chainguard build)
-hive_metastore = "apache/hive:standalone-metastore-4.2.1@sha256:f11de992645702a028bf514e3d23400162fff65e7480dad9722b9ef78cdc6142" # Apache Hive Standalone Metastore 4.2.1
-# 决策（2026-12-05）：基线栈 J 改用 Spark 4.1。下面这行 3.5.10 只是 T02 的调研产出，T13 会把它替换成 Spark 4.1.x 的 digest。
-spark = "apache/spark:3.5.10-scala2.12-java17-ubuntu@sha256:41da384441fd153220c33f6a73f95a7b44ae0a2ecf188d57cf265eec465b9dd8" # Apache Spark 3.5.10 (Scala 2.12, Java 17) — 待 T13 替换
+# 说明：Hive 4.x（含 standalone-metastore-4.2.1 与 4.0.1）因 HIVE-26537 移除了 Thrift `get_table` 接口，
+# 与 Spark 4.1 内置 hive-metastore-2.3.10 客户端及 Iceberg 1.12 HiveCatalog 不兼容；按 T13 停止规则保持 Spark 4.1 并选用官方兼容 HMS 3.1.3（linux/amd64）。
+hive_metastore = "apache/hive:3.1.3@sha256:d102ba29ad07e93c303894896203a80b903c0001d80221f1cb9fea92dcac06e4" # Apache Hive 3.1.3 (metastore mode, linux/amd64)
+spark = "apache/spark:4.1.4-scala2.13-java21-ubuntu@sha256:d7a09d9408dbae2a85f312d0768eacfe9f66727f56102c031f843e881bc44be5" # Apache Spark 4.1.4 (Scala 2.13, Java 21)
 
 [crates]
 iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)
@@ -29,6 +30,7 @@ tpchgen = "4.0.0" # datafusion-contrib/tpcgen-rs v4.0.0（零依赖核心生成�
 iceberg-compaction-core = { git = "https://github.com/nimtable/iceberg-compaction.git", rev = "65998fee970e1f4745c32655f39818bae9b8ceb5" } # nimtable/iceberg-compaction main (2026-11-09)
 
 [maven]
-# 基线栈 J（T13）。决策：改用 Spark 4.1，由 T13 把下面这行替换为 iceberg-spark-runtime-4.1_2.13:1.12.0（替换前须核验该坐标存在）。
-iceberg-spark-runtime = "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.12.0" # Apache Iceberg 1.12.0 for Spark 3.5 / Scala 2.12 — 待 T13 替换
+# 基线栈 J（T13）
+iceberg-spark-runtime = "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0" # Apache Iceberg 1.12.0 for Spark 4.1 / Scala 2.13
 iceberg-aws-bundle = "org.apache.iceberg:iceberg-aws-bundle:1.12.0" # Apache Iceberg 1.12.0 AWS S3FileIO bundle
+postgresql-jdbc = "org.postgresql:postgresql:42.7.15" # PostgreSQL JDBC driver for Hive Metastore 3.1.3 (supports PG 16 scram-sha-256)
