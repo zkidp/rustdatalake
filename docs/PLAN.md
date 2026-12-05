@@ -91,7 +91,7 @@ graph LR
 | T05 | 进行中 |  |  |
 | T06 | 已合并 | [#5](https://github.com/zkidp/rustdatalake/pull/5) | [T06](reports/T06.md) |
 | T07 | 已合并 | [#6](https://github.com/zkidp/rustdatalake/pull/6) | [T07](reports/T07.md) |
-| T08 | 进行中 |  |  |
+| T08 | 已合并（G1 通过，22/22 MATCH） | [#8](https://github.com/zkidp/rustdatalake/pull/8) | [T08](reports/T08.md) |
 | T09 | 未开始 |  |  |
 | T10 | 未开始 |  |  |
 | T11 | 未开始 |  |  |
