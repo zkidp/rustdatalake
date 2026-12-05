@@ -13,45 +13,20 @@ const LOCK: &str = include_str!("../../../versions.lock");
 const SERVICES: [&str; 3] = ["rustfs", "postgres", "lakekeeper"];
 const STARTUP_LIMIT: Duration = Duration::from_secs(120);
 
-fn image(component: &str) -> Result<&'static str> {
-    let prefix = format!("{component} = \"");
-    let image = LOCK
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix)?.split('"').next())
-        .with_context(|| format!("missing {component} image in versions.lock"))?;
-    ensure!(
-        image.contains("@sha256:"),
-        "{component} image needs a digest"
-    );
-    Ok(image)
-}
-
 #[test]
-#[ignore = "requires Docker Compose and OpenSSL"]
+#[ignore = "requires Docker Compose"]
 fn it_compose() -> Result<()> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let random = Command::new("openssl")
-        .args(["rand", "-hex", "86"])
-        .output()
-        .context("generate ephemeral test credentials with OpenSSL")?;
-    ensure!(random.status.success(), "openssl rand failed");
-    let random = std::str::from_utf8(&random.stdout)?.trim();
-    ensure!(
-        random.len() == 172 && random.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid openssl rand output"
-    );
-
-    let project = format!("rdl-it-{}", &random[..16]);
-    let vars = [
-        ("RUSTFS_IMAGE", image("rustfs")?),
-        ("POSTGRES_IMAGE", image("postgres")?),
-        ("LAKEKEEPER_IMAGE", image("lakekeeper")?),
-        ("POSTGRES_USER", "rdl_test"),
-        ("POSTGRES_PASSWORD", &random[16..64]),
-        ("LAKEKEEPER__PG_ENCRYPTION_KEY", &random[64..112]),
-        ("RUSTFS_ACCESS_KEY", &random[112..132]),
-        ("RUSTFS_SECRET_KEY", &random[132..172]),
-    ];
+    let mut vars = rdl_common::generate_credentials()?;
+    let project = format!("rdl-it-{}", vars["RUSTFS_ACCESS_KEY"].to_lowercase());
+    let versions = rdl_common::VersionsLock::parse(LOCK)?;
+    for (key, component) in [
+        ("RUSTFS_IMAGE", "rustfs"),
+        ("POSTGRES_IMAGE", "postgres"),
+        ("LAKEKEEPER_IMAGE", "lakekeeper"),
+    ] {
+        vars.insert(key.into(), versions.image(component)?.into());
+    }
 
     let directory = std::env::temp_dir().join(&project);
     fs::create_dir(&directory)?;
@@ -65,7 +40,7 @@ fn it_compose() -> Result<()> {
             options.mode(0o600);
         }
         let mut env = options.open(&env_path)?;
-        for (key, value) in vars {
+        for (key, value) in &vars {
             writeln!(env, "{key}={value}")?;
         }
         drop(env);
@@ -78,7 +53,7 @@ fn it_compose() -> Result<()> {
                 .arg(&env_path)
                 .args(["-p", &project, "-f", "deploy/compose.yaml"])
                 .args(args);
-            for (key, _) in vars {
+            for key in vars.keys() {
                 command.env_remove(key);
             }
             let output = command.output().context("execute Docker Compose")?;

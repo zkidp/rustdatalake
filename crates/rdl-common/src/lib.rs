@@ -1,4 +1,12 @@
-use std::{collections::HashMap, env, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod project;
+pub use project::{ProjectError, VersionsLock, ensure_env, generate_credentials};
 
 use aws_sdk_s3::{
     Client as S3Client,
@@ -55,10 +63,16 @@ impl Config {
     /// Read deploy/.env by default, with process variables taking precedence.
     /// RDL_ENV_FILE can select another file, for example for an isolated test stack.
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_project(Path::new("."))
+    }
+
+    /// Resolve the default env file against the project root; explicit overrides
+    /// retain their original meaning relative to the caller's working directory.
+    pub fn from_project(root: &Path) -> Result<Self, ConfigError> {
         let override_path = env::var_os("RDL_ENV_FILE");
         let path = override_path
             .as_ref()
-            .map_or_else(|| PathBuf::from("deploy/.env"), PathBuf::from);
+            .map_or_else(|| root.join("deploy/.env"), PathBuf::from);
         let mut file = HashMap::new();
         match dotenvy::from_path_iter(&path) {
             Ok(entries) => {
