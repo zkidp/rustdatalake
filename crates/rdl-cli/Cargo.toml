@@ -9,6 +9,7 @@ anyhow.workspace = true
 clap.workspace = true
 rdl-common = { path = "../rdl-common" }
 rdl-init = { path = "../rdl-init" }
+rdl-loader = { path = "../rdl-loader" }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 
 [dev-dependencies]
