@@ -26,25 +26,20 @@
 
 ---
 
-## MinIO 镜像长期保存（需开发者本人执行）
+## MinIO 镜像来源
 
-`versions.lock` 当前引用 Chainguard 公开构建的原生 MinIO 镜像（`cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7`，内含 `RELEASE.2026-11-23T00-10-37Z`，AGPLv3 许可），已在本任务中调通 Stack M 与 Stack J。
+Stack J 与 Stack M 使用 Chainguard 公开构建的原生 MinIO（`RELEASE.2026-11-23T00-10-37Z`，AGPLv3 许可）。为避免 Chainguard 免费镜像过期回收导致基准不可复现，开发者已把它原样复制到公开的 GHCR 仓库，`versions.lock` 引用的是这份副本：
 
-为避免 Chainguard 免费镜像未来过期回收导致基准不可复现，请开发者本人在登录 `ghcr.io` 后执行以下转存命令：
-
-```sh
-docker pull cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
-docker tag \
-  cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7 \
-  ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z
-docker push ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z
+```
+ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
 ```
 
-推送完成后，查看新 digest（`docker buildx imagetools inspect ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z`），将 `versions.lock` 的 `minio` 更新为：
+复制用的是 `docker buildx imagetools create`，它在仓库之间整体复制多架构索引（linux/amd64 + linux/arm64），所以 digest 与源镜像 `cgr.dev/chainguard/minio@sha256:33c0bd05…` 完全相同。不要用 `docker pull` + `docker push`：本地只会拉到当前架构，推送会因缺少其他架构的层而失败。
 
-```toml
-# 来源：Chainguard 公开构建的上游原生 MinIO（AGPLv3 许可），转存至 GHCR 以保障基准长期可复现。
-minio = "ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:<推送后的 digest>"
+```sh
+docker buildx imagetools create \
+  --tag ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z \
+  cgr.dev/chainguard/minio@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
 ```
 
 ---

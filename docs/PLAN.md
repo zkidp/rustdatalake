@@ -89,14 +89,14 @@ graph LR
 | T03 | 已合并 | [#3](https://github.com/zkidp/rustdatalake/pull/3) | [T03](reports/T03.md) |
 | T04 | 已合并 | [#4](https://github.com/zkidp/rustdatalake/pull/4) | [T04](reports/T04.md) |
 | T05 | 进行中 |  |  |
-| T06 | 审查中 | [#5](https://github.com/zkidp/rustdatalake/pull/5) |  |
+| T06 | 已合并 | [#5](https://github.com/zkidp/rustdatalake/pull/5) | [T06](reports/T06.md) |
 | T07 | 已合并 | [#6](https://github.com/zkidp/rustdatalake/pull/6) | [T07](reports/T07.md) |
-| T08 | 未开始 |  |  |
+| T08 | 进行中 |  |  |
 | T09 | 未开始 |  |  |
 | T10 | 未开始 |  |  |
 | T11 | 未开始 |  |  |
 | T12 | 未开始 |  |  |
-| T13 | 未开始 |  |  |
+| T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 未开始 |  |  |
 | T15 | 未开始 |  |  |
 | T16 | 未开始 |  |  |

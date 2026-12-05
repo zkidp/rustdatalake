@@ -2,7 +2,7 @@
 
 - **里程碑：** M5
 - **前置任务：** T08、T13
-- **范围：** `crates/rdl-bench`、`crates/rdl-cli` 中的 `bench` 子命令、`bench/profiles/{local,cloud}.toml`。
+- **范围：** `crates/rdl-bench`、`crates/rdl-cli` 中的 `bench` 子命令、`bench/profiles/{local,cloud}.toml`，以及第 9 条所需的 `crates/rdl-init` 健康检查改动。
 
 ## 目标
 
