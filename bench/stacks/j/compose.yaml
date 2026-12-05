@@ -83,15 +83,21 @@ services:
       dockerfile: Dockerfile.hms
       args:
         HIVE_METASTORE_IMAGE: ${HIVE_METASTORE_IMAGE:?copy the hive_metastore image reference from versions.lock}
-    image: rdl-bench-hms:4.2.1
+    image: rdl-bench-hms:3.1.3
+    # 幂等初始化 Postgres 中的 Hive Metastore schema，再启动 metastore 服务。
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if ! HADOOP_CLIENT_OPTS="-Xmx1G $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -info >/dev/null 2>&1; then
+          HADOOP_CLIENT_OPTS="-Xmx1G $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -initSchema
+        fi
+        export IS_RESUME=true
+        exec /entrypoint.sh
     environment:
+      SERVICE_NAME: metastore
       DB_DRIVER: postgres
-      DEFAULT_FS: "file://"
-      HIVE_WAREHOUSE_PATH: /opt/hive/data/warehouse
-      S3_ENDPOINT_URL: http://minio:9000
-      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?required}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?required}
-      SERVICE_OPTS: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${POSTGRES_USER:?required} -Djavax.jdo.option.ConnectionPassword=${POSTGRES_PASSWORD:?required} -Dmetastore.disallow.incompatible.col.type.changes=false"
+      SERVICE_OPTS: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${POSTGRES_USER:?required} -Djavax.jdo.option.ConnectionPassword=${POSTGRES_PASSWORD:?required} -Dhive.metastore.warehouse.dir=file:///opt/hive/data/warehouse -Dhive.metastore.disallow.incompatible.col.type.changes=false"
     depends_on:
       postgres:
         condition: service_healthy
