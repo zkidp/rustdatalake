@@ -5,6 +5,7 @@ use rdl_common::Config;
 use rdl_init::{InitError, StepOutcome};
 
 mod seed;
+mod sql;
 
 #[derive(Parser)]
 #[command(
@@ -36,10 +37,7 @@ enum Command {
     /// Load a sample dataset.
     Seed(seed::SeedArgs),
     /// Open a SQL terminal or execute a query.
-    Sql {
-        #[arg(short = 'e', value_name = "QUERY")]
-        query: Option<String>,
-    },
+    Sql(sql::SqlArgs),
     /// Compact an Iceberg table.
     Compact {
         table: String,
@@ -137,6 +135,15 @@ fn main() -> ExitCode {
         Command::Init { timeout_secs } => return run_init(timeout_secs),
         Command::Seed(args) => {
             return match seed::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Command::Sql(args) => {
+            return match sql::run(args) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("error: {error:#}");
