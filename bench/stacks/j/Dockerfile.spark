@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+ARG SPARK_IMAGE
+FROM ${SPARK_IMAGE}
+
+# 预置固定版本的 Iceberg Spark 4.1 runtime 与 AWS S3FileIO bundle（见 versions.lock）
+# 避免每次调用 spark-sql 时访问 Maven Central，确保冷启动与查询计时可复现。
+ARG ICEBERG_VERSION=1.12.0
+ARG ICEBERG_SPARK_RUNTIME_SHA256=3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82
+ARG ICEBERG_AWS_BUNDLE_SHA256=dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08d6cec029c46cd66d957
+
+USER root
+RUN set -eu; \
+    curl -fsSL "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/${ICEBERG_VERSION}/iceberg-spark-runtime-4.1_2.13-${ICEBERG_VERSION}.jar" \
+      -o "/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-${ICEBERG_VERSION}.jar"; \
+    echo "${ICEBERG_SPARK_RUNTIME_SHA256}  /opt/spark/jars/iceberg-spark-runtime-4.1_2.13-${ICEBERG_VERSION}.jar" | sha256sum -c -; \
+    curl -fsSL "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/${ICEBERG_VERSION}/iceberg-aws-bundle-${ICEBERG_VERSION}.jar" \
+      -o "/opt/spark/jars/iceberg-aws-bundle-${ICEBERG_VERSION}.jar"; \
+    echo "${ICEBERG_AWS_BUNDLE_SHA256}  /opt/spark/jars/iceberg-aws-bundle-${ICEBERG_VERSION}.jar" | sha256sum -c -; \
+    mkdir -p /opt/spark/conf; \
+    chown -R spark:spark /opt/spark/conf /opt/spark/jars
+USER spark

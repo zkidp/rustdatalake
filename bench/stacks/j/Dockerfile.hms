@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+ARG HIVE_METASTORE_IMAGE
+FROM ${HIVE_METASTORE_IMAGE}
+
+# 注入固定版本的 PostgreSQL JDBC 驱动（见 versions.lock / docs/research.md Q9）
+ARG POSTGRES_JDBC_VERSION=42.7.15
+ARG POSTGRES_JDBC_SHA256=9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881
+
+USER root
+RUN set -eu; \
+    curl -fsSL "https://repo1.maven.org/maven2/org/postgresql/postgresql/${POSTGRES_JDBC_VERSION}/postgresql-${POSTGRES_JDBC_VERSION}.jar" \
+      -o "/opt/hive/lib/postgresql-${POSTGRES_JDBC_VERSION}.jar"; \
+    echo "${POSTGRES_JDBC_SHA256}  /opt/hive/lib/postgresql-${POSTGRES_JDBC_VERSION}.jar" | sha256sum -c -; \
+    mkdir -p /opt/hive/data/warehouse; \
+    chown -R hive:hive /opt/hive/lib /opt/hive/data/warehouse
+USER hive
