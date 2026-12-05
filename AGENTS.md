@@ -44,7 +44,12 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 用途：
   - 跑需要 Docker 的集成测试（`cargo test -- --ignored`）；
   - 跑 T15 本机阶段基准。这台机器能直接读 cgroup，采样比 Windows 上的 Docker Desktop 准。
-- 工作目录放在 `~/work/rustdatalake`。同步代码用 `git clone` 或 `git pull`，不要用 scp 覆盖。
+- 工作目录按任务分开：`~/work/rustdatalake-Txx`，例如 `~/work/rustdatalake-T06`。在里面 `git clone` 一份，再切到自己的分支；不要用 scp 覆盖，也不要动其他任务的目录。
+- **多个代理会同时使用这台服务器。** compose 的端口（9000、9001、8181）是固定的，同一时间只能有一套栈在运行。所有 Docker 操作都要在一把排他锁里完成，拿不到锁就等：
+  ```sh
+  ssh rdl-dev 'cd ~/work/rustdatalake-Txx && flock /tmp/rdl-docker.lock -c "cargo test -- --ignored; docker compose -f deploy/compose.yaml down -v"'
+  ```
+  锁里的最后一步必须是清理，保证释放锁时不留下任何容器或数据卷。不要在锁外启动 compose。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
