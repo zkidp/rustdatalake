@@ -85,7 +85,7 @@ graph LR
 | 任务 | 状态 | 分支 / PR | 报告 |
 | --- | --- | --- | --- |
 | T01 | 已合并 | [#1](https://github.com/zkidp/rustdatalake/pull/1) | [T01](reports/T01.md) |
-| T02 | 未开始 |  |  |
+| T02 | 已合并（G0 通过） | [#2](https://github.com/zkidp/rustdatalake/pull/2) | [T02](reports/T02.md) |
 | T03 | 未开始 |  |  |
 | T04 | 未开始 |  |  |
 | T05 | 未开始 |  |  |
