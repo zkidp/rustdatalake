@@ -29,6 +29,12 @@
    - `summary.csv`：每套栈每个规模一行，含各项指标的中位数、最小值、最大值；
    - `manifest.json`：机器信息（CPU 型号、核数、内存、OS、内核、Docker 版本）、所有镜像 digest、git commit、种子和 profile。
 7. **失败处理**：FAIL 和 MISMATCH 都照实记录，不重试，也不替换成别的查询；整轮跑完后在终端打印汇总表。
+8. **J 栈计时口径（T13 遗留）**：T13 的手动验证是每条查询单独启动一次 `spark-sql`，测出的时间包含 JVM 启动，和 DataFusion 比不公平。T14 要做到：
+   - 在同一个 Spark 会话里依次执行一轮的全部查询，每条查询单独计时（例如用一个长驻的 `spark-sql` 进程或 Spark Thrift Server，由 Rust 驱动），`exec_ms` 只包含查询本身；
+   - Spark 会话的启动时间单独记录（例如 `queries.csv` 中一行 `query=session_start`），并计入冷启动时间；
+   - 在 manifest 中写明 J 栈用的是哪种方式。
+9. **M 栈初始化（T13 遗留）**：`rdl-init` 目前只认 RustFS 的健康检查路径 `/health/ready`，而 MinIO 是 `/minio/health/ready`。T14 让 M 栈也能走 `rdl init`（例如在 `rdl-init` 中按配置选择健康检查路径），不再依赖 `bench/stacks/README.md` 里的手工 curl 步骤。
+10. **镜像引用**：三套栈的镜像一律从 `versions.lock` 读取并带 digest；MinIO 用 `ghcr.io/zkidp/minio` 的转存副本。
 
 ## 验收
 
