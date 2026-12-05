@@ -3,3 +3,14 @@ name = "rdl-sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+datafusion = "=54.2.0"
+iceberg = "=0.11.0"
+iceberg-catalog-rest = "=0.11.0"
+iceberg-datafusion = "=0.11.0"
+iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
+rdl-common = { path = "../rdl-common" }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+typetag = "0.2.23"
