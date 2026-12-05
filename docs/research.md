@@ -1,0 +1,340 @@
+# T02 调研与版本冻结结论（闸门 G0）
+
+调研日期：2026-12-05。所有结论均以当日核验的上游源码、官方文档、Release Notes、crates.io 元数据及容器镜像 manifest 为准，对应版本已冻结至 [`versions.lock`](../versions.lock)。
+
+## G0 闸门总览
+
+**G0 结论：通过。**
+
+- Q1–Q10 全部有明确结论与一手证据支撑，不存在阻塞项目的硬性缺口。
+- Q10 未发现与本项目同等的端到端 Rust vs JVM 湖仓基准，不触发停止规则。
+- Q7 确认 Arroyo 已具备 Iceberg REST Catalog sink 且项目活跃（`v0.16.0` 于 2026-11-17 发布，近 6 个月 110 次提交），T10 无需推迟，但需绕过其源码中 `s3.path-style-access` 映射缺陷。
+- 发现若干需在后续任务卡重点处理的工程细节（详见各节“对设计的影响”）：
+  1. `tpchgen-arrow 4.0.0` 依赖 `arrow 59/60`，与 `iceberg 0.11.0` / `datafusion 54.2.0` 的 `arrow 58.4` 存在主版本冲突（T07 改用零依赖 `tpchgen 4.0.0` 直接构建 `arrow 58.4` `RecordBatch`）。
+  2. `nimtable/iceberg-compaction` 未发布至 crates.io，且绑定 `risingwavelabs/iceberg-rust` fork 与 `nightly-2026-03-05` 工具链（T11 需隔离在独立二进制/容器镜像中构建，避免污染主 workspace）。
+  3. MinIO 上游已归档 `minio/minio` 并下线 Docker Hub（404）与 Quay（401）匿名拉取，基线栈改用 Chainguard 公开构建的原生 MinIO 镜像 `cgr.dev/chainguard/minio` 并固定 digest。
+
+| # | 问题简述 | 结论 | 影响任务 |
+| --- | --- | --- | --- |
+| Q1 | `iceberg` + `iceberg-catalog-rest` 对 Lakekeeper 建表/追加/读快照 | **是** | T04、T07 |
+| Q2 | `iceberg-datafusion` 注册整个 namespace 查询与写入 | **部分（查询完整；写入仅 Append，DDL/缓存有限制）** | T06 |
+| Q3 | Rust TPC-H 生成器、Arrow RecordBatch 与 dbgen 一致性 | **部分（`tpchgen`/`tpchgen-arrow` 与 dbgen 逐字节一致，但 Arrow 主版本错位）** | T07 |
+| Q4 | RustFS 稳定版及 path-style / multipart / ListObjectsV2 / 条件写入 | **是（1.0.7 稳定版均支持，条件写入需带引号 ETag）** | T03 |
+| Q5 | Lakekeeper bootstrap / warehouse `s3-compat` / 对 RustFS 凭证下发 | **是（支持 STS 下发与 remote signing，需在 T04 实测 RustFS STS）** | T04 |
+| Q6 | RisingWave Iceberg REST sink / 关闭单表内置 compaction / RustFS 状态存储 | **是** | T09、T11 |
+| Q7 | Arroyo Iceberg sink / REST + S3 endpoint / 默认端口 / 近 6 月活跃度 | **部分（有 REST sink、端口 5115、活跃；S3 path-style 映射有源码 bug 需显式传 `storage.*`）** | T10 |
+| Q8 | `iceberg-compaction` 对接 REST catalog / 调用形式 / 并发冲突处理 | **部分（纯库、可接 REST、带乐观锁重试；但绑定 fork 与 nightly）** | T11 |
+| Q9 | 基线栈 J（Spark + Iceberg + HMS standalone + MinIO）兼容组合 | **是（Spark 3.5.10 + Iceberg 1.12.0 + HMS 4.2.1；MinIO 需改用 Chainguard 构建）** | T13 |
+| Q10 | `ostrium-labs/loams` 或其他项目是否已有同等 JVM 湖仓对比基准 | **否（不触发停止规则）** | G0 |
+
+---
+
+## Q1：`iceberg` 与 `iceberg-catalog-rest` 对 Lakekeeper 建表、追加写入、读快照
+
+### 结论
+
+**是。** `iceberg 0.11.0` 与 `iceberg-catalog-rest 0.11.0`（2026-11-03 发布）完整支持标准 Iceberg REST Catalog 协议，包括 `GET /v1/config`（含服务端通告端点解析）、创建 namespace/表（`create_table`）、通过 `DataFileWriter` 写 Parquet 并使用 `Transaction::fast_append()` 提交新快照，以及通过 `table.scan()` 读取快照数据。Lakekeeper 自身底层亦基于 `iceberg-rust`，与该协议天然兼容。
+
+需要注意的是，自 `0.11.0` 起对象存储后端已拆分到独立 crate（如 `iceberg-storage-opendal 0.11.0`），初始化 `RestCatalogBuilder` 时需显式挂载 `OpenDalStorageFactory::S3`。
+
+### 证据链接
+
+- [apache/iceberg-rust v0.11.0 Release Notes](https://github.com/apache/iceberg-rust/releases/tag/v0.11.0)（包含 `parse server-advertised endpoints from GET /v1/config`、DataFusion 54 升级及 CI 使用 RustFS）
+- [crates/integration_tests/tests/conflict_commit_test.rs (v0.11.0)](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/integration_tests/tests/conflict_commit_test.rs)（展示 `RestCatalogBuilder` + `OpenDalStorageFactory::S3`、`create_table`、`DataFileWriter`、`Transaction::fast_append()` 完整链路）
+- [crates.io: iceberg 0.11.0](https://crates.io/crates/iceberg/0.11.0)、[crates.io: iceberg-catalog-rest 0.11.0](https://crates.io/crates/iceberg-catalog-rest/0.11.0)、[crates.io: iceberg-storage-opendal 0.11.0](https://crates.io/crates/iceberg-storage-opendal/0.11.0)
+
+### 对设计的影响
+
+- **T04 / T07**：除 `iceberg`、`iceberg-catalog-rest` 外，还需引入 `iceberg-storage-opendal = "0.11.0"`（启用 `opendal-s3` feature），并在构建 `RestCatalog` 时调用 `.with_storage_factory(Arc::new(OpenDalStorageFactory::S3 { customized_credential_load: None }))`。
+- **版本对齐**：`iceberg 0.11.0` 依赖 `arrow-* ^58.4` 与 `parquet ^58.4`，`rdl-loader`（T07）写入的 `RecordBatch` 必须与 `arrow 58.4` 对齐。
+
+---
+
+## Q2：`iceberg-datafusion` 注册整个 namespace 查询与写入能力
+
+### 结论
+
+**部分。**
+
+- **整库/整 namespace 注册查询：是。** `IcebergCatalogProvider::try_new(Arc<dyn Catalog>)` 会自动列举 REST catalog 中全部 namespace 并为每个 namespace 构造 `IcebergSchemaProvider` 及表级 `IcebergTableProvider`（同时暴露 `<table>$snapshots` 等元数据表）。每次 `scan()` 都会向 catalog 重新拉取最新表元数据，因此能实时看到流写入或 compaction 产生的新快照。
+- **元数据缓存限制**：`IcebergCatalogProvider` 与 `IcebergSchemaProvider` 在构造时一次性快照 namespace 和表列表，源码中明确标注 `TODO: schemas/tables might become stale`；如果会话启动后外部新建了表，需重新构造 `IcebergCatalogProvider` 才能发现新表。
+- **写入能力：部分。** `IcebergTableProvider::insert_into` 已实现 `INSERT INTO` 的 **Append** 写入（支持分区表与 fanout 写入，写入后由 `IcebergCommitExec` 提交事务），但不支持 `INSERT OVERWRITE`（返回 `DataFusionError::NotImplemented`）。`IcebergSchemaProvider::register_table` 仅支持注册空表（`CREATE TABLE`），不支持直接注册含数据的表；支持 `deregister_table`（`DROP TABLE`）。
+
+### 证据链接
+
+- [crates/integrations/datafusion/src/catalog.rs (v0.11.0)](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/integrations/datafusion/src/catalog.rs)（`IcebergCatalogProvider::try_new` 列举全部 namespace 及缓存 TODO）
+- [crates/integrations/datafusion/src/schema.rs (v0.11.0)](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/integrations/datafusion/src/schema.rs)（`IcebergSchemaProvider`、`register_table`、`deregister_table`、元数据表 `$snapshots` 等）
+- [crates/integrations/datafusion/src/table/mod.rs (v0.11.0)](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/integrations/datafusion/src/table/mod.rs)（`IcebergTableProvider::scan` 自动刷新与 `insert_into` 仅支持 `InsertOp::Append`）
+- [crates.io: iceberg-datafusion 0.11.0](https://crates.io/crates/iceberg-datafusion/0.11.0)（依赖 `datafusion ^54`）
+
+### 对设计的影响
+
+- **T06（`rdl sql`）**：
+  - `datafusion` 必须锁定到 **`54.2.0`**（而非 crates.io 最新主版 `56.0.0`），以与 `iceberg-datafusion 0.11.0` 的 `datafusion ^54` 严格兼容。
+  - 在 `rdl sql` REPL 模式中，如用户执行建表或外部新建表，可提供刷新命令或在每次 `-e` 非交互执行时重新初始化 `IcebergCatalogProvider`。
+  - `rdl sql` 可直接支持 `SELECT` 与追加型 `INSERT INTO`，满足设计文档对批查询与演示的需求。
+
+---
+
+## Q3：Rust TPC-H 数据生成器（`tpchgen` / `tpchgen-arrow`）与 `dbgen` 一致性
+
+### 结论
+
+**部分（生成器与 dbgen 逐字节一致，但 `tpchgen-arrow` 与 `iceberg 0.11.0` 的 Arrow 主版本不兼容）。**
+
+- `datafusion-contrib/tpcgen-rs`（原 `clflushopt/tpchgen-rs`）提供纯 Rust、Apache-2.0 许可的 `tpchgen 4.0.0`（零依赖核心库）与 `tpchgen-arrow 4.0.0`（直接产出 `RecordBatch` 迭代器），多核常量内存，且 CI 将单分片与多分片输出与官方 TPC-H `dbgen` 进行**逐字节一致性校验**。
+- **版本兼容性隐患**：经查 crates.io 与 `tpchgen-arrow/Cargo.toml`，`tpchgen-arrow 4.0.0` 仅支持 `arrow ^59` / `arrow ^60`，`3.0.0` 支持 `arrow ^59`，`2.0.2` 支持 `arrow ^57.1`——**没有任何发布版本支持 `arrow 58`**，而 `iceberg 0.11.0` 与 `datafusion 54.2.0` 锁定在 `arrow 58.4`。
+
+### 证据链接
+
+- [datafusion-contrib/tpcgen-rs README](https://github.com/datafusion-contrib/tpcgen-rs/blob/main/README.md)（说明零依赖 `tpchgen`、`tpchgen-arrow` 及与参考 `dbgen` 的逐字节测试策略）
+- [datafusion-contrib/tpcgen-rs tpchgen-arrow/Cargo.toml](https://github.com/datafusion-contrib/tpcgen-rs/blob/main/tpchgen-arrow/Cargo.toml)（仅提供 `arrow_59` 与 `arrow_60` feature）
+- [crates.io: tpchgen 4.0.0](https://crates.io/crates/tpchgen/4.0.0)、[crates.io: tpchgen-arrow 4.0.0](https://crates.io/crates/tpchgen-arrow/4.0.0)
+
+### 对设计的影响
+
+- **T07（`rdl-loader`）**：`versions.lock` 冻结零依赖的 **`tpchgen = "4.0.0"`**，不直接引入 `tpchgen-arrow`。`rdl-loader` 消费 `tpchgen` 的 8 张表类型化行迭代器，直接用工作区统一的 `arrow 58.4` builder 构造 `RecordBatch`（与 `iceberg 0.11.0` 零版本冲突、无双份 Arrow 依赖编译开销，同时 100% 保持与官方 `dbgen` 相同的行数据、日期与定点数精度）。
+
+---
+
+## Q4：RustFS 当前稳定版本及 S3 关键特性支持
+
+### 结论
+
+**是。** RustFS 当前最新稳定版本为 **`1.0.7`**（2026-11-26 发布），官方容器镜像为 `rustfs/rustfs:1.0.7`（支持 `linux/amd64` 与 `linux/arm64`）。
+
+- **Path-style 访问**：完整支持（默认方式，端口 `9000` 为 S3 API、`9001` 为控制台）。
+- **Multipart Upload**：完整支持 `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` / `AbortMultipartUpload` 及分片复制，具备端到端回归测试。
+- **`ListObjectsV2`**：完整支持（含分页、前缀、分隔符与元数据扩展）。
+- **条件写入（`If-None-Match` / `If-Match`）**：支持 `PutObject` 与 `CompleteMultipartUpload` 的条件写前置检查及策略条件键（`s3:if-none-match` / `s3:if-match`）。需注意底层 S3 解析严格遵循 RFC 9110，客户端传入 `If-Match` / `If-None-Match` 的 ETag 值必须带双引号（如 `"etag"`），否则解析报错。
+- **STS（`AssumeRole`）**：`1.0.7` 具备 STS 实现并包含 `AssumeRole` 与内联 session policy 支持（在 `1.0.7` 中专门合入了 STS 根凭据校验与内联策略 ID 修复）。
+- **上游验证信号**：`apache/iceberg-rust` 在 `v0.11.0` 周期中已将自身 CI 对象存储从 MinIO 切换为 RustFS（PR #3271 / #3273）。
+
+### 证据链接
+
+- [rustfs/rustfs 1.0.7 Release Notes](https://github.com/rustfs/rustfs/releases/tag/1.0.7)（含 STS 与 S3 兼容性修复）
+- [rustfs/rustfs E2E 测试目录 (1.0.7)](https://github.com/rustfs/rustfs/tree/1.0.7/crates/e2e_test/src)（含 `multipart_auth_test.rs`、`multipart_upload_id_test.rs`、`list_objects_v2_pagination_test.rs`、`conditional_write_policy_test.rs`、`sts_query_compat_test.rs`）
+- [rustfs/rustfs conditional_write_policy_test.rs (1.0.7)](https://github.com/rustfs/rustfs/blob/1.0.7/crates/e2e_test/src/conditional_write_policy_test.rs)
+- [apache/iceberg-rust PR #3271 (replace MinIO with RustFS)](https://github.com/apache/iceberg-rust/pull/3271)
+
+### 对设计的影响
+
+- **T03**：可放心冻结 `rustfs/rustfs:1.0.7`；环境变量使用 `RUSTFS_ACCESS_KEY`、`RUSTFS_SECRET_KEY`、`RUSTFS_VOLUMES=/data`、`RUSTFS_ADDRESS=0.0.0.0:9000`、`RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001`（或 `RUSTFS_CONSOLE_ENABLE` 控制）。
+- 全栈保持 S3 path-style 访问；如后续使用条件写入，确保 SDK 发送合规的带引号 ETag（`aws-sdk-s3` / `opendal` 默认合规）。
+
+---
+
+## Q5：Lakekeeper 稳定版 API、`s3-compat` 完整配置及对 RustFS 凭证下发
+
+### 结论
+
+**是。** Lakekeeper 当前最新稳定版为 **`v0.15.1`**（2026-11-15 发布，镜像 `quay.io/lakekeeper/catalog:v0.15.1`，支持 `linux/amd64` 与 `linux/arm64`）。
+
+1. **Bootstrap API**：`POST /management/v1/bootstrap`
+   - 最小请求体：`{"accept-terms-of-use": true}`（无鉴权 / `LAKEKEEPER__AUTHZ_BACKEND=allowall` 时无需 `Authorization` 头；若已初始化则拒绝重复 bootstrap，返回冲突状态码）。
+   - `LAKEKEEPER__ENABLE_DEFAULT_PROJECT` 默认为 `true`，会自动创建 NIL Project ID（`00000000-0000-0000-0000-000000000000`），使客户端可按裸 warehouse 名称连接。
+   - **前置步骤**：启动 `serve` 前须运行一次 `lakekeeper migrate`（需要 Postgres 扩展 `uuid-ossp`、`pgcrypto`、`pg_trgm`、`btree_gin`、`btree_gist`，若连接角色具备 `CREATE` 权限会自动安装）。
+2. **Warehouse API**：`POST /management/v1/warehouse`（`s3-compat` flavor 完整配置）
+   ```json
+   {
+     "warehouse-name": "lake",
+     "storage-profile": {
+       "type": "s3",
+       "flavor": "s3-compat",
+       "bucket": "lake",
+       "region": "us-east-1",
+       "endpoint": "http://rustfs:9000",
+       "path-style-access": true,
+       "sts-enabled": true,
+       "remote-signing-enabled": true
+     },
+     "storage-credential": {
+       "type": "s3",
+       "credential-type": "access-key",
+       "aws-access-key-id": "<RUSTFS_ACCESS_KEY>",
+       "aws-secret-access-key": "<RUSTFS_SECRET_KEY>"
+     },
+     "delete-profile": { "type": "hard" }
+   }
+   ```
+   - 必填字段：`bucket`、`region`、`sts-enabled`。
+   - `s3-compat` 下 `sts-role-arn` 可省略（无角色直接调用 STS），`sts-endpoint` 默认复用 `endpoint`，`remote-signing-enabled` 默认 `true`，`sts-token-validity-seconds` 默认 `3600`。
+3. **对 RustFS 凭证下发（STS / Remote Signing）**：
+   - Lakekeeper 支持三种数据面访问模式，由客户端 `X-Iceberg-Access-Delegation` 头选择：`vended-credentials`（STS 临时凭证）、`remote-signing`（SigV4 远程签名）、`client-managed`（客户端自持凭据）。
+   - RustFS `1.0.7` 实现了 AWS STS `AssumeRole` 与内联 session policy（见 Q4），理论上可支持 `sts-enabled: true`；但 Lakekeeper 官方文档目前明确声明 STS 实测对象为 AWS、Silo 与 SeaweedFS，尚未将 RustFS 列入官方实测矩阵，且部分客户端（如 Q7 中的 Arroyo）未映射 `s3.session-token`。
+   - **稳妥策略**：T04 建 warehouse 时实测 `sts-enabled: true` 对 RustFS 的存储校验（创建 warehouse 时 Lakekeeper 会自动验证 STS/S3 连通性）；若 RustFS STS 与 Lakekeeper 存在策略字段差异，则降级为 `sts-enabled: false` + `remote-signing-enabled: true`，并允许客户端（如 DataFusion / RisingWave / Arroyo）按需使用 remote signing 或 `client-managed` 静态凭据。
+
+### 证据链接
+
+- [lakekeeper/lakekeeper v0.15.1 Release Notes](https://github.com/lakekeeper/lakekeeper/releases/tag/v0.15.1)
+- [Lakekeeper Bootstrap 文档 (v0.15.1)](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/docs/docs/bootstrap.md)
+- [Lakekeeper Storage 总览：Vended Credentials / Remote Signing (v0.15.1)](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/docs/docs/storage.md)
+- [Lakekeeper S3 Storage Profile 完整参数与 `s3-compat` 示例 (v0.15.1)](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/docs/docs/storage-s3.md)
+- [Lakekeeper Configuration 参考 (v0.15.1)](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/docs/docs/configuration.md)
+
+### 对设计的影响
+
+- **T03**：`deploy/compose.yaml` 中须包含 `lakekeeper-migrate` 一次性服务（`command: ["migrate"]`），主服务 `lakekeeper` 通过 `depends_on: { lakekeeper-migrate: { condition: service_completed_successfully } }` 启动，并配置 `LAKEKEEPER__PG_DATABASE_URL_READ`、`LAKEKEEPER__PG_DATABASE_URL_WRITE`、`LAKEKEEPER__PG_ENCRYPTION_KEY`、`LAKEKEEPER__AUTHZ_BACKEND=allowall`。
+- **T04**：`rdl init` 需按上述精确 JSON schema 调用 `/management/v1/bootstrap` 与 `/management/v1/warehouse`，并在 warehouse 已存在时通过 `GET /management/v1/warehouse` 校验 `bucket`、`endpoint`、`path-style-access` 等配置一致性。注意 `storage-profile` 中 `sts-enabled` 是必填布尔字段。
+- **并发提示**：`querygraph/catalog-bench` 曾报告 Lakekeeper 0.13.3 在 8 并发写同一表时出现 Postgres deadlock（HTTP 503）；本项目的流引擎按设计各写独立表（`demo.orders_rw`、`demo.orders_arroyo`），且已采用最新 `v0.15.1`。
+
+---
+
+## Q6：RisingWave 稳定版 Iceberg REST sink、内置 compaction 开关与 RustFS 状态存储
+
+### 结论
+
+**是。** RisingWave 当前最新稳定版为 **`v3.1.2`**（2026-11-23 发布，镜像 `risingwavelabs/risingwave:v3.1.2`，支持 `linux/amd64` 与 `linux/arm64`）。
+
+1. **Iceberg Sink 接 REST Catalog 所需参数**（见 `IcebergCommon` 与 `IcebergConfig` 源码）：
+   - Catalog 参数：`catalog.type = 'rest'`、`catalog.uri = 'http://lakekeeper:8181/catalog'`、`warehouse.path = 'lake'`（对应 Lakekeeper warehouse 名）、`database.name = 'demo'`、`table.name = 'orders_rw'`。
+   - S3 参数：`s3.endpoint = 'http://rustfs:9000'`、`s3.region = 'us-east-1'`、`s3.access.key = '...'`、`s3.secret.key = '...'`、`s3.path.style.access = 'true'`（若使用 Lakekeeper vended credentials 也可配置 `vended_credentials = 'true'`）。
+   - 写入模式：`type = 'append-only'`（或 `upsert`）、`create_table_if_not_exists = 'true'`。
+2. **关闭单张表的内置 Iceberg compaction**：**支持，且默认即为关闭。** 在 `IcebergConfig` 中 `enable_compaction` 默认为 `false`（`#[serde(rename = "enable_compaction", default)]`），建 sink 时显式写 `enable_compaction = 'false'`（并且可通过 `ALTER SINK` 动态调整），即可确保单表不会触发 RisingWave 内置 Iceberg compaction，避免与外部 `iceberg-compaction` 并发冲突。
+3. **状态存储使用 RustFS（`hummock+s3` 自定义 endpoint）**：**支持。** 通过环境变量即可将 Hummock 状态存储指向 RustFS 桶 `stream-state`：
+   - `RW_STATE_STORE=hummock+s3://stream-state`
+   - `RW_DATA_DIRECTORY=hummock`
+   - `RW_S3_ENDPOINT=http://rustfs:9000`
+   - `RW_IS_FORCE_PATH_STYLE=true`
+   - `RW_DO_NOT_CONFIG_BUCKET_LIFECYCLE=true`
+   - `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_REGION=us-east-1`
+   - 该组合（RisingWave v3.1 + RustFS + Lakekeeper + Postgres）已在 `ostrium-labs/loams` 的 `bench/stream/compose.yaml` 实盘验证。
+
+### 证据链接
+
+- [risingwavelabs/risingwave v3.1.2 Release Notes](https://github.com/risingwavelabs/risingwave/releases/tag/v3.1.2)
+- [src/connector/src/connector_common/iceberg/mod.rs (v3.1.2)](https://github.com/risingwavelabs/risingwave/blob/v3.1.2/src/connector/src/connector_common/iceberg/mod.rs)（`IcebergCommon` 全部 REST 与 S3 参数定义）
+- [src/connector/src/sink/iceberg/config.rs (v3.1.2)](https://github.com/risingwavelabs/risingwave/blob/v3.1.2/src/connector/src/sink/iceberg/config.rs)（`enable_compaction` 默认 `false` 及 `compaction_interval_sec` 配置）
+- [ostrium-labs/loams bench/stream/compose.yaml](https://github.com/ostrium-labs/loams/blob/main/bench/stream/compose.yaml)（RisingWave 3.1.x 使用 `hummock+s3` 连接 RustFS 的完整 compose 示例）
+
+### 对设计的影响
+
+- **T09**：在 `deploy/compose.risingwave.yaml` 中可用单容器 `standalone` 模式（或最小角色组合）连接常驻 Postgres（独立库）与 RustFS `stream-state` 桶，务必设置 `RW_IS_FORCE_PATH_STYLE=true` 与 `RW_DO_NOT_CONFIG_BUCKET_LIFECYCLE=true`。
+- **T09 / T11**：创建 `demo.orders_rw` sink 时显式指定 `enable_compaction = 'false'`，严格落实设计取舍，防止与 `iceberg-compaction` 争抢提交。
+
+---
+
+## Q7：Arroyo Iceberg sink、REST Catalog、S3 兼容 endpoint、端口与活跃度
+
+### 结论
+
+**部分（功能具备、活跃度高、可纳入 T10；但 S3 兼容路径样式与 STS token 映射存在源码缺陷，需通过显式 `storage.*` 参数规避）。**
+
+1. **Iceberg Sink 与 REST Catalog**：**支持。** Arroyo `v0.16.0` 内置原生 `iceberg` sink 连接器（`crates/arroyo-connectors/src/filesystem/iceberg.rs`），基于 `iceberg-catalog-rest` 实现，仅支持 `catalog.type = 'rest'`（参数：`catalog.rest.url`、`catalog.warehouse`、`catalog.rest.token`、`namespace`、`table_name`），输出格式必须为 Parquet，提交采用幂等 `arroyo.commit-id` + `fast_append()`。
+2. **S3 兼容 Endpoint**：**支持，但有两处源码缺陷需规避**（详见 `crates/arroyo-connectors/src/filesystem/sink/iceberg/mod.rs`）：
+   - 缺陷 A：在 `get_storage_provider()` 中，代码将 catalog 返回的 `config` 映射为 `our_config` 后，错误地执行了 `our_config.remove("s3.path-style-access")`（而非 `config.remove(...)`），导致从 REST catalog 下发的 `s3.path-style-access` 永远不会被转换成 `virtual_hosted_style_request`。
+   - 缺陷 B：`CONFIG_MAPPINGS` 仅映射了 `s3.region`、`s3.endpoint`、`s3.access-key-id`、`s3.secret-access-key` 四项，**未映射 `s3.session-token`**，若 Lakekeeper 下发 STS 临时凭证会缺少 session token。
+   - **规避方式**：`get_storage_provider()` 会将用户在 SQL `WITH (...)` 中传入的 `storage.*` 选项直接覆盖写入 `our_config` 并传给 `StorageProvider::for_url_with_options`。因此在 DDL 中显式传入 `'storage.aws_endpoint' = 'http://rustfs:9000'`、`'storage.virtual_hosted_style_request' = 'false'`、`'storage.aws_allow_http' = 'true'`、`'storage.aws_region' = 'us-east-1'`、`'storage.aws_access_key_id'`、`'storage.aws_secret_access_key'` 即可绕过两处缺陷。
+3. **默认端口**（确认自 `crates/arroyo-rpc/default.toml`）：
+   - **API / Web UI HTTP 端口：`5115`**（`[api] http-port = 5115`）
+   - 其他内部端口：Admin HTTP `5114`、Controller RPC `5116`、Compiler RPC `5117`、Node RPC `5118`。
+4. **近 6 个月提交与发版活跃度**：**活跃。** 2026-06-05 至 2026-12-05 共 **110 次提交**（最近一次提交 2026-11-25），并于 **2026-11-17** 发布了重大版本 **`v0.16.0`**（合并 140+ PR，Cloudflare Basin Pipelines 托管服务 GA，且已启动 0.17 / 1.0 开发）。
+
+### 证据链接
+
+- [ArroyoSystems/arroyo v0.16.0 Release Notes](https://github.com/ArroyoSystems/arroyo/releases/tag/v0.16.0)
+- [crates/arroyo-connectors/src/filesystem/iceberg.rs (v0.16.0)](https://github.com/ArroyoSystems/arroyo/blob/v0.16.0/crates/arroyo-connectors/src/filesystem/iceberg.rs)
+- [crates/arroyo-connectors/src/filesystem/config.rs (v0.16.0)](https://github.com/ArroyoSystems/arroyo/blob/v0.16.0/crates/arroyo-connectors/src/filesystem/config.rs)（`IcebergRestCatalog` 与 `IcebergSink` 选项定义）
+- [crates/arroyo-connectors/src/filesystem/sink/iceberg/mod.rs (v0.16.0)](https://github.com/ArroyoSystems/arroyo/blob/v0.16.0/crates/arroyo-connectors/src/filesystem/sink/iceberg/mod.rs)（`CONFIG_MAPPINGS`、`get_storage_provider()` bug 及 `storage_options` 覆盖逻辑）
+- [crates/arroyo-rpc/default.toml (v0.16.0)](https://github.com/ArroyoSystems/arroyo/blob/v0.16.0/crates/arroyo-rpc/default.toml)（默认端口 `5115`）
+
+### 对设计的影响
+
+- **DESIGN.md 端口表**：确认 Arroyo 服务端口为 **`5115`**（`deploy/compose.arroyo.yaml` 暴露并做健康检查）。
+- **T10（正常推进，不推迟至 v1.1）**：通过 Arroyo REST API (`:5115/api/v1/...`) 提交写入 `demo.orders_arroyo` 的 SQL 时，必须在 `WITH` 子句中显式传入 `storage.aws_endpoint`、`storage.virtual_hosted_style_request = 'false'`、`storage.aws_allow_http = 'true'` 及 RustFS 静态凭据，规避上述两处上游源码缺陷。注意其 REST 配置键名为 `catalog.rest.url`（非 `catalog.uri`）与 `catalog.warehouse`。
+
+---
+
+## Q8：`iceberg-compaction` 对接 REST Catalog、调用形式与并发冲突处理
+
+### 结论
+
+**部分（纯 Rust、支持 REST Catalog、具备乐观锁重试机制；但未发版到 crates.io，且依赖 `risingwavelabs/iceberg-rust` fork 与 Rust nightly 工具链）。**
+
+1. **能否对接 REST Catalog**：**能。** `nimtable/iceberg-compaction` 核心库 `iceberg-compaction-core` 接收任意 `Arc<dyn iceberg::Catalog>`，仓库内直接提供 `examples/rest-catalog/src/main.rs` 演示对接 Iceberg REST Catalog + S3。支持 `Full`、`SmallFiles`、`FilesWithDelete`、`Auto` 四种规划策略、bin-pack 文件分组、Iceberg v2/v3 删除文件应用以及基于 DataFusion 的可控内存执行与落盘 spill。
+2. **调用形式**：**纯 Rust 库（Library），非官方独立 CLI / 容器服务。** 仓库本身不包含持久化调度器或官方 Docker 镜像，也不执行快照过期（snapshot expiration）或孤儿文件清理（需由宿主服务/CLI 另行调用）。此外，该 crate 尚未发布到 crates.io，仅能通过 git 引用。
+3. **工具链与依赖隔离风险**：
+   - `nimtable/iceberg-compaction` 在 `Cargo.toml` 中锁定的是 **`risingwavelabs/iceberg-rust` fork**（`rev = 6e974ce0...`），而非 crates.io 的 `apache/iceberg-rust 0.11.0`。
+   - 其 `rust-toolchain.toml` 锁定为 **`nightly-2026-03-05`**，而本项目主 workspace（T01）锁定为稳定版 **Rust `1.100.1`**。
+4. **并发写入冲突处理**：
+   - `CommitManager::rewrite_files_with_delete_cleanup_sequence` 使用 Iceberg `Transaction::rewrite_files()`，携带 `starting_snapshot_id`、`set_new_data_file_sequence_number(snapshot.sequence_number())`、`set_check_file_existence(true)` 和 `set_inherit_parent_snapshot_properties(true)`。
+   - 遇到并发写入导致的乐观锁冲突或瞬时提交失败时，通过 `backon::ExponentialBuilder` 进行指数退避重试（默认 `max_retries = 3`，`retry_initial_delay = 1s`，`retry_max_delay = 10s`），每次重试都会重新 `catalog.load_table()` 加载最新表元数据并校验 `schema_id` 一致性，使并发追加写入（`fast_append`）与 compaction（`rewrite_files`）能够在不丢失新快照的前提下 rebase 提交；若并发变更修改了 schema 或移除了待重写文件，则安全失败而非覆盖数据。
+
+### 证据链接
+
+- [nimtable/iceberg-compaction README](https://github.com/nimtable/iceberg-compaction/blob/main/README.md)（能力边界、纯库定位与 REST 示例）
+- [nimtable/iceberg-compaction Cargo.toml](https://github.com/nimtable/iceberg-compaction/blob/main/Cargo.toml)（锁定 `risingwavelabs/iceberg-rust` fork 与 `datafusion = "54.1"`）
+- [nimtable/iceberg-compaction rust-toolchain.toml](https://github.com/nimtable/iceberg-compaction/blob/main/rust-toolchain.toml)（锁定 `nightly-2026-03-05`）
+- [nimtable/iceberg-compaction core/src/compaction/mod.rs](https://github.com/nimtable/iceberg-compaction/blob/main/core/src/compaction/mod.rs)（`CommitManager`、`CommitManagerRetryConfig`、`rewrite_files_with_delete_cleanup_sequence` 并发重试与一致性校验逻辑）
+
+### 对设计的影响
+
+- **T11（关键架构建议）**：
+  - 由于 `iceberg-compaction-core` 依赖 `risingwavelabs/iceberg-rust` fork 且要求 nightly Rust，**不要将其直接加入主 Cargo workspace 的 `[workspace.dependencies]`**，否则会破坏主项目 Rust `1.100.1` 稳定版编译或引入两套不兼容的 `iceberg` crate。
+  - 推荐在 T11 中为 `compaction` profile 编写一个**独立的轻量 Rust 包装二进制/Dockerfile**（固定引用 `versions.lock` 中的 `nimtable/iceberg-compaction` commit `65998fee970e1f4745c32655f39818bae9b8ceb5`），提供常驻定时调度（默认每 10 分钟合并 `demo.orders_*`）以及一次性执行模式供 `rdl compact <table>` 调用（或通过 `docker compose run --rm` / 独立二进制执行）。这样既严格遵守“全部使用 Rust、独立接入 `iceberg-compaction`、不依赖流引擎”的设计目标，又保持主 workspace 100% 稳定版工具链。
+
+---
+
+## Q9：基线栈 J（Spark + Iceberg + Hive Metastore Standalone + MinIO）推荐兼容组合
+
+### 结论
+
+**是（官方维护组合清晰，但 MinIO 镜像需采用 Chainguard 公开构建）。**
+
+1. **Spark + Iceberg Runtime（官方维护矩阵）**：
+   - Apache Iceberg 最新稳定版为 **`1.12.0`**（2026-09-30 发布）。官方文档 `Multi-Engine Support` 中将 Spark `3.5`、`4.0`、`4.1` 均列为 **Maintained**。
+   - 推荐冻结 **Apache Spark `3.5.10`（Scala 2.12，Java 17）**（镜像 `apache/spark:3.5.10-scala2.12-java17-ubuntu`）搭配 Maven Central 已核验存在的：
+     - `org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.12.0`
+     - `org.apache.iceberg:iceberg-aws-bundle:1.12.0`（用于 `org.apache.iceberg.aws.s3.S3FileIO` 直连 MinIO，避免 Hadoop S3A 依赖冲突）。
+   - 选 Spark 3.5.10 而非 Spark 4.0/4.1 的理由：Spark 3.5 + Scala 2.12 是当前生产湖仓最普遍的 JVM 基线，与 Hive Metastore Thrift 客户端、Iceberg `HiveCatalog` 生态兼容最成熟，作为“JVM 基线”更具代表性。
+2. **Hive Metastore Standalone**：
+   - 官方 `apache/hive` 镜像现已发布专用的轻量独立 Metastore 变体 **`apache/hive:standalone-metastore-4.2.1`**（支持 `linux/amd64` 与 `linux/arm64`），相比完整 `apache/hive:4.0.1` 不携带 HiveServer2/Tez，能避免给基线栈 J 引入不公平的镜像体积与内存负担。
+   - 需在 T13 中挂载 PostgreSQL JDBC 驱动到 `/opt/hive/lib/`（使用 Postgres 16 作为 HMS 后端，与 Stack R / M 保持同等元数据库架构），并验证 Spark 3.5 `HiveCatalog` 与 HMS 4.2.1 的 Thrift 互操作（若遇到 Thrift 能力校验差异，设置 `hive.metastore.client.capability.check=false` 或按需在 T13 验证回退至 `apache/hive:4.0.1`）。
+3. **MinIO 镜像变更（重要发现）**：
+   - 上游 `minio/minio` GitHub 仓库已于 2026 年归档（最后 Release 为 `RELEASE.2025-10-15T17-29-55Z`），Docker Hub `minio/minio` 返回 `404`，`quay.io/minio/minio` 返回 `401 Unauthorized`，均无法匿名拉取。
+   - 为严格遵循“基线栈 J/M 仍使用 MinIO 而不擅自替换组件”的原则，冻结 Chainguard 公开提供的多架构上游 MinIO 构建镜像 **`cgr.dev/chainguard/minio@sha256:33c0bd05...`**（经实测拉取运行 `minio --version` 确认内含原生 `minio version RELEASE.2026-11-23T00-10-37Z`，Go 1.27.4，Apache/AGPLv3 开源构建，镜像精简且免鉴权可复现）。
+
+### 证据链接
+
+- [Apache Iceberg Multi-Engine Support 官方文档](https://github.com/apache/iceberg/blob/main/site/docs/multi-engine-support.md)
+- [apache/iceberg 1.12.0 Release](https://github.com/apache/iceberg/releases/tag/apache-iceberg-1.12.0)
+- [Maven Central: iceberg-spark-runtime-3.5_2.12 1.12.0](https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.12.0/iceberg-spark-runtime-3.5_2.12-1.12.0.jar)（HTTP 200 实测存在）
+- [Maven Central: iceberg-aws-bundle 1.12.0](https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/1.12.0/iceberg-aws-bundle-1.12.0.jar)（HTTP 200 实测存在）
+- [Apache Hive Docker 官方文档](https://github.com/apache/hive/blob/master/packaging/src/docker/README.md) 与 [Docker Hub: apache/hive tags](https://hub.docker.com/r/apache/hive/tags)（提供 `standalone-metastore-4.2.1`）
+- [minio/minio GitHub 仓库（已归档）](https://github.com/minio/minio)
+
+### 对设计的影响
+
+- **T13（基线栈 J / M）**：
+  - Stack J 使用 `cgr.dev/chainguard/minio` + `postgres:16` + `apache/hive:standalone-metastore-4.2.1` + `apache/spark:3.5.10-scala2.12-java17-ubuntu`（加载 `iceberg-spark-runtime-3.5_2.12:1.12.0` 与 `iceberg-aws-bundle:1.12.0`）。
+  - Stack M（消融）使用同一份 `cgr.dev/chainguard/minio` 镜像 + `lakekeeper` + `rdl-sql (DataFusion)`，保证 Stack R vs M（RustFS vs MinIO）与 Stack M vs J（Lakekeeper+DataFusion vs HMS+Spark）的消融对比完全公平可复现。
+  - 在 T13 启动 Spark 时建议通过 `org.apache.iceberg.aws.s3.S3FileIO` + `s3.endpoint` + `s3.path-style-access=true` 直连 MinIO，同时在 `bench/stacks/j/` 保留默认配置与调优配置两组参数（满足 `DESIGN.md` 基准方法要求）。
+
+---
+
+## Q10：`ostrium-labs/loams` 及公开生态是否存在同等 JVM 对比基准
+
+### 结论
+
+**否（不触发停止规则，G0 通过）。**
+
+1. **`ostrium-labs/loams` 的 `bench/` 目录排查**：
+   - 检查了 `ostrium-labs/loams` `main` 分支 `bench/` 下全部 19 个子目录：`all`、`cloud`、`confluent`、`cost`、`durable`、`gateway`、`git`、`git-wal`、`graph`、`house`、`iggy`、`kv`、`meter`、`pg`、`results`、`sql`、`stream`、`transfer`、`transport`，以及 `docs/benchmarks/` 下全部基准报告。
+   - 该仓库测试的是 Loams 自研多引擎平台向 1B QPS 演进的吞吐与成本：`bench/sql` 测 TiDB/TiKV OLTP 点查；`bench/house` 测 ClickHouse/自研 OLAP 引擎点查聚合；`bench/stream` 测 RisingWave vs Flink 的 Kafka/Iggy 流吞吐；`bench/all` 测 11 个引擎并发跑在同一台笔记本上的总 QPS。**不存在** RustFS + Lakekeeper + DataFusion 对标 MinIO + Hive Metastore + Spark SQL 的 Iceberg 湖仓 TPC-H 基准。
+2. **其他公开项目排查**：
+   - 最接近的公开仓库是 **`querygraph/catalog-bench`**（Rust 编写的 Iceberg REST Catalog 与数据路径基准），但其对比维度与本项目明显不同：
+     - 主套件 `commit` 仅测各 Iceberg REST Catalog（LakeCat / Polaris / Gravitino / Nessie / Lakekeeper）在同一 MinIO 上的 `set-properties` 元数据提交吞吐，不涉及 SQL 查询或存储消融。
+     - 子项 `rust-vs-jvm` 仅在同一 MinIO 上用 **1 条合成的过滤聚合查询**对比 Sail/DataFusion 与 Spark 3.5.3 扫描 **原始 Parquet 目录**（16 个文件、87 MB、320 万行），**未走 Iceberg 表格式、未跑 TPC-H 22 条查询、无 Hive Metastore 对照、无 RustFS vs MinIO 消融**，且其 `RESULTS.md` 明确声明 *"Cold start, resident memory, and GC behavior are outside this benchmark."*。
+   - 其余常见基准（如 DataFusion/Comet/Sail 对 Spark 的单引擎 TPC-H 对比、RustFS 对 MinIO 的纯对象存储 warp 基准）均只测单一组件，未提供可一键复现的三栈对照（Stack R 全 Rust / Stack J JVM 基线 / Stack M 消融）与 cgroup 空闲内存、峰值内存、冷启动、CPU 秒、镜像体积及 TPC-H 22 条全量正确性比对。
+
+### 证据链接
+
+- [ostrium-labs/loams bench/ 目录](https://github.com/ostrium-labs/loams/tree/main/bench)
+- [ostrium-labs/loams bench/all/README.md](https://github.com/ostrium-labs/loams/blob/main/bench/all/README.md)（1B-QPS 综合基准说明）
+- [ostrium-labs/loams bench/sql/README.md](https://github.com/ostrium-labs/loams/blob/main/bench/sql/README.md)（TiDB/TiKV OLTP 基准）
+- [ostrium-labs/loams bench/stream/compose.yaml](https://github.com/ostrium-labs/loams/blob/main/bench/stream/compose.yaml)（RisingWave vs Flink 流基准）
+- [querygraph/catalog-bench README](https://github.com/querygraph/catalog-bench/blob/master/README.md) 与 [RESULTS.md](https://github.com/querygraph/catalog-bench/blob/master/RESULTS.md)（最接近的公开项目，仅含单查询裸 Parquet `rust-vs-jvm` 且排除冷启动与常驻内存）
+
+### 对设计的影响
+
+- **G0 闸门通过**：项目定位依然具备独特价值——面向 16 GB 单机与可复现云基准的零 JVM 端到端 Iceberg 湖仓脚手架及三栈消融实测，可按 `docs/PLAN.md` 正常进入 M1（T03）开发。
