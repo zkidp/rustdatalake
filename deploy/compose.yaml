@@ -1,0 +1,88 @@
+# 仅限开发环境，鉴权已关闭。
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_DATABASE_URL_READ: "postgresql://${POSTGRES_USER:?required}:${POSTGRES_PASSWORD:?required}@postgres:5432/lakekeeper"
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: "postgresql://${POSTGRES_USER:?required}:${POSTGRES_PASSWORD:?required}@postgres:5432/lakekeeper"
+  LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER__PG_ENCRYPTION_KEY:?required}
+  LAKEKEEPER__AUTHZ_BACKEND: allowall
+
+services:
+  rustfs:
+    image: ${RUSTFS_IMAGE:?copy the rustfs image reference from versions.lock}
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?required}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?required}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - rustfs-data:/data
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  postgres:
+    image: ${POSTGRES_IMAGE:?copy the postgres image reference from versions.lock}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    configs:
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/01-create-databases.sql
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d lakekeeper"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  lakekeeper-migrate:
+    image: ${LAKEKEEPER_IMAGE:?copy the lakekeeper image reference from versions.lock}
+    command: ["migrate"]
+    restart: "no"
+    environment: *lakekeeper-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [rdl]
+
+  lakekeeper:
+    image: ${LAKEKEEPER_IMAGE:?copy the lakekeeper image reference from versions.lock}
+    command: ["serve"]
+    environment: *lakekeeper-env
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8181:8181"
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+configs:
+  postgres-init:
+    content: |
+      CREATE DATABASE lakekeeper;
+      CREATE DATABASE risingwave_meta;
+
+networks:
+  rdl:
+
+volumes:
+  rustfs-data:
+  postgres-data:
