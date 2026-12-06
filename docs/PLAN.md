@@ -98,7 +98,7 @@ graph LR
 | T08 | 已合并（G1 通过，22/22 MATCH） | [#8](https://github.com/zkidp/rustdatalake/pull/8) | [T08](reports/T08.md) |
 | T09 | 已合并 | [#12](https://github.com/zkidp/rustdatalake/pull/12) | [T09](reports/T09.md) |
 | T10 | 推迟到 v1.1（停止规则：Arroyo sink 不支持 STS 临时凭据） | [#11](https://github.com/zkidp/rustdatalake/pull/11) | [T10](reports/T10.md) |
-| T11 | 未开始 |  |  |
+| T11 | 已合并（30 文件合并为 1，守护 1 小时 0 失败提交） | [#14](https://github.com/zkidp/rustdatalake/pull/14) | [T11](reports/T11.md) |
 | T12 | 未开始 |  |  |
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
