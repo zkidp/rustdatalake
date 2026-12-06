@@ -75,7 +75,7 @@ services:
       RW_LISTEN_ADDR: "0.0.0.0:6660"
       RW_ADVERTISE_ADDR: "risingwave-compactor:6660"
       RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1260"
-      RW_COMPACTOR_TOTAL_MEMORY_BYTES: "536870912"
+      RW_COMPACTOR_TOTAL_MEMORY_BYTES: "1073741824"
     depends_on:
       risingwave-meta:
         condition: service_healthy
