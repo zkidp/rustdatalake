@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rdl_common::{Config, VersionsLock, ensure_env};
 use serde::Deserialize;
 
-use crate::{Command, Stream, run_init};
+use crate::{Command, Stream, run_init, run_stream_risingwave};
 
 pub(crate) fn project_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(root) = explicit {
@@ -122,7 +122,7 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             seed,
             timeout,
         } => {
-            let (files, profiles) = up_files(root, stream, compaction)?;
+            let (files, profiles) = up_files(root, stream.clone(), compaction)?;
             check_docker()?;
             let started = Instant::now();
             let versions = VersionsLock::read(root)?;
@@ -130,18 +130,41 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             if !added.is_empty() {
                 println!("deploy/.env added keys: {}", added.join(", "));
             }
+            if !profiles.is_empty() {
+                // Start base storage/catalog first and run init so buckets (stream-state)
+                // and warehouse/namespace exist before stream or compaction profiles start.
+                let mut base = compose(root, &files[..1], false);
+                base.args(["up", "-d", "--wait", "--wait-timeout"])
+                    .arg(timeout.to_string());
+                execute(&mut base, "docker compose up")?;
+                ensure!(
+                    run_init(root, timeout).await == ExitCode::SUCCESS,
+                    "initialization failed"
+                );
+            }
             let mut command = compose(root, &files, false);
-            for profile in profiles {
+            if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+                command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
+            }
+            for profile in &profiles {
                 command.args(["--profile", profile]);
             }
             command
                 .args(["up", "-d", "--wait", "--wait-timeout"])
                 .arg(timeout.to_string());
             execute(&mut command, "docker compose up")?;
-            ensure!(
-                run_init(root, timeout).await == ExitCode::SUCCESS,
-                "initialization failed"
-            );
+            if profiles.is_empty() {
+                ensure!(
+                    run_init(root, timeout).await == ExitCode::SUCCESS,
+                    "initialization failed"
+                );
+            }
+            if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+                ensure!(
+                    run_stream_risingwave(root, timeout).await == ExitCode::SUCCESS,
+                    "RisingWave stream initialization failed"
+                );
+            }
             if let Some(dataset) = seed {
                 crate::seed::run(root, crate::seed::SeedArgs::for_dataset(dataset)).await?;
             }

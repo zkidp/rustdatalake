@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, path::PathBuf, time::Duration};
 
 use rdl_common::{Config, s3_error_code};
 use reqwest::Url;
@@ -6,6 +6,9 @@ use thiserror::Error;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 pub mod lakekeeper;
+pub mod risingwave;
+
+pub use risingwave::{RISINGWAVE_DEFAULT_ENABLE_COMPACTION, step_stream_risingwave};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -57,6 +60,19 @@ pub enum InitError {
     WarehouseMismatch(String),
     #[error("cannot append an API path to {0}")]
     InvalidBase(&'static str),
+    #[error("cannot read RisingWave SQL file {path}: {source}")]
+    RisingWaveSqlIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid RisingWave configuration: {0}")]
+    RisingWaveConfig(String),
+    #[error("RisingWave {operation}: {message}")]
+    RisingWaveQuery {
+        operation: &'static str,
+        message: String,
+    },
 }
 
 type Result<T> = std::result::Result<T, InitError>;

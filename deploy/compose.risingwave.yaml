@@ -1,0 +1,116 @@
+# 仅限开发环境，鉴权已关闭。
+# 与 deploy/compose.yaml 一起加载：--profile risingwave。
+x-risingwave-service: &risingwave-service
+  profiles: [risingwave]
+  image: ${RISINGWAVE_IMAGE:-risingwavelabs/risingwave:v3.1.2@sha256:7efe24b9006baf4b40cd9623557ebc1c344d3740b81f0b16dac7605aed082d38}
+  networks: [rdl]
+
+x-risingwave-env: &risingwave-env
+  ENABLE_TELEMETRY: "false"
+  AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?required}
+  AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?required}
+  AWS_REGION: us-east-1
+  RW_S3_ENDPOINT: http://rustfs:9000
+  RW_IS_FORCE_PATH_STYLE: "true"
+  RW_DO_NOT_CONFIG_BUCKET_LIFECYCLE: "true"
+  RW_META_ADDR: http://risingwave-meta:5690
+
+services:
+  risingwave-meta:
+    <<: *risingwave-service
+    command: ["meta-node"]
+    environment:
+      <<: *risingwave-env
+      RW_LISTEN_ADDR: "0.0.0.0:5690"
+      RW_ADVERTISE_ADDR: "risingwave-meta:5690"
+      RW_DASHBOARD_HOST: "0.0.0.0:5691"
+      RW_PROMETHEUS_HOST: "0.0.0.0:1250"
+      RW_BACKEND: postgres
+      RW_SQL_ENDPOINT: "postgres:5432"
+      RW_SQL_USERNAME: ${POSTGRES_USER:?required}
+      RW_SQL_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      RW_SQL_DATABASE: risingwave_meta
+      RW_STATE_STORE: "hummock+s3://stream-state"
+      RW_DATA_DIRECTORY: risingwave
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5690'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-compute:
+    <<: *risingwave-service
+    command: ["compute-node"]
+    environment:
+      <<: *risingwave-env
+      RW_LISTEN_ADDR: "0.0.0.0:5688"
+      RW_ADVERTISE_ADDR: "risingwave-compute:5688"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1222"
+      RW_TOTAL_MEMORY_BYTES: "2147483648"
+      RW_PARALLELISM: "2"
+      RW_COMPUTE_NODE_ROLE: both
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5688'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-compactor:
+    <<: *risingwave-service
+    command: ["compactor-node"]
+    environment:
+      <<: *risingwave-env
+      RW_LISTEN_ADDR: "0.0.0.0:6660"
+      RW_ADVERTISE_ADDR: "risingwave-compactor:6660"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1260"
+      RW_COMPACTOR_TOTAL_MEMORY_BYTES: "1073741824"
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6660'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-frontend:
+    <<: *risingwave-service
+    command: ["frontend-node"]
+    environment:
+      <<: *risingwave-env
+      RW_LISTEN_ADDR: "0.0.0.0:4566"
+      RW_ADVERTISE_ADDR: "risingwave-frontend:4566"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:2222"
+      RW_FRONTEND_TOTAL_MEMORY_BYTES: "536870912"
+    ports:
+      - "127.0.0.1:4566:4566"
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      risingwave-compute:
+        condition: service_healthy
+      risingwave-compactor:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/4566'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
