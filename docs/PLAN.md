@@ -22,6 +22,7 @@
 |  | T14 基准框架 | T08、T13 | 代理 | `rdl-bench` crate、`rdl bench` |
 |  | T18 DataFusion 读 Iceberg 偏慢的调查 | T08 | 代理调查，修复需开发者批准 | `docs/reports/T18.md`、定位结论与修复 |
 |  | T19 J 栈 spark-sql 输出解析修复 | T14 | 代理 | `spark.rs` 分帧、FAIL 时保存原始输出 |
+|  | T20 RustFS 比 MinIO 慢的调查 | T15 | 代理调查，只允许 RustFS 配置类修复 | `docs/reports/T20.md` |
 |  | T15 本机阶段试跑 | T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
 | **M6 基准（云上）与发布** | T16 Google Cloud 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/gcp/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
@@ -103,8 +104,9 @@ graph LR
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
 | T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标的解释已接受，放行 T16） |  | [T15](reports/T15.md) |
-| T16 | 未开始 |  |  |
-| T17 | 未开始 |  |  |
+| T16 | 进行中 | `task/T16-gcp-run-scripts` |  |
+| T17 | 第 1 阶段（报告生成器）排在 T20 之后 | `task/T17-report-generator` |  |
+| T20 | 进行中 | `task/T20-rustfs-vs-minio` |  |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 

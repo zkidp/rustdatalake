@@ -1,3 +1,4 @@
 /target/
 .env
-/results/
+/results/*
+!/results/README.md
