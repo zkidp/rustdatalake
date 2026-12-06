@@ -56,7 +56,7 @@ jobs:
       - name: Run fast Docker integration tests
         env:
           RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
-        run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_compaction_run_once --skip it_compaction_daemon
+        run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_objstore_perf --skip it_compaction_run_once --skip it_compaction_daemon
       - name: Collect container logs on failure
         if: failure()
         env:
