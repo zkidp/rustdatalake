@@ -22,7 +22,7 @@ pub use compare::{
 };
 pub use manifest::{
     DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, MachineInfo,
-    Manifest, SeedingExecutionInfo, StackJTimingInfo,
+    Manifest, RawOutputRecord, SeedingExecutionInfo, StackJTimingInfo,
 };
 pub use plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection, StackTarget};
 pub use profile::{BenchProfile, ResourceLimits, ServiceLimit};
@@ -34,8 +34,9 @@ pub use sampler::{
     sampler_kind_for,
 };
 pub use spark::{
-    SparkQueryOutput, SparkSession, detect_spark_error, extract_time_taken_ms,
-    normalize_statement_termination, strip_spark_interactive_echo,
+    FilteredLineKind, FilteredSparkLine, FramedSparkOutput, SparkQueryOutput, SparkSession,
+    detect_spark_error, extract_time_taken_ms, is_spark_log_line, is_spark_prompt_line,
+    normalize_statement_termination, parse_framed_spark_stdout,
 };
 pub use summary::{
     QueryRecord, RunSummaryInput, Stats, SummaryRow, compute_summary_row, format_summary_table,

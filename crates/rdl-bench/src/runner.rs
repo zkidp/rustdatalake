@@ -21,8 +21,8 @@ use crate::{
     compare::{QueryStatus, ResultSet, compare_results},
     manifest::{
         DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, Manifest,
-        SeedingExecutionInfo, StackJTimingInfo, collect_git_info, collect_machine_info,
-        inspect_images,
+        RawOutputRecord, SeedingExecutionInfo, StackJTimingInfo, collect_git_info,
+        collect_machine_info, inspect_images,
     },
     plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection},
     profile::BenchProfile,
@@ -31,7 +31,7 @@ use crate::{
         discover_container_by_name, discover_containers, is_cgroup_v2_available,
         read_cgroup_limits, sampler_kind_for,
     },
-    spark::SparkSession,
+    spark::{FilteredSparkLine, SparkSession},
     summary::{
         QueryRecord, RunSummaryInput, SummaryRow, compute_summary_row, write_queries_csv,
         write_resources_csv, write_summary_csv,
@@ -266,6 +266,7 @@ where
     let mut all_resources: Vec<ResourceSample> = Vec::new();
     let mut summary_rows: Vec<SummaryRow> = Vec::new();
     let mut diagnostics: Vec<DiagnosticEvent> = Vec::new();
+    let mut raw_outputs: Vec<RawOutputRecord> = Vec::new();
     let mut inspected_images: BTreeMap<String, Vec<ImageRecord>> = BTreeMap::new();
     let mut datafusion_observations: Vec<DataFusionObservation> = Vec::new();
     let mut answer_verification: BTreeMap<String, String> = BTreeMap::new();
@@ -349,6 +350,7 @@ where
         all_queries.extend(single.queries);
         all_resources.extend(single.resources);
         diagnostics.extend(single.diagnostics);
+        raw_outputs.extend(single.raw_outputs);
         summary_rows.push(single.summary);
 
         // Persist incrementally after each run so completed stack outputs are never lost.
@@ -358,6 +360,7 @@ where
             &all_resources,
             &summary_rows,
             &diagnostics,
+            &raw_outputs,
             active_sampler,
             &answer_verification,
             &inspected_images,
@@ -374,6 +377,7 @@ where
         &all_resources,
         &summary_rows,
         &diagnostics,
+        &raw_outputs,
         active_sampler,
         &answer_verification,
         &inspected_images,
@@ -398,6 +402,7 @@ fn persist_outputs(
     resources: &[ResourceSample],
     summary_rows: &[SummaryRow],
     diagnostics: &[DiagnosticEvent],
+    raw_outputs: &[RawOutputRecord],
     sampler: SamplerKind,
     answer_verification: &BTreeMap<String, String>,
     inspected_images: &BTreeMap<String, Vec<ImageRecord>>,
@@ -466,6 +471,7 @@ fn persist_outputs(
         locked_images: prepared.locked_images.all_images(),
         inspected_images: inspected_images.clone(),
         diagnostics: diagnostics.to_vec(),
+        raw_outputs: raw_outputs.to_vec(),
     };
     manifest.write_json(&prepared.output_dir.join("manifest.json"))
 }
@@ -475,6 +481,7 @@ struct SingleRunOutput {
     resources: Vec<ResourceSample>,
     summary: SummaryRow,
     diagnostics: Vec<DiagnosticEvent>,
+    raw_outputs: Vec<RawOutputRecord>,
     sampler_used: Option<SamplerKind>,
     image_records: Option<Vec<ImageRecord>>,
     datafusion_observation: Option<DataFusionObservation>,
@@ -498,6 +505,7 @@ where
     let mut queries = Vec::new();
     let mut resources = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut raw_outputs = Vec::new();
     let mut captured_baseline = BTreeMap::new();
     let mut datafusion_observation: Option<DataFusionObservation> = None;
 
@@ -784,6 +792,7 @@ where
                 &mut resources,
                 &mut round_samples_list,
                 &mut diagnostics,
+                &mut raw_outputs,
                 on_progress,
             )
             .await;
@@ -830,6 +839,7 @@ where
                         round_u32,
                         &mut queries,
                         &mut diagnostics,
+                        &mut raw_outputs,
                     )
                     .await
                     {
@@ -865,6 +875,7 @@ where
                             round_u32,
                             &mut queries,
                             &mut diagnostics,
+                            &mut raw_outputs,
                         )
                         .await;
                     }
@@ -886,6 +897,7 @@ where
                     let (record, session_broken) = run_spark_query(
                         session,
                         &queries_dir,
+                        &prepared.output_dir,
                         stack,
                         config,
                         scale_str,
@@ -895,6 +907,7 @@ where
                         expected_answers,
                         &mut captured_baseline,
                         &mut diagnostics,
+                        &mut raw_outputs,
                     )
                     .await;
                     queries.push(record);
@@ -953,6 +966,7 @@ where
         resources,
         summary,
         diagnostics,
+        raw_outputs,
         sampler_used: Some(sampler_kind),
         image_records,
         datafusion_observation,
@@ -981,6 +995,7 @@ async fn run_datafusion_worker_rounds<F>(
     resources: &mut Vec<ResourceSample>,
     round_samples_list: &mut Vec<Vec<ResourceSample>>,
     diagnostics: &mut Vec<DiagnosticEvent>,
+    raw_outputs: &mut Vec<RawOutputRecord>,
     on_progress: &mut F,
 ) -> DataFusionRoundsOutcome
 where
@@ -1092,6 +1107,7 @@ where
         let mut query_pos = 0usize;
         let mut saw_ready = false;
         let mut worker_failure: Option<String> = None;
+        let mut failed_event_line: Option<String> = None;
 
         let read_timeout = query_timeout + Duration::from_secs(30);
 
@@ -1125,6 +1141,7 @@ where
                     let event: WorkerEvent = match serde_json::from_str(trimmed) {
                         Ok(ev) => ev,
                         Err(err) => {
+                            failed_event_line = Some(trimmed.to_owned());
                             worker_failure = Some(format!(
                                 "invalid worker JSON event: {err} (line: {})",
                                 &trimmed[..trimmed.len().min(200)]
@@ -1237,6 +1254,18 @@ where
                             };
 
                             if !status.is_match() {
+                                save_worker_raw_outputs(
+                                    &prepared.output_dir,
+                                    stack,
+                                    config,
+                                    scale_str,
+                                    round,
+                                    &query_name,
+                                    status.label(),
+                                    Some(trimmed),
+                                    &[],
+                                    raw_outputs,
+                                );
                                 diagnostics.push(DiagnosticEvent {
                                     stack: stack.as_str().to_owned(),
                                     config: config.as_str().to_owned(),
@@ -1313,6 +1342,23 @@ where
 
             if !saw_ready {
                 // Worker could not even start (e.g. dynamic library issue or OOM during connect).
+                if let Some(first_round) = remaining_rounds.first()
+                    && let Some(&first_qid) = first_round.queries.first()
+                {
+                    let qname = format!("q{first_qid:02}");
+                    save_worker_raw_outputs(
+                        &prepared.output_dir,
+                        stack,
+                        config,
+                        scale_str,
+                        first_round.round,
+                        &qname,
+                        "FAIL",
+                        failed_event_line.as_deref(),
+                        &stderr_lines,
+                        raw_outputs,
+                    );
+                }
                 record_remaining_failures(
                     stack,
                     config,
@@ -1332,6 +1378,18 @@ where
                 let failed_round = remaining_rounds[round_pos].round;
                 let failed_qid = remaining_rounds[round_pos].queries[query_pos];
                 let qname = format!("q{failed_qid:02}");
+                save_worker_raw_outputs(
+                    &prepared.output_dir,
+                    stack,
+                    config,
+                    scale_str,
+                    failed_round,
+                    &qname,
+                    "FAIL",
+                    failed_event_line.as_deref(),
+                    &stderr_lines,
+                    raw_outputs,
+                );
                 diagnostics.push(DiagnosticEvent {
                     stack: stack.as_str().to_owned(),
                     config: config.as_str().to_owned(),
@@ -1484,6 +1542,7 @@ fn ensure_docker_image_pulled(reference: &str) -> Result<(), BenchError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_j_query_session(
     prepared: &PreparedBench,
     run: &PreparedRun,
@@ -1491,6 +1550,7 @@ async fn start_j_query_session(
     round: u32,
     queries: &mut Vec<QueryRecord>,
     diagnostics: &mut Vec<DiagnosticEvent>,
+    raw_outputs: &mut Vec<RawOutputRecord>,
 ) -> Option<SparkSession> {
     let stack = run.scheduled.stack;
     let config = run.scheduled.config;
@@ -1513,6 +1573,18 @@ async fn start_j_query_session(
                 .execute("USE hms.demo", Duration::from_secs(60))
                 .await
             {
+                save_spark_raw_outputs(
+                    &prepared.output_dir,
+                    stack,
+                    config,
+                    scale,
+                    round,
+                    "session_start",
+                    "FAIL",
+                    session.last_raw_stdout(),
+                    session.last_raw_stderr(),
+                    raw_outputs,
+                );
                 diagnostics.push(DiagnosticEvent {
                     stack: stack.as_str().to_owned(),
                     config: config.as_str().to_owned(),
@@ -1579,6 +1651,7 @@ async fn start_j_query_session(
 async fn run_spark_query(
     session: &mut SparkSession,
     queries_dir: &Path,
+    output_dir: &Path,
     stack: StackKind,
     config: StackConfig,
     scale_str: &str,
@@ -1588,6 +1661,7 @@ async fn run_spark_query(
     expected_answers: Option<&BTreeMap<u8, ResultSet>>,
     captured_baseline: &mut BTreeMap<u8, ResultSet>,
     diagnostics: &mut Vec<DiagnosticEvent>,
+    raw_outputs: &mut Vec<RawOutputRecord>,
 ) -> (QueryRecord, bool) {
     let query = match query_by_id(qid) {
         Ok(q) => q,
@@ -1646,7 +1720,21 @@ async fn run_spark_query(
                 || detail.contains("exited unexpectedly")
                 || detail.contains("failed writing")
                 || detail.contains("failed reading")
+                || detail.contains("missing BEGIN")
+                || detail.contains("missing END")
                 || detail.contains("OutOfMemoryError");
+            save_spark_raw_outputs(
+                output_dir,
+                stack,
+                config,
+                scale_str,
+                round,
+                query.name,
+                "FAIL",
+                session.last_raw_stdout(),
+                session.last_raw_stderr(),
+                raw_outputs,
+            );
             diagnostics.push(DiagnosticEvent {
                 stack: stack.as_str().to_owned(),
                 config: config.as_str().to_owned(),
@@ -1672,6 +1760,17 @@ async fn run_spark_query(
             )
         }
         Ok(out) => {
+            if !out.filtered_non_data.is_empty() {
+                diagnostics.push(DiagnosticEvent {
+                    stack: stack.as_str().to_owned(),
+                    config: config.as_str().to_owned(),
+                    scale: scale_str.to_owned(),
+                    round,
+                    query: query.name.to_owned(),
+                    status: "NOTE".into(),
+                    detail: format_filtered_non_data_detail(&out.filtered_non_data),
+                });
+            }
             let status = match from_spark_tsv(&out.tsv, query.columns, false) {
                 Ok(actual) => {
                     let expected = expected_answers
@@ -1689,6 +1788,18 @@ async fn run_spark_query(
                 },
             };
             if !status.is_match() {
+                save_spark_raw_outputs(
+                    output_dir,
+                    stack,
+                    config,
+                    scale_str,
+                    round,
+                    query.name,
+                    status.label(),
+                    &out.raw_stdout,
+                    &out.raw_stderr,
+                    raw_outputs,
+                );
                 diagnostics.push(DiagnosticEvent {
                     stack: stack.as_str().to_owned(),
                     config: config.as_str().to_owned(),
@@ -1714,6 +1825,212 @@ async fn run_spark_query(
                 false,
             )
         }
+    }
+}
+
+fn format_filtered_non_data_detail(lines: &[FilteredSparkLine]) -> String {
+    let preview: Vec<String> = lines
+        .iter()
+        .take(5)
+        .map(|entry| format!("[{}] {}", entry.kind.as_str(), entry.line))
+        .collect();
+    let suffix = if lines.len() > 5 {
+        format!(" (+{} more)", lines.len() - 5)
+    } else {
+        String::new()
+    };
+    format!(
+        "filtered {} recognized non-data line(s) inside BEGIN/END frame: {}{suffix}",
+        lines.len(),
+        preview.join(" | ")
+    )
+}
+
+fn raw_output_prefix(
+    stack: StackKind,
+    config: StackConfig,
+    scale_str: &str,
+    round: u32,
+    query: &str,
+) -> String {
+    let scale_safe = scale_str.replace('.', "_");
+    format!(
+        "{}-{}-sf{}-r{}-{}",
+        stack.as_str(),
+        config.as_str(),
+        scale_safe,
+        round,
+        query
+    )
+}
+
+fn unique_raw_filename(raw_dir: &Path, base: &str, ext: &str) -> String {
+    let first = format!("{base}.{ext}");
+    if !raw_dir.join(&first).exists() {
+        return first;
+    }
+    for n in 2..=10_000u32 {
+        let candidate = format!("{base}-{n}.{ext}");
+        if !raw_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}-overflow.{ext}")
+}
+
+fn format_lines_for_archive(lines: &[String]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(line.trim_end_matches(['\r', '\n']));
+        out.push('\n');
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_spark_raw_outputs(
+    output_dir: &Path,
+    stack: StackKind,
+    config: StackConfig,
+    scale_str: &str,
+    round: u32,
+    query: &str,
+    status: &str,
+    raw_stdout: &[String],
+    raw_stderr: &[String],
+    raw_outputs: &mut Vec<RawOutputRecord>,
+) {
+    let raw_dir = output_dir.join("raw");
+    if let Err(err) = fs::create_dir_all(&raw_dir) {
+        tracing::warn!(
+            path = %raw_dir.display(),
+            error = %err,
+            "failed creating raw output directory"
+        );
+        return;
+    }
+
+    let prefix = raw_output_prefix(stack, config, scale_str, round, query);
+    let stdout_name = unique_raw_filename(&raw_dir, &prefix, "stdout.txt");
+    let stderr_name = unique_raw_filename(&raw_dir, &prefix, "stderr.txt");
+    let mut saved_files = Vec::new();
+
+    let stdout_path = raw_dir.join(&stdout_name);
+    if let Err(err) = fs::write(&stdout_path, format_lines_for_archive(raw_stdout)) {
+        tracing::warn!(
+            path = %stdout_path.display(),
+            error = %err,
+            "failed writing Spark raw stdout archive"
+        );
+    } else {
+        saved_files.push(format!("raw/{stdout_name}"));
+    }
+
+    let stderr_path = raw_dir.join(&stderr_name);
+    if let Err(err) = fs::write(&stderr_path, format_lines_for_archive(raw_stderr)) {
+        tracing::warn!(
+            path = %stderr_path.display(),
+            error = %err,
+            "failed writing Spark raw stderr archive"
+        );
+    } else {
+        saved_files.push(format!("raw/{stderr_name}"));
+    }
+
+    if !saved_files.is_empty() {
+        raw_outputs.push(RawOutputRecord {
+            stack: stack.as_str().to_owned(),
+            config: config.as_str().to_owned(),
+            scale: scale_str.to_owned(),
+            round,
+            query: query.to_owned(),
+            status: status.to_owned(),
+            files: saved_files,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_worker_raw_outputs(
+    output_dir: &Path,
+    stack: StackKind,
+    config: StackConfig,
+    scale_str: &str,
+    round: u32,
+    query: &str,
+    status: &str,
+    raw_event_line: Option<&str>,
+    raw_stderr: &[String],
+    raw_outputs: &mut Vec<RawOutputRecord>,
+) {
+    let raw_dir = output_dir.join("raw");
+    if let Err(err) = fs::create_dir_all(&raw_dir) {
+        tracing::warn!(
+            path = %raw_dir.display(),
+            error = %err,
+            "failed creating raw output directory"
+        );
+        return;
+    }
+
+    let prefix = raw_output_prefix(stack, config, scale_str, round, query);
+    let mut saved_files = Vec::new();
+
+    if let Some(event_line) = raw_event_line {
+        let event_name = unique_raw_filename(&raw_dir, &prefix, "event.jsonl");
+        let event_path = raw_dir.join(&event_name);
+        let content = format!("{}\n", event_line.trim_end_matches(['\r', '\n']));
+        if let Err(err) = fs::write(&event_path, content) {
+            tracing::warn!(
+                path = %event_path.display(),
+                error = %err,
+                "failed writing worker raw event archive"
+            );
+        } else {
+            saved_files.push(format!("raw/{event_name}"));
+        }
+    }
+
+    if !raw_stderr.is_empty() {
+        let stderr_name = unique_raw_filename(&raw_dir, &prefix, "stderr.txt");
+        let stderr_path = raw_dir.join(&stderr_name);
+        if let Err(err) = fs::write(&stderr_path, format_lines_for_archive(raw_stderr)) {
+            tracing::warn!(
+                path = %stderr_path.display(),
+                error = %err,
+                "failed writing worker raw stderr archive"
+            );
+        } else {
+            saved_files.push(format!("raw/{stderr_name}"));
+        }
+    }
+
+    // If a worker exited or timed out without emitting either an event line or stderr,
+    // still write an empty `.event.jsonl` marker file so the FAIL is explicitly accounted for.
+    if saved_files.is_empty() {
+        let event_name = unique_raw_filename(&raw_dir, &prefix, "event.jsonl");
+        let event_path = raw_dir.join(&event_name);
+        if let Err(err) = fs::write(&event_path, "") {
+            tracing::warn!(
+                path = %event_path.display(),
+                error = %err,
+                "failed writing empty worker raw event archive"
+            );
+        } else {
+            saved_files.push(format!("raw/{event_name}"));
+        }
+    }
+
+    if !saved_files.is_empty() {
+        raw_outputs.push(RawOutputRecord {
+            stack: stack.as_str().to_owned(),
+            config: config.as_str().to_owned(),
+            scale: scale_str.to_owned(),
+            round,
+            query: query.to_owned(),
+            status: status.to_owned(),
+            files: saved_files,
+        });
     }
 }
 
@@ -1764,6 +2081,7 @@ fn failed_startup(
         resources,
         summary,
         diagnostics,
+        raw_outputs: Vec::new(),
         sampler_used: None,
         image_records: None,
         datafusion_observation: None,
@@ -2175,5 +2493,109 @@ impl Drop for ComposeGuard {
         if self.active {
             let _ = self.down();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_raw_outputs_for_spark_and_worker_and_lists_relative_paths() -> Result<(), BenchError> {
+        let nonce = random_hex(6)?;
+        let out_dir = env::temp_dir().join(format!("rdl-bench-raw-test-{nonce}"));
+        fs::create_dir_all(&out_dir).map_err(|source| BenchError::Io {
+            path: out_dir.clone(),
+            source,
+        })?;
+
+        let mut records = Vec::new();
+
+        // Stack J FAIL saves both stdout and stderr.
+        save_spark_raw_outputs(
+            &out_dir,
+            StackKind::J,
+            StackConfig::Default,
+            "1",
+            4,
+            "q21",
+            "FAIL",
+            &[
+                "__RDL_BEGIN_4__".to_owned(),
+                "BAD_ROW".to_owned(),
+                "__RDL_QUERY_DONE_4__".to_owned(),
+            ],
+            &["Time taken: 11.202 seconds, Fetched 100 row(s)\n".to_owned()],
+            &mut records,
+        );
+
+        // Stack R MISMATCH saves the raw worker NDJSON event line.
+        let r_event = r#"{"event":"query","round":1,"qid":6,"wall_ms":120.5,"error":null}"#;
+        save_worker_raw_outputs(
+            &out_dir,
+            StackKind::R,
+            StackConfig::Default,
+            "1",
+            1,
+            "q06",
+            "MISMATCH",
+            Some(r_event),
+            &[],
+            &mut records,
+        );
+
+        // Stack M FAIL without an event line saves stderr.
+        save_worker_raw_outputs(
+            &out_dir,
+            StackKind::M,
+            StackConfig::Default,
+            "1",
+            2,
+            "q09",
+            "FAIL",
+            None,
+            &["fatal: OOM killed".to_owned()],
+            &mut records,
+        );
+
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records[0].files,
+            vec![
+                "raw/j-default-sf1-r4-q21.stdout.txt",
+                "raw/j-default-sf1-r4-q21.stderr.txt"
+            ]
+        );
+        assert_eq!(
+            records[1].files,
+            vec!["raw/r-default-sf1-r1-q06.event.jsonl"]
+        );
+        assert_eq!(
+            records[2].files,
+            vec!["raw/m-default-sf1-r2-q09.stderr.txt"]
+        );
+
+        let j_stdout = fs::read_to_string(out_dir.join("raw/j-default-sf1-r4-q21.stdout.txt"))
+            .map_err(|source| BenchError::Io {
+                path: out_dir.join("raw/j-default-sf1-r4-q21.stdout.txt"),
+                source,
+            })?;
+        assert_eq!(j_stdout, "__RDL_BEGIN_4__\nBAD_ROW\n__RDL_QUERY_DONE_4__\n");
+
+        let r_saved = fs::read_to_string(out_dir.join("raw/r-default-sf1-r1-q06.event.jsonl"))
+            .map_err(|source| BenchError::Io {
+                path: out_dir.join("raw/r-default-sf1-r1-q06.event.jsonl"),
+                source,
+            })?;
+        assert_eq!(r_saved, format!("{r_event}\n"));
+
+        // Verify JSON representation matches what `manifest.json` writes.
+        let json = serde_json::to_string(&records).map_err(|e| BenchError::Json(e.to_string()))?;
+        assert!(json.contains("raw/j-default-sf1-r4-q21.stdout.txt"));
+        assert!(json.contains("raw/r-default-sf1-r1-q06.event.jsonl"));
+        assert!(json.contains("raw/m-default-sf1-r2-q09.stderr.txt"));
+
+        let _ = fs::remove_dir_all(&out_dir);
+        Ok(())
     }
 }

@@ -77,7 +77,7 @@ pub struct SeedingExecutionInfo {
     pub j: String,
 }
 
-/// Diagnostic note recorded for any FAIL or MISMATCH event.
+/// Diagnostic note recorded for any FAIL, MISMATCH, or filtered non-data stdout event.
 #[derive(Clone, Debug, Serialize)]
 pub struct DiagnosticEvent {
     pub stack: String,
@@ -87,6 +87,19 @@ pub struct DiagnosticEvent {
     pub query: String,
     pub status: String,
     pub detail: String,
+}
+
+/// Raw output files saved under `results/<profile>/<timestamp>/raw/` for a `FAIL` or `MISMATCH` query.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RawOutputRecord {
+    pub stack: String,
+    pub config: String,
+    pub scale: String,
+    pub round: u32,
+    pub query: String,
+    pub status: String,
+    /// Relative paths (forward-slash normalized) from the run output directory, e.g. `raw/...`.
+    pub files: Vec<String>,
 }
 
 /// Full benchmark run manifest written to `results/<profile>/<timestamp>/manifest.json`.
@@ -109,6 +122,7 @@ pub struct Manifest {
     pub locked_images: BTreeMap<String, String>,
     pub inspected_images: BTreeMap<String, Vec<ImageRecord>>,
     pub diagnostics: Vec<DiagnosticEvent>,
+    pub raw_outputs: Vec<RawOutputRecord>,
 }
 
 impl Manifest {
