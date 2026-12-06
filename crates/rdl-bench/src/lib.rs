@@ -13,24 +13,29 @@ pub mod spark;
 pub mod summary;
 pub mod tpch;
 pub mod versions;
+pub mod worker;
 
 pub use adapter::{from_arrow_batches, from_delimited_text, from_spark_tsv, from_tpch_answer};
 pub use compare::{
     Cell, ColumnType, OrderMode, QueryStatus, ResultSet, Tolerance, compare_results,
     compare_results_with_tolerance,
 };
-pub use manifest::{DiagnosticEvent, ImageRecord, MachineInfo, Manifest, StackJTimingInfo};
+pub use manifest::{
+    DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, MachineInfo,
+    Manifest, SeedingExecutionInfo, StackJTimingInfo,
+};
 pub use plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection, StackTarget};
 pub use profile::{BenchProfile, ResourceLimits, ServiceLimit};
 pub use runner::{BenchOptions, BenchOutcome, PreparedBench, prepare_bench, run_prepared_bench};
 pub use sampler::{
     ContainerTarget, DockerStatsSample, PhaseSamplingHandle, ResourceSample, ResourceSampler,
-    SamplerKind, parse_cgroup_cpu_stat, parse_cgroup_memory_current, parse_docker_stats_line,
-    parse_human_bytes, parse_proc_cgroup_v2_path,
+    SamplerKind, discover_container_by_name, parse_cgroup_cpu_stat, parse_cgroup_memory_current,
+    parse_docker_stats_line, parse_human_bytes, parse_proc_cgroup_v2_path, read_cgroup_limits,
+    sampler_kind_for,
 };
 pub use spark::{
     SparkQueryOutput, SparkSession, detect_spark_error, extract_time_taken_ms,
-    normalize_statement_termination,
+    normalize_statement_termination, strip_spark_interactive_echo,
 };
 pub use summary::{
     QueryRecord, RunSummaryInput, Stats, SummaryRow, compute_summary_row, format_summary_table,
@@ -42,6 +47,10 @@ pub use tpch::{
     load_verified_answer_file, query_by_id, verify_sha256,
 };
 pub use versions::LockedImages;
+pub use worker::{
+    WorkerContainerSpec, WorkerEvent, WorkerRoundPlan, WorkerSchedule, remove_worker_container,
+    run_worker_probe, run_worker_schedule, spawn_worker_container, worker_container_name,
+};
 
 #[derive(Debug, Error)]
 pub enum BenchError {

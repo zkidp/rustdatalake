@@ -42,7 +42,7 @@ pub struct ResourceSample {
     pub cpu_usec: u64,
 }
 
-/// Discovered running Docker container within a Compose project.
+/// Discovered running Docker container tracked by the resource sampler.
 #[derive(Clone, Debug)]
 pub struct ContainerTarget {
     pub service: String,
@@ -183,28 +183,6 @@ pub fn parse_human_bytes(raw: &str) -> Result<u64, BenchError> {
     Ok((value * multiplier).round() as u64)
 }
 
-/// Parse `VmRSS:` (bytes) from Linux `/proc/self/status`.
-pub fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return Some(kb.saturating_mul(1024));
-        }
-    }
-    None
-}
-
-/// Parse `utime + stime` ticks from Linux `/proc/self/stat`.
-pub fn parse_proc_stat_cpu_ticks(stat: &str) -> Option<u64> {
-    // Field 2 is `(comm)` which may contain spaces or parentheses; locate the final `)`.
-    let after_comm = stat.rsplit_once(')')?.1;
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-    // After `)`, index 0 is field 3 (`state`), so field 14 (`utime`) is index 11 and field 15 (`stime`) is index 12.
-    let utime = fields.get(11)?.parse::<u64>().ok()?;
-    let stime = fields.get(12)?.parse::<u64>().ok()?;
-    Some(utime.saturating_add(stime))
-}
-
 /// Detect whether Linux cgroup v2 unified hierarchy is mounted on this host.
 pub fn is_cgroup_v2_available() -> bool {
     Path::new("/sys/fs/cgroup/cgroup.controllers").is_file()
@@ -264,13 +242,76 @@ pub fn discover_containers(
     }
     targets.sort_by(|a, b| a.service.cmp(&b.service));
 
-    let kind = if cgroup_v2 && !targets.is_empty() && targets.iter().all(|t| t.cgroup_dir.is_some())
-    {
+    let kind = determine_sampler_kind(cgroup_v2, &targets);
+    Ok((kind, targets))
+}
+
+/// Discover a standalone running container (such as `rdl-bench-r-datafusion`) by exact name
+/// and assign it the given logical `service_label` (e.g. `"rdl-datafusion"`).
+pub fn discover_container_by_name(
+    container_name: &str,
+    service_label: &str,
+) -> Result<Option<ContainerTarget>, BenchError> {
+    let output = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}\t{{.Name}}", container_name])
+        .output()
+        .map_err(|source| BenchError::Command {
+            command: format!("docker inspect {container_name}"),
+            message: source.to_string(),
+        })?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let trimmed = line.trim();
+    let Some((id, raw_name)) = trimmed.split_once('\t') else {
+        return Ok(None);
+    };
+    let id = id.trim().to_owned();
+    let name = raw_name.trim().trim_start_matches('/').to_owned();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let cgroup_dir = if is_cgroup_v2_available() {
+        resolve_container_cgroup_v2_dir(&id)
+    } else {
+        None
+    };
+    Ok(Some(ContainerTarget {
+        service: service_label.to_owned(),
+        container_id: id,
+        container_name: name,
+        cgroup_dir,
+    }))
+}
+
+/// Read observed `(cpu.max, memory.max)` strings from a container's cgroup v2 directory on the host.
+pub fn read_cgroup_limits(target: &ContainerTarget) -> (Option<String>, Option<String>) {
+    let Some(dir) = &target.cgroup_dir else {
+        return (None, None);
+    };
+    let cpu_max = fs::read_to_string(dir.join("cpu.max"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let memory_max = fs::read_to_string(dir.join("memory.max"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    (cpu_max, memory_max)
+}
+
+/// Determine whether cgroup v2 sampling can be used across all `targets`.
+pub fn sampler_kind_for(targets: &[ContainerTarget]) -> SamplerKind {
+    determine_sampler_kind(is_cgroup_v2_available(), targets)
+}
+
+fn determine_sampler_kind(cgroup_v2: bool, targets: &[ContainerTarget]) -> SamplerKind {
+    if cgroup_v2 && !targets.is_empty() && targets.iter().all(|t| t.cgroup_dir.is_some()) {
         SamplerKind::CgroupV2
     } else {
         SamplerKind::DockerStats
-    };
-    Ok((kind, targets))
+    }
 }
 
 fn resolve_container_cgroup_v2_dir(full_container_id: &str) -> Option<PathBuf> {
@@ -307,27 +348,19 @@ fn has_cgroup_v2_files(dir: &Path) -> bool {
     dir.join("memory.current").is_file() && dir.join("cpu.stat").is_file()
 }
 
-/// Stateful resource sampler supporting cgroup v2 (Linux) and `docker stats` fallback.
+/// Stateful container resource sampler supporting cgroup v2 (Linux) and `docker stats` fallback.
 pub struct ResourceSampler {
     kind: SamplerKind,
     targets: Vec<ContainerTarget>,
-    include_host_process: bool,
-    clk_tck: u64,
     last_docker_sample: Option<Instant>,
     docker_cpu_accum_usec: HashMap<String, u64>,
 }
 
 impl ResourceSampler {
-    pub fn new(
-        kind: SamplerKind,
-        targets: Vec<ContainerTarget>,
-        include_host_process: bool,
-    ) -> Self {
+    pub fn new(kind: SamplerKind, targets: Vec<ContainerTarget>) -> Self {
         Self {
             kind,
             targets,
-            include_host_process,
-            clk_tck: detect_clk_tck(),
             last_docker_sample: None,
             docker_cpu_accum_usec: HashMap::new(),
         }
@@ -337,7 +370,7 @@ impl ResourceSampler {
         self.kind
     }
 
-    /// Capture one timestamped snapshot across all tracked containers (and optionally host DataFusion process).
+    /// Capture one timestamped snapshot across all tracked containers.
     pub fn sample_once(
         &mut self,
         stack: StackKind,
@@ -345,26 +378,10 @@ impl ResourceSampler {
         phase: &str,
     ) -> Result<Vec<ResourceSample>, BenchError> {
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let mut samples = match self.kind {
-            SamplerKind::CgroupV2 => self.sample_cgroup_v2(stack, scale, phase, &ts)?,
-            SamplerKind::DockerStats => self.sample_docker_stats(stack, scale, phase, &ts)?,
-        };
-
-        if self.include_host_process
-            && let Some((mem_bytes, cpu_usec)) = sample_self_process_linux(self.clk_tck)
-        {
-            samples.push(ResourceSample {
-                stack: stack.as_str().to_owned(),
-                scale: scale.to_owned(),
-                phase: phase.to_owned(),
-                ts,
-                container: "rdl-datafusion".to_owned(),
-                mem_bytes,
-                cpu_usec,
-            });
+        match self.kind {
+            SamplerKind::CgroupV2 => self.sample_cgroup_v2(stack, scale, phase, &ts),
+            SamplerKind::DockerStats => self.sample_docker_stats(stack, scale, phase, &ts),
         }
-
-        Ok(samples)
     }
 
     fn sample_cgroup_v2(
@@ -478,42 +495,6 @@ impl ResourceSampler {
     }
 }
 
-fn detect_clk_tck() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(output) = Command::new("getconf").arg("CLK_TCK").output()
-            && output.status.success()
-            && let Ok(val) = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse::<u64>()
-            && val > 0
-        {
-            return val;
-        }
-    }
-    100
-}
-
-fn sample_self_process_linux(clk_tck: u64) -> Option<(u64, u64)> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = fs::read_to_string("/proc/self/status").ok()?;
-        let stat = fs::read_to_string("/proc/self/stat").ok()?;
-        let rss = parse_proc_status_rss_bytes(&status)?;
-        let ticks = parse_proc_stat_cpu_ticks(&stat)?;
-        let cpu_usec = ticks
-            .saturating_mul(1_000_000)
-            .checked_div(clk_tck.max(1))
-            .unwrap_or(0);
-        Some((rss, cpu_usec))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = clk_tck;
-        None
-    }
-}
-
 /// Handle to a background 1-second sampling task for a single benchmark phase/round.
 pub struct PhaseSamplingHandle {
     stop_tx: Option<oneshot::Sender<()>>,
@@ -538,7 +519,6 @@ impl PhaseSamplingHandle {
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => {
-                        // Capture a final closing snapshot for accurate end-of-phase CPU delta.
                         if let Ok(batch) = sampler.sample_once(stack, &scale, &phase) {
                             collected.extend(batch);
                         }
@@ -612,15 +592,5 @@ throttled_usec 5000
         assert_eq!(parse_human_bytes("10MB")?, 10_000_000);
         assert!(parse_human_bytes("10XB").is_err());
         Ok(())
-    }
-
-    #[test]
-    fn parses_linux_proc_self_rss_and_cpu() {
-        let status = "Name:\trdl\nVmSize:\t  500000 kB\nVmRSS:\t   65536 kB\nThreads:\t4\n";
-        assert_eq!(parse_proc_status_rss_bytes(status), Some(65_536 * 1024));
-
-        // 1=pid 2=(comm with spaces) 3=state ... 14=utime(250) 15=stime(50)
-        let stat = "1234 (rdl bench) R 1 2 3 4 5 6 7 8 9 10 250 50 0 0 20 0 4 0 100";
-        assert_eq!(parse_proc_stat_cpu_ticks(stat), Some(300));
     }
 }

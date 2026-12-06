@@ -61,6 +61,12 @@ pub struct SummaryRow {
     pub run_status: String,
     pub cold_start_ms: Option<f64>,
     pub seed_ms: Option<f64>,
+    /// Total container image size (includes `rdl_runtime` for R/M stacks).
+    pub container_images_bytes: Option<u64>,
+    /// Size of the `rdl` binary mounted into the DataFusion worker container (R/M stacks only).
+    pub rdl_binary_bytes: Option<u64>,
+    /// Combined runtime artifact size: `container_images_bytes + rdl_binary_bytes` for R/M,
+    /// `container_images_bytes` for J.
     pub image_total_bytes: Option<u64>,
     pub idle_mem_bytes_median: Option<f64>,
     pub idle_mem_bytes_min: Option<f64>,
@@ -92,7 +98,8 @@ pub struct RunSummaryInput<'a> {
     pub startup_failed: bool,
     pub cold_start_ms: Option<f64>,
     pub seed_ms: Option<f64>,
-    pub image_total_bytes: Option<u64>,
+    pub container_images_bytes: Option<u64>,
+    pub rdl_binary_bytes: Option<u64>,
     pub queries: &'a [QueryRecord],
     pub idle_samples: &'a [ResourceSample],
     pub round_samples: &'a [Vec<ResourceSample>],
@@ -190,6 +197,10 @@ pub fn compute_summary_row(input: &RunSummaryInput<'_>) -> SummaryRow {
         "OK"
     };
 
+    let image_total_bytes = input
+        .container_images_bytes
+        .map(|imgs| imgs.saturating_add(input.rdl_binary_bytes.unwrap_or(0)));
+
     SummaryRow {
         stack: input.stack.to_owned(),
         config: input.config.to_owned(),
@@ -197,7 +208,9 @@ pub fn compute_summary_row(input: &RunSummaryInput<'_>) -> SummaryRow {
         run_status: run_status.to_owned(),
         cold_start_ms: input.cold_start_ms,
         seed_ms: input.seed_ms,
-        image_total_bytes: input.image_total_bytes,
+        container_images_bytes: input.container_images_bytes,
+        rdl_binary_bytes: input.rdl_binary_bytes,
+        image_total_bytes,
         idle_mem_bytes_median: idle_stats.map(|s| s.median),
         idle_mem_bytes_min: idle_stats.map(|s| s.min),
         idle_mem_bytes_max: idle_stats.map(|s| s.max),
@@ -343,6 +356,8 @@ pub fn write_summary_csv(path: &Path, rows: &[SummaryRow]) -> Result<(), BenchEr
         "run_status",
         "cold_start_ms",
         "seed_ms",
+        "container_images_bytes",
+        "rdl_binary_bytes",
         "image_total_bytes",
         "idle_mem_bytes_median",
         "idle_mem_bytes_min",
@@ -375,8 +390,9 @@ pub fn write_summary_csv(path: &Path, rows: &[SummaryRow]) -> Result<(), BenchEr
             row.run_status.as_str(),
             &fmt_opt_f64(row.cold_start_ms),
             &fmt_opt_f64(row.seed_ms),
-            &row.image_total_bytes
-                .map_or_else(String::new, |v| v.to_string()),
+            &fmt_opt_u64(row.container_images_bytes),
+            &fmt_opt_u64(row.rdl_binary_bytes),
+            &fmt_opt_u64(row.image_total_bytes),
             &fmt_opt_f64(row.idle_mem_bytes_median),
             &fmt_opt_f64(row.idle_mem_bytes_min),
             &fmt_opt_f64(row.idle_mem_bytes_max),
@@ -410,10 +426,10 @@ pub fn write_summary_csv(path: &Path, rows: &[SummaryRow]) -> Result<(), BenchEr
 pub fn format_summary_table(rows: &[SummaryRow]) -> String {
     let mut out = String::new();
     out.push_str(
-        "| Stack | Config | SF | Status | Cold Start (s) | Seed (s) | Idle Mem (MiB) | Peak Mem (MiB) | CPU (s) | Warm Round Median (s) | Image (MiB) | MATCH/MISMATCH/FAIL |\n",
+        "| Stack | Config | SF | Status | Cold Start (s) | Seed (s) | Idle Mem (MiB) | Peak Mem (MiB) | CPU (s) | Warm Round Median (s) | Images (MiB) | rdl Bin (MiB) | Total Artifact (MiB) | MATCH/MISMATCH/FAIL |\n",
     );
     out.push_str(
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
     );
     for row in rows {
         let cold_start = fmt_opt_secs(row.cold_start_ms);
@@ -424,12 +440,11 @@ pub fn format_summary_table(rows: &[SummaryRow]) -> String {
             .cpu_secs_total
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"));
         let warm_med = fmt_opt_secs(row.warm_round_total_ms_median);
-        let image_mib = row.image_total_bytes.map_or_else(
-            || "-".to_owned(),
-            |b| format!("{:.1}", b as f64 / 1_048_576.0),
-        );
+        let images_mib = fmt_opt_u64_mib(row.container_images_bytes);
+        let bin_mib = fmt_opt_u64_mib(row.rdl_binary_bytes);
+        let total_mib = fmt_opt_u64_mib(row.image_total_bytes);
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} |\n",
             row.stack,
             row.config,
             row.scale,
@@ -440,13 +455,26 @@ pub fn format_summary_table(rows: &[SummaryRow]) -> String {
             peak_mib,
             cpu,
             warm_med,
-            image_mib,
+            images_mib,
+            bin_mib,
+            total_mib,
             row.match_count,
             row.mismatch_count,
             row.fail_count,
         ));
     }
     out
+}
+
+fn fmt_opt_u64(value: Option<u64>) -> String {
+    value.map_or_else(String::new, |v| v.to_string())
+}
+
+fn fmt_opt_u64_mib(value: Option<u64>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |b| format!("{:.1}", b as f64 / 1_048_576.0),
+    )
 }
 
 fn fmt_opt_f64(value: Option<f64>) -> String {
@@ -507,20 +535,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_excludes_mismatch_and_fail_and_aggregates_resources() {
+    fn summary_excludes_mismatch_and_fail_and_aggregates_resources_and_binary_size() {
         let queries = vec![
-            // session_start must not be counted in match/mismatch/fail
             qrec(0, "session_start", "OK", Some(5000.0)),
-            // cold round
             qrec(0, "q01", "MATCH", Some(100.0)),
             qrec(0, "q02", "MATCH", Some(200.0)),
-            // warm round 1: complete MATCH (sum = 90)
             qrec(1, "q01", "MATCH", Some(40.0)),
             qrec(1, "q02", "MATCH", Some(50.0)),
-            // warm round 2: complete MATCH (sum = 110)
             qrec(2, "q01", "MATCH", Some(60.0)),
             qrec(2, "q02", "MATCH", Some(50.0)),
-            // warm round 3: has MISMATCH and FAIL (excluded from warm_round_total & warm_query_ms)
             qrec(3, "q01", "MISMATCH", Some(9999.0)),
             qrec(3, "q02", "FAIL", None),
         ];
@@ -533,16 +556,15 @@ mod tests {
             sample("t3", "rustfs", 110, 1_200),
             sample("t3", "postgres", 55, 600),
         ];
-        // Idle totals per ts: t1=150, t2=180, t3=165 -> min=150, median=165, max=180
 
         let round0_samples = vec![
             sample("r0t1", "rustfs", 200, 2_000_000),
             sample("r0t2", "rustfs", 300, 4_000_000),
-        ]; // peak=300, cpu=2.0s
+        ];
         let round1_samples = vec![
             sample("r1t1", "rustfs", 250, 4_000_000),
             sample("r1t2", "rustfs", 400, 7_000_000),
-        ]; // peak=400, cpu=3.0s
+        ];
         let round_samples = vec![round0_samples, round1_samples];
 
         let row = compute_summary_row(&RunSummaryInput {
@@ -552,30 +574,30 @@ mod tests {
             startup_failed: false,
             cold_start_ms: Some(12_345.0),
             seed_ms: Some(8_000.0),
-            image_total_bytes: Some(500_000_000),
+            container_images_bytes: Some(500_000_000),
+            rdl_binary_bytes: Some(50_000_000),
             queries: &queries,
             idle_samples: &idle_samples,
             round_samples: &round_samples,
         });
 
         assert_eq!(row.run_status, "FAIL");
+        assert_eq!(row.container_images_bytes, Some(500_000_000));
+        assert_eq!(row.rdl_binary_bytes, Some(50_000_000));
+        assert_eq!(row.image_total_bytes, Some(550_000_000));
         assert_eq!(row.match_count, 6);
         assert_eq!(row.mismatch_count, 1);
         assert_eq!(row.fail_count, 1);
         assert_eq!(row.cold_query_total_ms, Some(300.0));
-        // Warm query execs (only MATCH): [40, 50, 60, 50] -> min=40, median=50, max=60
         assert_eq!(row.warm_query_ms_min, Some(40.0));
         assert_eq!(row.warm_query_ms_median, Some(50.0));
         assert_eq!(row.warm_query_ms_max, Some(60.0));
-        // Complete warm round totals: [90, 110] -> min=90, median=100, max=110
         assert_eq!(row.warm_round_total_ms_min, Some(90.0));
         assert_eq!(row.warm_round_total_ms_median, Some(100.0));
         assert_eq!(row.warm_round_total_ms_max, Some(110.0));
-        // Idle memory
         assert_eq!(row.idle_mem_bytes_min, Some(150.0));
         assert_eq!(row.idle_mem_bytes_median, Some(165.0));
         assert_eq!(row.idle_mem_bytes_max, Some(180.0));
-        // Peak memory & CPU
         assert_eq!(row.peak_mem_bytes_min, Some(300.0));
         assert_eq!(row.peak_mem_bytes_median, Some(350.0));
         assert_eq!(row.peak_mem_bytes_max, Some(400.0));

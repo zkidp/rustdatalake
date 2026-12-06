@@ -1,79 +1,65 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
-use serde::Serialize;
+use rdl_common::VersionsLock;
 
-use crate::{
-    BenchError,
-    plan::StackKind,
-    profile::{parse_toml_string, strip_toml_comment},
-};
+use crate::{BenchError, plan::StackKind};
 
-/// Pinned container images parsed from `versions.lock`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+const KNOWN_LOCK_IMAGE_KEYS: [&str; 9] = [
+    "rustfs",
+    "lakekeeper",
+    "postgres",
+    "risingwave",
+    "arroyo",
+    "minio",
+    "hive_metastore",
+    "spark",
+    "rdl_runtime",
+];
+
+/// Wrapper over `rdl_common::VersionsLock` providing stack-specific image lists and validation.
 pub struct LockedImages {
-    pub images: BTreeMap<String, String>,
+    lock: VersionsLock,
 }
 
 impl LockedImages {
-    /// Load and validate `[images]` from `versions.lock`.
-    pub fn load(path: &Path) -> Result<Self, BenchError> {
-        let content = fs::read_to_string(path).map_err(|source| BenchError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::parse(&content)
+    /// Load `versions.lock` from the repository root via `rdl_common::VersionsLock`.
+    pub fn load_from_project(repo_root: &Path) -> Result<Self, BenchError> {
+        let lock = VersionsLock::read(repo_root)
+            .map_err(|err| BenchError::Config(format!("failed reading versions.lock: {err}")))?;
+        Ok(Self { lock })
     }
 
-    /// Parse `[images]` from `versions.lock` content and verify every entry carries a `@sha256:` digest.
+    /// Parse `versions.lock` text via `rdl_common::VersionsLock`.
     pub fn parse(content: &str) -> Result<Self, BenchError> {
-        let mut images = BTreeMap::new();
-        let mut in_images = false;
-
-        for (idx, raw_line) in content.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                in_images = header.trim() == "images";
-                continue;
-            }
-            if !in_images {
-                continue;
-            }
-            let (key, value) = line.split_once('=').ok_or_else(|| {
-                BenchError::Config(format!(
-                    "versions.lock line {line_no}: expected key = value"
-                ))
-            })?;
-            let key = key.trim().to_owned();
-            let image = parse_toml_string(value.trim(), line_no)?;
-            if !image.contains("@sha256:") {
-                return Err(BenchError::Config(format!(
-                    "versions.lock image `{key}` must be pinned with @sha256 digest: {image}"
-                )));
-            }
-            images.insert(key, image);
-        }
-
-        if images.is_empty() {
-            return Err(BenchError::Config(
-                "versions.lock has no [images] entries".into(),
-            ));
-        }
-
-        Ok(Self { images })
+        let lock = VersionsLock::parse(content)
+            .map_err(|err| BenchError::Config(format!("failed parsing versions.lock: {err}")))?;
+        Ok(Self { lock })
     }
 
+    /// Fetch a digest-pinned image reference by key from `versions.lock`.
     pub fn require(&self, key: &str) -> Result<&str, BenchError> {
-        self.images
-            .get(key)
-            .map(String::as_str)
-            .ok_or_else(|| BenchError::Config(format!("versions.lock missing [images].{key}")))
+        self.lock
+            .image(key)
+            .map_err(|err| BenchError::Config(format!("versions.lock: {err}")))
     }
 
-    /// Return the required `(ENV_VAR, image_ref)` pairs for a benchmark stack.
+    /// Pinned runtime container image used to execute R/M stack `rdl bench-worker` under cgroup limits.
+    pub fn rdl_runtime_image(&self) -> Result<&str, BenchError> {
+        self.require("rdl_runtime")
+    }
+
+    /// Collect all digest-pinned images from `versions.lock` for manifest recording.
+    pub fn all_images(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for key in KNOWN_LOCK_IMAGE_KEYS {
+            if let Ok(image) = self.lock.image(key) {
+                map.insert(key.to_owned(), image.to_owned());
+            }
+        }
+        map
+    }
+
+    /// Return the required `(ENV_VAR, image_ref)` pairs for a benchmark stack's `.env` file.
     pub fn env_pairs_for(
         &self,
         stack: StackKind,
@@ -110,18 +96,25 @@ impl LockedImages {
         Ok(pairs)
     }
 
-    /// Runtime Docker image references used for image size reporting (excludes temporary seed Lakekeeper in Stack J).
+    /// Runtime Docker image references used for image size reporting.
+    ///
+    /// - Stack R/M include `rdl_runtime` (`debian:bookworm-slim@sha256:...`) alongside storage,
+    ///   catalog, and Postgres images.
+    /// - Stack J includes MinIO, Postgres, and the built HMS + Spark runtime images (excluding
+    ///   the temporary `--profile seed` Lakekeeper).
     pub fn runtime_images_for(&self, stack: StackKind) -> Result<Vec<String>, BenchError> {
         match stack {
             StackKind::R => Ok(vec![
                 self.require("rustfs")?.to_owned(),
                 self.require("postgres")?.to_owned(),
                 self.require("lakekeeper")?.to_owned(),
+                self.rdl_runtime_image()?.to_owned(),
             ]),
             StackKind::M => Ok(vec![
                 self.require("minio")?.to_owned(),
                 self.require("postgres")?.to_owned(),
                 self.require("lakekeeper")?.to_owned(),
+                self.rdl_runtime_image()?.to_owned(),
             ]),
             StackKind::J => Ok(vec![
                 self.require("minio")?.to_owned(),
@@ -138,16 +131,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_versions_lock_pins_all_benchmark_images_and_minio_mirror() -> Result<(), BenchError> {
+    fn repo_versions_lock_pins_all_benchmark_images_minio_mirror_and_rdl_runtime()
+    -> Result<(), BenchError> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let locked = LockedImages::load(&repo.join("versions.lock"))?;
+        let locked = LockedImages::load_from_project(&repo)?;
         assert!(locked.require("minio")?.starts_with("ghcr.io/zkidp/minio:"));
+        assert!(
+            locked
+                .rdl_runtime_image()?
+                .starts_with("debian:bookworm-slim@sha256:")
+        );
         for stack in [StackKind::R, StackKind::M, StackKind::J] {
             let pairs = locked.env_pairs_for(stack)?;
             assert!(!pairs.is_empty());
             for (_, image) in pairs {
                 assert!(image.contains("@sha256:"), "unpinned image {image}");
             }
+            let runtime = locked.runtime_images_for(stack)?;
+            assert_eq!(runtime.len(), 4);
         }
         Ok(())
     }

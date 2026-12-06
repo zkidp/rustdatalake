@@ -13,20 +13,23 @@ use rdl_common::Config;
 use rdl_init::S3HealthPath;
 use rdl_loader::{Scale, WriteOptions};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::{
     BenchError,
-    adapter::{from_arrow_batches, from_spark_tsv, from_tpch_answer},
+    adapter::{from_spark_tsv, from_tpch_answer},
     compare::{QueryStatus, ResultSet, compare_results},
     manifest::{
-        DiagnosticEvent, ImageRecord, Manifest, StackJTimingInfo, collect_git_info,
-        collect_machine_info, inspect_images,
+        DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, Manifest,
+        SeedingExecutionInfo, StackJTimingInfo, collect_git_info, collect_machine_info,
+        inspect_images,
     },
     plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection},
     profile::BenchProfile,
     sampler::{
-        PhaseSamplingHandle, ResourceSample, ResourceSampler, SamplerKind, discover_containers,
-        is_cgroup_v2_available,
+        ContainerTarget, PhaseSamplingHandle, ResourceSample, ResourceSampler, SamplerKind,
+        discover_container_by_name, discover_containers, is_cgroup_v2_available,
+        read_cgroup_limits, sampler_kind_for,
     },
     spark::SparkSession,
     summary::{
@@ -38,6 +41,10 @@ use crate::{
         query_by_id,
     },
     versions::LockedImages,
+    worker::{
+        WorkerContainerSpec, WorkerEvent, WorkerRoundPlan, WorkerSchedule, remove_worker_container,
+        spawn_worker_container, worker_container_name,
+    },
 };
 
 const TPCH_TABLE_NAMES: [&str; 8] = [
@@ -99,6 +106,8 @@ pub struct PreparedBench {
     pub plan: BenchPlan,
     pub output_dir: PathBuf,
     pub timestamp_utc: String,
+    pub rdl_binary_path: PathBuf,
+    pub rdl_binary_bytes: Option<u64>,
     pub runs: Vec<PreparedRun>,
     temp_root: PathBuf,
 }
@@ -106,7 +115,11 @@ pub struct PreparedBench {
 impl Drop for PreparedBench {
     fn drop(&mut self) {
         if let Err(err) = fs::remove_dir_all(&self.temp_root) {
-            tracing::warn!(path = %self.temp_root.display(), error = %err, "failed removing temporary bench dir");
+            tracing::warn!(
+                path = %self.temp_root.display(),
+                error = %err,
+                "failed removing temporary bench dir"
+            );
         }
     }
 }
@@ -140,7 +153,10 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
     }
     profile.validate()?;
 
-    let locked_images = LockedImages::load(&options.repo_root.join("versions.lock"))?;
+    let locked_images = LockedImages::load_from_project(&options.repo_root)?;
+    // Eagerly validate `rdl_runtime` exists and is digest-pinned.
+    let _ = locked_images.rdl_runtime_image()?;
+
     let scales = profile.parsed_scales()?;
     let plan = BenchPlan::generate(
         profile.seed,
@@ -159,6 +175,14 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
             .join(&profile.name)
             .join(&timestamp_dir)
     });
+
+    let rdl_binary_path = env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|source| BenchError::Io {
+            path: PathBuf::from("<current_exe>"),
+            source,
+        })?;
+    let rdl_binary_bytes = fs::metadata(&rdl_binary_path).ok().map(|m| m.len());
 
     let run_nonce = random_hex(8)?;
     let temp_root = env::temp_dir().join(format!("rdl-bench-{run_nonce}"));
@@ -218,6 +242,8 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
         plan,
         output_dir,
         timestamp_utc,
+        rdl_binary_path,
+        rdl_binary_bytes,
         runs,
         temp_root,
     })
@@ -241,6 +267,7 @@ where
     let mut summary_rows: Vec<SummaryRow> = Vec::new();
     let mut diagnostics: Vec<DiagnosticEvent> = Vec::new();
     let mut inspected_images: BTreeMap<String, Vec<ImageRecord>> = BTreeMap::new();
+    let mut datafusion_observations: Vec<DataFusionObservation> = Vec::new();
     let mut answer_verification: BTreeMap<String, String> = BTreeMap::new();
     let mut cross_stack_baselines: BTreeMap<String, BTreeMap<u8, ResultSet>> = BTreeMap::new();
     let mut active_sampler = if is_cgroup_v2_available() {
@@ -273,11 +300,9 @@ where
             prepared.profile.seed,
         ));
 
-        // Resolve expected answers for this scale.
         let scale_answers = if run.scale == Scale::Sf1 {
             sf1_answers.as_ref()
         } else {
-            // Check optional external answer dir for non-SF1 scales (e.g. RDL_TPCH_SF10_ANSWERS_DIR).
             let env_key = format!(
                 "RDL_TPCH_SF{}_ANSWERS_DIR",
                 run.scheduled.scale.replace('.', "_")
@@ -317,6 +342,9 @@ where
         if let Some(records) = single.image_records {
             inspected_images.insert(run.scheduled.stack.as_str().to_owned(), records);
         }
+        if let Some(obs) = single.datafusion_observation {
+            datafusion_observations.push(obs);
+        }
 
         all_queries.extend(single.queries);
         all_resources.extend(single.resources);
@@ -333,13 +361,13 @@ where
             active_sampler,
             &answer_verification,
             &inspected_images,
+            &datafusion_observations,
             &git_commit,
             git_dirty,
             &machine,
         )?;
     }
 
-    // Also ensure manifest is written even if `runs` was somehow empty.
     persist_outputs(
         prepared,
         &all_queries,
@@ -349,6 +377,7 @@ where
         active_sampler,
         &answer_verification,
         &inspected_images,
+        &datafusion_observations,
         &git_commit,
         git_dirty,
         &machine,
@@ -372,6 +401,7 @@ fn persist_outputs(
     sampler: SamplerKind,
     answer_verification: &BTreeMap<String, String>,
     inspected_images: &BTreeMap<String, Vec<ImageRecord>>,
+    datafusion_observations: &[DataFusionObservation],
     git_commit: &str,
     git_dirty: Option<bool>,
     machine: &crate::manifest::MachineInfo,
@@ -381,26 +411,59 @@ fn persist_outputs(
     write_summary_csv(&prepared.output_dir.join("summary.csv"), summary_rows)?;
 
     let cloud_overrides = cloud_spark_tuned_overrides(&prepared.profile);
+    let runtime_image = prepared
+        .locked_images
+        .rdl_runtime_image()
+        .unwrap_or("unknown")
+        .to_owned();
+    let rdl_binary_build_profile = if cfg!(debug_assertions) {
+        "debug".to_owned()
+    } else {
+        "release".to_owned()
+    };
+    let spark_cores_desc = if prepared.profile.name == "cloud" {
+        "spark.master=local[*] (driver and executor share the local JVM inside the Spark container bounded by cgroup cpus limit); default shuffle partitions=200, tuned=32".to_owned()
+    } else {
+        "spark.master=local[*] (driver and executor share the local JVM inside the Spark container bounded by cgroup cpus limit); default shuffle partitions=200, tuned=16".to_owned()
+    };
+
     let manifest = Manifest {
         timestamp_utc: prepared.timestamp_utc.clone(),
         git_commit: git_commit.to_owned(),
         git_dirty,
         seed: prepared.profile.seed,
         sampler,
-        host_process_sampling: "Linux /proc/self (container=rdl-datafusion) during R/M query phases; idle memory measures containers only".into(),
+        network_comparison: "DataFusion worker container uses --network host; Spark runs on Compose bridge network (rdl-j).".into(),
         answer_verification: answer_verification.clone(),
         profile: prepared.profile.clone(),
         service_limits: prepared.profile.limits.stacks.clone(),
+        datafusion_runtime: DataFusionRuntimeInfo {
+            enforcement: "docker run --rm --cpus <cpus> --memory <mb>m --memory-swap <mb>m --network host (rdl bench-worker inside rdl_runtime container, sampled via container cgroup v2 as container=rdl-datafusion; bench parent process excluded)".into(),
+            network_mode: "host".into(),
+            runtime_image,
+            rdl_binary_bytes: prepared.rdl_binary_bytes,
+            rdl_binary_build_profile,
+            included_in_rm_image_total: true,
+            observations: datafusion_observations.to_vec(),
+        },
         stack_j_timing: StackJTimingInfo {
             mode: "persistent-spark-sql-session".into(),
+            network_mode: "compose".into(),
+            driver_and_executor_cores: spark_cores_desc,
             description: "Single long-lived spark-sql JVM session inside the Spark container executes all queries sequentially; exec_ms measures per-query execution via Spark 'Time taken:' excluding JVM startup, while session_start is recorded separately in queries.csv and included in cold_start_ms.".into(),
             default_conf: "bench/stacks/j/conf/default.conf".into(),
             tuned_conf: "bench/stacks/j/conf/tuned.conf".into(),
             cloud_tuned_overrides: cloud_overrides,
         },
+        seeding_execution: SeedingExecutionInfo {
+            constrained: false,
+            r: "Host bench main process runs rdl_loader::write_tpch directly against RustFS + Lakekeeper (unconstrained by query-phase cgroup limits; timed separately as seed_ms).".into(),
+            m: "Host bench main process runs rdl_loader::write_tpch directly against MinIO + Lakekeeper after rdl-init (unconstrained by query-phase cgroup limits; timed separately as seed_ms).".into(),
+            j: "Temporary Lakekeeper (--profile seed) initialized via rdl-init (MinIO /minio/health/ready), host bench main process runs rdl_loader::write_tpch into MinIO, temporary Lakekeeper stopped and removed, then all 8 tables registered into Hive Metastore 3.1.3 via Spark CALL hms.system.register_table.".into(),
+        },
         plan: prepared.plan.clone(),
         machine: machine.clone(),
-        locked_images: prepared.locked_images.images.clone(),
+        locked_images: prepared.locked_images.all_images(),
         inspected_images: inspected_images.clone(),
         diagnostics: diagnostics.to_vec(),
     };
@@ -414,6 +477,7 @@ struct SingleRunOutput {
     diagnostics: Vec<DiagnosticEvent>,
     sampler_used: Option<SamplerKind>,
     image_records: Option<Vec<ImageRecord>>,
+    datafusion_observation: Option<DataFusionObservation>,
     captured_baseline: BTreeMap<u8, ResultSet>,
 }
 
@@ -435,6 +499,7 @@ where
     let mut resources = Vec::new();
     let mut diagnostics = Vec::new();
     let mut captured_baseline = BTreeMap::new();
+    let mut datafusion_observation: Option<DataFusionObservation> = None;
 
     let mut guard = ComposeGuard {
         repo_root: prepared.repo_root.clone(),
@@ -446,19 +511,48 @@ where
         active: false,
     };
 
-    // Pre-build Stack J custom images (HMS + Spark with pinned Iceberg JARs) before cold-start timing.
-    if stack == StackKind::J {
-        on_progress("  Preparing Stack J images (docker compose build)...");
-        if let Err(err) = guard.compose(&["build"]) {
-            return failed_startup(
-                stack,
-                config,
-                scale_str,
-                format!("docker compose build failed: {err}"),
-                queries,
-                resources,
-                diagnostics,
-            );
+    // Pre-pull `rdl_runtime` image for R/M stacks or pre-build Stack J custom images before cold-start timing.
+    match stack {
+        StackKind::R | StackKind::M => match prepared.locked_images.rdl_runtime_image() {
+            Ok(runtime_img) => {
+                on_progress("  Ensuring rdl_runtime container image is present locally...");
+                if let Err(err) = ensure_docker_image_pulled(runtime_img) {
+                    return failed_startup(
+                        stack,
+                        config,
+                        scale_str,
+                        format!("failed pulling rdl_runtime image: {err}"),
+                        queries,
+                        resources,
+                        diagnostics,
+                    );
+                }
+            }
+            Err(err) => {
+                return failed_startup(
+                    stack,
+                    config,
+                    scale_str,
+                    err.to_string(),
+                    queries,
+                    resources,
+                    diagnostics,
+                );
+            }
+        },
+        StackKind::J => {
+            on_progress("  Preparing Stack J images (docker compose build)...");
+            if let Err(err) = guard.compose(&["build"]) {
+                return failed_startup(
+                    stack,
+                    config,
+                    scale_str,
+                    format!("docker compose build failed: {err}"),
+                    queries,
+                    resources,
+                    diagnostics,
+                );
+            }
         }
     }
 
@@ -504,13 +598,42 @@ where
             };
             async {
                 run_rdl_init_steps(&run.config, &health).await?;
-                let probe_ctx = rdl_sql::connect(&run.config).await?;
-                let _ = rdl_sql::run_query(&probe_ctx, "SELECT 1").await?;
-                let _ = rdl_sql::run_query(
-                    &probe_ctx,
-                    "SELECT table_name FROM information_schema.tables LIMIT 1",
-                )
-                .await?;
+                let df_limit = prepared.profile.limits.service_limit(stack, "datafusion")?;
+                let runtime_image = prepared.locked_images.rdl_runtime_image()?;
+                let container_name = worker_container_name(stack);
+                let _worker_guard = WorkerContainerGuard::new(&container_name);
+                let queries_root = prepared.repo_root.join("bench").join("queries");
+                let spec = WorkerContainerSpec {
+                    container_name: &container_name,
+                    runtime_image,
+                    rdl_binary_path: &prepared.rdl_binary_path,
+                    queries_root_dir: &queries_root,
+                    limit: df_limit,
+                    config: &run.config,
+                    query_timeout_secs: prepared.profile.query_timeout_secs,
+                };
+                let child = spawn_worker_container(&spec, true, None)?;
+                let output =
+                    tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+                        .await
+                        .map_err(|_| {
+                            remove_worker_container(&container_name);
+                            BenchError::Command {
+                                command: format!("docker run {container_name} --probe"),
+                                message: "probe container timed out after 120s".into(),
+                            }
+                        })?
+                        .map_err(|source| BenchError::Command {
+                            command: format!("docker run {container_name} --probe"),
+                            message: source.to_string(),
+                        })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    return Err(BenchError::Command {
+                        command: format!("docker run {container_name} --probe"),
+                        message: format!("exited with {}: {stderr}", output.status),
+                    });
+                }
                 Ok(cold_start_t0.elapsed().as_secs_f64() * 1_000.0)
             }
             .await
@@ -572,11 +695,11 @@ where
         cold_start_ms / 1_000.0
     ));
 
-    // Step 2.4: Seed TPC-H dataset (recorded separately from cold start).
+    // Step 2.4: Seed TPC-H dataset in the host main process (unconstrained, timed separately).
     on_progress(&format!("  Step 4/8: Seeding TPC-H SF{scale_str}..."));
     let seed_t0 = Instant::now();
     let seed_res = match stack {
-        StackKind::R | StackKind::M => seed_lakekeeper_stack(&prepared.repo_root, run).await,
+        StackKind::R | StackKind::M => seed_lakekeeper_stack_in_process(run).await,
         StackKind::J => seed_stack_j(&prepared.repo_root, &guard, run, &extra_spark_confs).await,
     };
     if let Err(err) = seed_res {
@@ -594,8 +717,8 @@ where
     let seed_ms = seed_t0.elapsed().as_secs_f64() * 1_000.0;
     on_progress(&format!("    Seeding complete: {:.2}s", seed_ms / 1_000.0));
 
-    // Discover active runtime containers (after temporary seed Lakekeeper has been removed for J).
-    let (sampler_kind, container_targets) = match discover_containers(&run.compose_project) {
+    // Discover active compose runtime containers (after temporary seed Lakekeeper removed for J).
+    let (mut sampler_kind, container_targets) = match discover_containers(&run.compose_project) {
         Ok(found) => found,
         Err(err) => {
             let _ = guard.down();
@@ -611,7 +734,7 @@ where
         }
     };
     on_progress(&format!(
-        "    Resource sampler: {} ({} containers)",
+        "    Resource sampler: {} ({} compose containers)",
         sampler_kind.as_str(),
         container_targets.len()
     ));
@@ -626,7 +749,7 @@ where
     }
     let sample_interval = Duration::from_millis(prepared.profile.sample_interval_ms);
     let idle_phase = phase_label(config, "idle");
-    let mut idle_sampler = ResourceSampler::new(sampler_kind, container_targets.clone(), false);
+    let mut idle_sampler = ResourceSampler::new(sampler_kind, container_targets.clone());
     let mut idle_samples = Vec::new();
     for sample_idx in 0..IDLE_SAMPLE_COUNT {
         match idle_sampler.sample_once(stack, scale_str, &idle_phase) {
@@ -639,84 +762,43 @@ where
     }
     resources.extend(idle_samples.clone());
 
-    // Step 2.6 & 2.7: Run 1 cold round + warm_rounds warm rounds with 1-second sampling.
+    // Step 2.6 & 2.7: Run 1 cold round + warm_rounds warm rounds with 1-second container sampling.
     on_progress(&format!(
         "  Step 6-7/8: Executing 1 cold + {} warm rounds (22 queries/round)...",
         prepared.profile.warm_rounds
     ));
-    let queries_dir = prepared
-        .repo_root
-        .join("bench")
-        .join("queries")
-        .join("tpch");
     let query_timeout = Duration::from_secs(prepared.profile.query_timeout_secs);
-    let mut round_samples_list: Vec<Vec<ResourceSample>> =
-        Vec::with_capacity(run.scheduled.round_queries.len());
+    let mut round_samples_list: Vec<Vec<ResourceSample>> = Vec::new();
 
     match stack {
         StackKind::R | StackKind::M => {
-            let ctx = match rdl_sql::connect(&run.config).await {
-                Ok(ctx) => ctx,
-                Err(err) => {
-                    let _ = guard.down();
-                    return failed_startup(
-                        stack,
-                        config,
-                        scale_str,
-                        format!("DataFusion connect after seeding failed: {err}"),
-                        queries,
-                        resources,
-                        diagnostics,
-                    );
-                }
-            };
+            let df_res = run_datafusion_worker_rounds(
+                prepared,
+                run,
+                &container_targets,
+                sample_interval,
+                query_timeout,
+                expected_answers,
+                &mut captured_baseline,
+                &mut queries,
+                &mut resources,
+                &mut round_samples_list,
+                &mut diagnostics,
+                on_progress,
+            )
+            .await;
 
-            for (round_idx, query_ids) in run.scheduled.round_queries.iter().enumerate() {
-                let round_u32 = round_idx as u32;
-                let phase_name = if round_u32 == 0 {
-                    phase_label(config, "cold")
-                } else {
-                    phase_label(config, "warm")
-                };
-                on_progress(&format!(
-                    "    Round {round_u32}/{} ({phase_name})...",
-                    prepared.profile.warm_rounds
-                ));
-
-                let round_sampler =
-                    ResourceSampler::new(sampler_kind, container_targets.clone(), true);
-                let handle = PhaseSamplingHandle::start(
-                    round_sampler,
-                    stack,
-                    scale_str.to_owned(),
-                    phase_name,
-                    sample_interval,
-                );
-
-                for &qid in query_ids {
-                    let record = run_datafusion_query(
-                        &ctx,
-                        &queries_dir,
-                        stack,
-                        config,
-                        scale_str,
-                        round_u32,
-                        qid,
-                        query_timeout,
-                        expected_answers,
-                        &mut captured_baseline,
-                        &mut diagnostics,
-                    )
-                    .await;
-                    queries.push(record);
-                }
-
-                let round_samples = handle.stop().await;
-                resources.extend(round_samples.clone());
-                round_samples_list.push(round_samples);
+            if let Some(used_kind) = df_res.sampler_used {
+                sampler_kind = used_kind;
             }
+            datafusion_observation = df_res.observation;
         }
         StackKind::J => {
+            let queries_dir = prepared
+                .repo_root
+                .join("bench")
+                .join("queries")
+                .join("tpch");
             let mut spark_session: Option<SparkSession> = None;
 
             for (round_idx, query_ids) in run.scheduled.round_queries.iter().enumerate() {
@@ -731,8 +813,7 @@ where
                     prepared.profile.warm_rounds
                 ));
 
-                let round_sampler =
-                    ResourceSampler::new(sampler_kind, container_targets.clone(), false);
+                let round_sampler = ResourceSampler::new(sampler_kind, container_targets.clone());
                 let handle = PhaseSamplingHandle::start(
                     round_sampler,
                     stack,
@@ -741,7 +822,6 @@ where
                     sample_interval,
                 );
 
-                // Ensure persistent Spark session is running (started once at round 0, reused across warm rounds).
                 if spark_session.is_none() {
                     match start_j_query_session(
                         prepared,
@@ -759,13 +839,12 @@ where
                             resources.extend(round_samples.clone());
                             round_samples_list.push(round_samples);
                             for &qid in query_ids {
-                                let qname = format!("q{qid:02}");
                                 queries.push(QueryRecord {
                                     stack: stack.as_str().to_owned(),
                                     config: config.as_str().to_owned(),
                                     scale: scale_str.to_owned(),
                                     round: round_u32,
-                                    query: qname,
+                                    query: format!("q{qid:02}"),
                                     status: "FAIL".into(),
                                     plan_ms: None,
                                     exec_ms: None,
@@ -790,13 +869,12 @@ where
                         .await;
                     }
                     let Some(session) = spark_session.as_mut() else {
-                        let qname = format!("q{qid:02}");
                         queries.push(QueryRecord {
                             stack: stack.as_str().to_owned(),
                             config: config.as_str().to_owned(),
                             scale: scale_str.to_owned(),
                             round: round_u32,
-                            query: qname,
+                            query: format!("q{qid:02}"),
                             status: "FAIL".into(),
                             plan_ms: None,
                             exec_ms: None,
@@ -837,15 +915,19 @@ where
         }
     }
 
-    // Step 2.8: Collect runtime Docker image sizes & IDs.
+    // Step 2.8: Collect runtime Docker image sizes & IDs (includes rdl_runtime for R/M) + rdl binary size.
     on_progress("  Step 8/8: Inspecting Docker image sizes and tearing down...");
-    let (image_records, image_total_bytes) = match prepared.locked_images.runtime_images_for(stack)
-    {
-        Ok(refs) => {
-            let (recs, total) = inspect_images(&refs);
-            (Some(recs), total)
-        }
-        Err(_) => (None, None),
+    let (image_records, container_images_bytes) =
+        match prepared.locked_images.runtime_images_for(stack) {
+            Ok(refs) => {
+                let (recs, total) = inspect_images(&refs);
+                (Some(recs), total)
+            }
+            Err(_) => (None, None),
+        };
+    let rdl_binary_bytes = match stack {
+        StackKind::R | StackKind::M => prepared.rdl_binary_bytes,
+        StackKind::J => None,
     };
 
     if let Err(err) = guard.down() {
@@ -859,7 +941,8 @@ where
         startup_failed: false,
         cold_start_ms: Some(cold_start_ms),
         seed_ms: Some(seed_ms),
-        image_total_bytes,
+        container_images_bytes,
+        rdl_binary_bytes,
         queries: &queries,
         idle_samples: &idle_samples,
         round_samples: &round_samples_list,
@@ -872,8 +955,533 @@ where
         diagnostics,
         sampler_used: Some(sampler_kind),
         image_records,
+        datafusion_observation,
         captured_baseline,
     }
+}
+
+struct DataFusionRoundsOutcome {
+    sampler_used: Option<SamplerKind>,
+    observation: Option<DataFusionObservation>,
+}
+
+/// Run all scheduled rounds (1 cold + N warm) for Stack R or Stack M inside a single cgroup-limited
+/// `rdl-bench-<stack>-datafusion` Docker container, switching sampling phases on `round_start` /
+/// `round_end` events and performing result comparison in the parent process.
+#[allow(clippy::too_many_arguments)]
+async fn run_datafusion_worker_rounds<F>(
+    prepared: &PreparedBench,
+    run: &PreparedRun,
+    compose_targets: &[ContainerTarget],
+    sample_interval: Duration,
+    query_timeout: Duration,
+    expected_answers: Option<&BTreeMap<u8, ResultSet>>,
+    captured_baseline: &mut BTreeMap<u8, ResultSet>,
+    queries: &mut Vec<QueryRecord>,
+    resources: &mut Vec<ResourceSample>,
+    round_samples_list: &mut Vec<Vec<ResourceSample>>,
+    diagnostics: &mut Vec<DiagnosticEvent>,
+    on_progress: &mut F,
+) -> DataFusionRoundsOutcome
+where
+    F: FnMut(&str),
+{
+    let stack = run.scheduled.stack;
+    let config = run.scheduled.config;
+    let scale_str = run.scheduled.scale.as_str();
+    let container_name = worker_container_name(stack);
+    let queries_root = prepared.repo_root.join("bench").join("queries");
+
+    let (df_limit, runtime_image) = match (
+        prepared.profile.limits.service_limit(stack, "datafusion"),
+        prepared.locked_images.rdl_runtime_image(),
+    ) {
+        (Ok(l), Ok(img)) => (l, img),
+        (Err(e), _) | (_, Err(e)) => {
+            record_remaining_failures(
+                stack,
+                config,
+                scale_str,
+                &build_full_schedule(&run.scheduled.round_queries, config),
+                &e.to_string(),
+                queries,
+                diagnostics,
+            );
+            return DataFusionRoundsOutcome {
+                sampler_used: None,
+                observation: None,
+            };
+        }
+    };
+
+    let mut remaining_rounds = build_full_schedule(&run.scheduled.round_queries, config);
+    let mut final_sampler_kind: Option<SamplerKind> = None;
+    let mut final_observation: Option<DataFusionObservation> = None;
+
+    while !remaining_rounds.is_empty() {
+        let schedule = WorkerSchedule {
+            rounds: remaining_rounds.clone(),
+        };
+        let _worker_guard = WorkerContainerGuard::new(&container_name);
+        let spec = WorkerContainerSpec {
+            container_name: &container_name,
+            runtime_image,
+            rdl_binary_path: &prepared.rdl_binary_path,
+            queries_root_dir: &queries_root,
+            limit: df_limit,
+            config: &run.config,
+            query_timeout_secs: prepared.profile.query_timeout_secs,
+        };
+
+        let mut child = match spawn_worker_container(&spec, false, Some(&schedule)) {
+            Ok(c) => c,
+            Err(err) => {
+                record_remaining_failures(
+                    stack,
+                    config,
+                    scale_str,
+                    &remaining_rounds,
+                    &err.to_string(),
+                    queries,
+                    diagnostics,
+                );
+                break;
+            }
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            remove_worker_container(&container_name);
+            record_remaining_failures(
+                stack,
+                config,
+                scale_str,
+                &remaining_rounds,
+                "failed capturing worker stdout",
+                queries,
+                diagnostics,
+            );
+            break;
+        };
+        let stderr_task = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = String::new();
+                let mut lines = Vec::new();
+                while let Ok(n) = reader.read_line(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = buf.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        lines.push(trimmed);
+                    }
+                    buf.clear();
+                }
+                lines
+            })
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut query_targets: Vec<ContainerTarget> = compose_targets.to_vec();
+        let mut query_sampler_kind = sampler_kind_for(&query_targets);
+        let mut active_sampler_handle: Option<PhaseSamplingHandle> = None;
+
+        // Track exactly how far into `remaining_rounds` we have completed.
+        let mut round_pos = 0usize;
+        let mut query_pos = 0usize;
+        let mut saw_ready = false;
+        let mut worker_failure: Option<String> = None;
+
+        let read_timeout = query_timeout + Duration::from_secs(30);
+
+        loop {
+            line.clear();
+            let read_res = tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await;
+            match read_res {
+                Err(_) => {
+                    worker_failure = Some(format!(
+                        "worker container timed out after {}s without emitting an event",
+                        read_timeout.as_secs()
+                    ));
+                    break;
+                }
+                Ok(Err(err)) => {
+                    worker_failure = Some(format!("worker stdout read error: {err}"));
+                    break;
+                }
+                Ok(Ok(0)) => {
+                    // EOF: check if all scheduled rounds completed.
+                    if round_pos < remaining_rounds.len() {
+                        worker_failure = Some("worker exited prematurely".into());
+                    }
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let event: WorkerEvent = match serde_json::from_str(trimmed) {
+                        Ok(ev) => ev,
+                        Err(err) => {
+                            worker_failure = Some(format!(
+                                "invalid worker JSON event: {err} (line: {})",
+                                &trimmed[..trimmed.len().min(200)]
+                            ));
+                            break;
+                        }
+                    };
+
+                    match event {
+                        WorkerEvent::Ready {
+                            target_partitions,
+                            available_parallelism,
+                            cgroup_cpu_max,
+                            cgroup_memory_max,
+                        } => {
+                            saw_ready = true;
+                            let mut observed_cpu_max = cgroup_cpu_max;
+                            let mut observed_memory_max = cgroup_memory_max;
+
+                            if let Ok(Some(worker_target)) =
+                                discover_container_by_name(&container_name, "rdl-datafusion")
+                            {
+                                let (host_cpu, host_mem) = read_cgroup_limits(&worker_target);
+                                if host_cpu.is_some() {
+                                    observed_cpu_max = host_cpu;
+                                }
+                                if host_mem.is_some() {
+                                    observed_memory_max = host_mem;
+                                }
+                                query_targets.push(worker_target);
+                                query_targets.sort_by(|a, b| a.service.cmp(&b.service));
+                                query_sampler_kind = sampler_kind_for(&query_targets);
+                            }
+                            final_sampler_kind = Some(query_sampler_kind);
+
+                            on_progress(&format!(
+                                "    Worker container ready ({container_name}): sampler={} target_partitions={target_partitions} available_parallelism={available_parallelism} cpu.max={} memory.max={}",
+                                query_sampler_kind.as_str(),
+                                observed_cpu_max.as_deref().unwrap_or("<unavailable>"),
+                                observed_memory_max.as_deref().unwrap_or("<unavailable>"),
+                            ));
+
+                            if final_observation.is_none() {
+                                final_observation = Some(DataFusionObservation {
+                                    stack: stack.as_str().to_owned(),
+                                    scale: scale_str.to_owned(),
+                                    container_name: container_name.clone(),
+                                    configured_cpus: df_limit.cpus,
+                                    configured_memory_mb: df_limit.memory_mb,
+                                    observed_cpu_max,
+                                    observed_memory_max,
+                                    target_partitions: Some(target_partitions),
+                                    available_parallelism: Some(available_parallelism),
+                                });
+                            }
+                        }
+                        WorkerEvent::RoundStart { round, phase } => {
+                            on_progress(&format!(
+                                "    Round {round}/{} ({phase})...",
+                                prepared.profile.warm_rounds
+                            ));
+                            if let Some(prev) = active_sampler_handle.take() {
+                                let samples = prev.stop().await;
+                                resources.extend(samples.clone());
+                                round_samples_list.push(samples);
+                            }
+                            let round_sampler =
+                                ResourceSampler::new(query_sampler_kind, query_targets.clone());
+                            active_sampler_handle = Some(PhaseSamplingHandle::start(
+                                round_sampler,
+                                stack,
+                                scale_str.to_owned(),
+                                phase,
+                                sample_interval,
+                            ));
+                        }
+                        WorkerEvent::Query {
+                            round,
+                            qid,
+                            plan_ms,
+                            exec_ms,
+                            wall_ms,
+                            result_set,
+                            error,
+                        } => {
+                            let query_name = format!("q{qid:02}");
+                            let status = if let Some(err_msg) = error {
+                                QueryStatus::Fail { error: err_msg }
+                            } else if let Some(actual) = result_set {
+                                match query_by_id(qid) {
+                                    Ok(qmeta) => {
+                                        let expected = expected_answers
+                                            .and_then(|map| map.get(&qid))
+                                            .or_else(|| captured_baseline.get(&qid));
+                                        if let Some(exp) = expected {
+                                            compare_results(exp, &actual, qmeta.order)
+                                        } else {
+                                            captured_baseline.insert(qid, actual);
+                                            QueryStatus::Match
+                                        }
+                                    }
+                                    Err(err) => QueryStatus::Fail {
+                                        error: err.to_string(),
+                                    },
+                                }
+                            } else {
+                                QueryStatus::Fail {
+                                    error: "worker omitted result_set without error".into(),
+                                }
+                            };
+
+                            if !status.is_match() {
+                                diagnostics.push(DiagnosticEvent {
+                                    stack: stack.as_str().to_owned(),
+                                    config: config.as_str().to_owned(),
+                                    scale: scale_str.to_owned(),
+                                    round,
+                                    query: query_name.clone(),
+                                    status: status.label().to_owned(),
+                                    detail: status.to_string(),
+                                });
+                            }
+                            queries.push(QueryRecord {
+                                stack: stack.as_str().to_owned(),
+                                config: config.as_str().to_owned(),
+                                scale: scale_str.to_owned(),
+                                round,
+                                query: query_name,
+                                status: status.label().to_owned(),
+                                plan_ms,
+                                exec_ms,
+                                wall_ms: Some(wall_ms),
+                            });
+
+                            query_pos += 1;
+                        }
+                        WorkerEvent::RoundEnd { round: _ } => {
+                            if let Some(handle) = active_sampler_handle.take() {
+                                let samples = handle.stop().await;
+                                resources.extend(samples.clone());
+                                round_samples_list.push(samples);
+                            }
+                            round_pos += 1;
+                            query_pos = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(handle) = active_sampler_handle.take() {
+            let samples = handle.stop().await;
+            resources.extend(samples.clone());
+            round_samples_list.push(samples);
+        }
+
+        let exit_status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        remove_worker_container(&container_name);
+
+        let stderr_lines = if let Some(task) = stderr_task {
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(base_reason) = worker_failure {
+            let exit_note = match exit_status.and_then(|s| s.code()) {
+                Some(137) => "exit code 137 (SIGKILL / cgroup OOM killed)".to_owned(),
+                Some(code) => format!("exit code {code}"),
+                None => "terminated by signal".to_owned(),
+            };
+            let stderr_tail = if stderr_lines.is_empty() {
+                String::new()
+            } else {
+                let start = stderr_lines.len().saturating_sub(5);
+                format!("; stderr: {}", stderr_lines[start..].join(" | "))
+            };
+            let full_reason = format!("{base_reason} ({exit_note}{stderr_tail})");
+
+            if !saw_ready {
+                // Worker could not even start (e.g. dynamic library issue or OOM during connect).
+                record_remaining_failures(
+                    stack,
+                    config,
+                    scale_str,
+                    &remaining_rounds,
+                    &full_reason,
+                    queries,
+                    diagnostics,
+                );
+                break;
+            }
+
+            // Record FAIL for the exact in-flight query (no retry), then advance past it.
+            if round_pos < remaining_rounds.len()
+                && query_pos < remaining_rounds[round_pos].queries.len()
+            {
+                let failed_round = remaining_rounds[round_pos].round;
+                let failed_qid = remaining_rounds[round_pos].queries[query_pos];
+                let qname = format!("q{failed_qid:02}");
+                diagnostics.push(DiagnosticEvent {
+                    stack: stack.as_str().to_owned(),
+                    config: config.as_str().to_owned(),
+                    scale: scale_str.to_owned(),
+                    round: failed_round,
+                    query: qname.clone(),
+                    status: "FAIL".into(),
+                    detail: full_reason,
+                });
+                queries.push(QueryRecord {
+                    stack: stack.as_str().to_owned(),
+                    config: config.as_str().to_owned(),
+                    scale: scale_str.to_owned(),
+                    round: failed_round,
+                    query: qname,
+                    status: "FAIL".into(),
+                    plan_ms: None,
+                    exec_ms: None,
+                    wall_ms: None,
+                });
+
+                // Build remaining unexecuted rounds/queries strictly after the failed query.
+                let mut next_rounds = Vec::new();
+                let tail_queries = &remaining_rounds[round_pos].queries[query_pos + 1..];
+                if !tail_queries.is_empty() {
+                    next_rounds.push(WorkerRoundPlan {
+                        round: remaining_rounds[round_pos].round,
+                        phase: remaining_rounds[round_pos].phase.clone(),
+                        queries: tail_queries.to_vec(),
+                    });
+                }
+                next_rounds.extend_from_slice(&remaining_rounds[round_pos + 1..]);
+                remaining_rounds = next_rounds;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    DataFusionRoundsOutcome {
+        sampler_used: final_sampler_kind,
+        observation: final_observation,
+    }
+}
+
+fn build_full_schedule(round_queries: &[Vec<u8>], config: StackConfig) -> Vec<WorkerRoundPlan> {
+    round_queries
+        .iter()
+        .enumerate()
+        .map(|(idx, qids)| {
+            let round = idx as u32;
+            let phase = if round == 0 {
+                phase_label(config, "cold")
+            } else {
+                phase_label(config, "warm")
+            };
+            WorkerRoundPlan {
+                round,
+                phase,
+                queries: qids.clone(),
+            }
+        })
+        .collect()
+}
+
+fn record_remaining_failures(
+    stack: StackKind,
+    config: StackConfig,
+    scale_str: &str,
+    rounds: &[WorkerRoundPlan],
+    reason: &str,
+    queries: &mut Vec<QueryRecord>,
+    diagnostics: &mut Vec<DiagnosticEvent>,
+) {
+    let mut logged_diag = false;
+    for r in rounds {
+        for &qid in &r.queries {
+            let qname = format!("q{qid:02}");
+            if !logged_diag {
+                diagnostics.push(DiagnosticEvent {
+                    stack: stack.as_str().to_owned(),
+                    config: config.as_str().to_owned(),
+                    scale: scale_str.to_owned(),
+                    round: r.round,
+                    query: qname.clone(),
+                    status: "FAIL".into(),
+                    detail: reason.to_owned(),
+                });
+                logged_diag = true;
+            }
+            queries.push(QueryRecord {
+                stack: stack.as_str().to_owned(),
+                config: config.as_str().to_owned(),
+                scale: scale_str.to_owned(),
+                round: r.round,
+                query: qname,
+                status: "FAIL".into(),
+                plan_ms: None,
+                exec_ms: None,
+                wall_ms: None,
+            });
+        }
+    }
+}
+
+struct WorkerContainerGuard {
+    name: String,
+}
+
+impl WorkerContainerGuard {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+        }
+    }
+}
+
+impl Drop for WorkerContainerGuard {
+    fn drop(&mut self) {
+        remove_worker_container(&self.name);
+    }
+}
+
+fn ensure_docker_image_pulled(reference: &str) -> Result<(), BenchError> {
+    let inspect = Command::new("docker")
+        .args(["image", "inspect", reference])
+        .output()
+        .map_err(|source| BenchError::Command {
+            command: format!("docker image inspect {reference}"),
+            message: source.to_string(),
+        })?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+    let pull = Command::new("docker")
+        .args(["pull", reference])
+        .output()
+        .map_err(|source| BenchError::Command {
+            command: format!("docker pull {reference}"),
+            message: source.to_string(),
+        })?;
+    if !pull.status.success() {
+        return Err(BenchError::Command {
+            command: format!("docker pull {reference}"),
+            message: String::from_utf8_lossy(&pull.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 async fn start_j_query_session(
@@ -963,164 +1571,6 @@ async fn start_j_query_session(
                 wall_ms: None,
             });
             None
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_datafusion_query(
-    ctx: &rdl_sql::SessionContext,
-    queries_dir: &Path,
-    stack: StackKind,
-    config: StackConfig,
-    scale_str: &str,
-    round: u32,
-    qid: u8,
-    timeout: Duration,
-    expected_answers: Option<&BTreeMap<u8, ResultSet>>,
-    captured_baseline: &mut BTreeMap<u8, ResultSet>,
-    diagnostics: &mut Vec<DiagnosticEvent>,
-) -> QueryRecord {
-    let query = match query_by_id(qid) {
-        Ok(q) => q,
-        Err(err) => {
-            diagnostics.push(DiagnosticEvent {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: format!("q{qid:02}"),
-                status: "FAIL".into(),
-                detail: err.to_string(),
-            });
-            return QueryRecord {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: format!("q{qid:02}"),
-                status: "FAIL".into(),
-                plan_ms: None,
-                exec_ms: None,
-                wall_ms: None,
-            };
-        }
-    };
-    let sql = match load_query_sql(queries_dir, query) {
-        Ok(s) => s,
-        Err(err) => {
-            diagnostics.push(DiagnosticEvent {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                detail: err.to_string(),
-            });
-            return QueryRecord {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                plan_ms: None,
-                exec_ms: None,
-                wall_ms: None,
-            };
-        }
-    };
-
-    let wall_t0 = Instant::now();
-    let outcome = tokio::time::timeout(timeout, rdl_sql::run_query(ctx, &sql)).await;
-    let wall_ms = wall_t0.elapsed().as_secs_f64() * 1_000.0;
-
-    match outcome {
-        Err(_) => {
-            let detail = format!("timed out after {}s", timeout.as_secs());
-            diagnostics.push(DiagnosticEvent {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                detail,
-            });
-            QueryRecord {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                plan_ms: None,
-                exec_ms: None,
-                wall_ms: Some(wall_ms),
-            }
-        }
-        Ok(Err(err)) => {
-            diagnostics.push(DiagnosticEvent {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                detail: err.to_string(),
-            });
-            QueryRecord {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: "FAIL".into(),
-                plan_ms: None,
-                exec_ms: None,
-                wall_ms: Some(wall_ms),
-            }
-        }
-        Ok(Ok(res)) => {
-            let status = match from_arrow_batches(&res.batches) {
-                Ok(actual) => {
-                    let expected = expected_answers
-                        .and_then(|map| map.get(&qid))
-                        .or_else(|| captured_baseline.get(&qid));
-                    if let Some(exp) = expected {
-                        compare_results(exp, &actual, query.order)
-                    } else {
-                        captured_baseline.insert(qid, actual);
-                        QueryStatus::Match
-                    }
-                }
-                Err(err) => QueryStatus::Fail {
-                    error: err.to_string(),
-                },
-            };
-            if !status.is_match() {
-                diagnostics.push(DiagnosticEvent {
-                    stack: stack.as_str().to_owned(),
-                    config: config.as_str().to_owned(),
-                    scale: scale_str.to_owned(),
-                    round,
-                    query: query.name.to_owned(),
-                    status: status.label().to_owned(),
-                    detail: status.to_string(),
-                });
-            }
-            QueryRecord {
-                stack: stack.as_str().to_owned(),
-                config: config.as_str().to_owned(),
-                scale: scale_str.to_owned(),
-                round,
-                query: query.name.to_owned(),
-                status: status.label().to_owned(),
-                plan_ms: Some(res.plan_ms),
-                exec_ms: Some(res.exec_ms),
-                wall_ms: Some(wall_ms),
-            }
         }
     }
 }
@@ -1303,7 +1753,8 @@ fn failed_startup(
         startup_failed: true,
         cold_start_ms: None,
         seed_ms: None,
-        image_total_bytes: None,
+        container_images_bytes: None,
+        rdl_binary_bytes: None,
         queries: &queries,
         idle_samples: &[],
         round_samples: &[],
@@ -1315,6 +1766,7 @@ fn failed_startup(
         diagnostics,
         sampler_used: None,
         image_records: None,
+        datafusion_observation: None,
         captured_baseline: BTreeMap::new(),
     }
 }
@@ -1327,37 +1779,8 @@ async fn run_rdl_init_steps(config: &Config, health: &S3HealthPath) -> Result<()
     Ok(())
 }
 
-/// Seed TPC-H tables via `rdl seed` subprocess when running from the CLI binary (so loader
-/// allocations are immediately returned to the OS), falling back to direct `rdl_loader::write_tpch`.
-async fn seed_lakekeeper_stack(repo_root: &Path, run: &PreparedRun) -> Result<(), BenchError> {
-    if let Ok(exe) = env::current_exe()
-        && exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| stem == "rdl" || stem == "rustdatalake")
-    {
-        let mut cmd = tokio::process::Command::new(exe);
-        cmd.current_dir(repo_root)
-            .env("RDL_ENV_FILE", &run.env_path)
-            .args(["seed", "tpch-sf1", "--scale", &run.scale.to_string()]);
-        for key in OVERRIDDEN_ENV_KEYS {
-            if key != "RDL_ENV_FILE" {
-                cmd.env_remove(key);
-            }
-        }
-        let output = cmd.output().await.map_err(|source| BenchError::Command {
-            command: "rdl seed".into(),
-            message: source.to_string(),
-        })?;
-        if !output.status.success() {
-            return Err(BenchError::Command {
-                command: "rdl seed".into(),
-                message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        return Ok(());
-    }
-
+/// Seed TPC-H tables directly in the host bench main process (unconstrained by query-phase cgroup limits).
+async fn seed_lakekeeper_stack_in_process(run: &PreparedRun) -> Result<(), BenchError> {
     rdl_loader::write_tpch(
         &run.config,
         run.scale,
@@ -1387,15 +1810,14 @@ struct TableMetadataResponse {
 }
 
 /// Seed Stack J using the exact T13 data-consistency workflow:
-/// temporary Lakekeeper (`--profile seed`) -> `rdl init` -> `rdl seed` -> extract 8 metadata
-/// locations -> stop & remove temporary Lakekeeper -> Spark `CALL hms.system.register_table`.
+/// temporary Lakekeeper (`--profile seed`) -> `rdl init` -> host `rdl_loader::write_tpch` ->
+/// extract 8 metadata locations -> stop & remove temporary Lakekeeper -> Spark `CALL hms.system.register_table`.
 async fn seed_stack_j(
     repo_root: &Path,
     guard: &ComposeGuard,
     run: &PreparedRun,
     extra_spark_confs: &[String],
 ) -> Result<(), BenchError> {
-    // 1. Start temporary Lakekeeper under `--profile seed`.
     guard.compose_with_profiles(
         &["seed"],
         &[
@@ -1409,10 +1831,9 @@ async fn seed_stack_j(
         ],
     )?;
 
-    // 2. Initialize temporary Lakekeeper (using rdl-init with MinIO health path) and seed tables.
     let metadata_locations: Result<Vec<(&'static str, String)>, BenchError> = async {
         run_rdl_init_steps(&run.config, &S3HealthPath::Minio).await?;
-        seed_lakekeeper_stack(repo_root, run).await?;
+        seed_lakekeeper_stack_in_process(run).await?;
 
         let base = run.config.lakekeeper_url.as_str().trim_end_matches('/');
         let warehouses_url = format!("{base}/management/v1/warehouse");
@@ -1434,7 +1855,7 @@ async fn seed_stack_j(
             .json()
             .await
             .map_err(|source| BenchError::Http {
-                url: warehouses_url,
+                url: warehouses_url.clone(),
                 source,
             })?;
 
@@ -1474,7 +1895,7 @@ async fn seed_stack_j(
                 .json()
                 .await
                 .map_err(|source| BenchError::Http {
-                    url: table_url,
+                    url: table_url.clone(),
                     source,
                 })?;
             locs.push((tbl, meta.metadata_location));
@@ -1483,14 +1904,12 @@ async fn seed_stack_j(
     }
     .await;
 
-    // 3. Always stop & remove temporary Lakekeeper before proceeding.
     let _ = guard.compose_with_profiles(&["seed"], &["stop", "lakekeeper"]);
     let _ =
         guard.compose_with_profiles(&["seed"], &["rm", "-f", "lakekeeper", "lakekeeper-migrate"]);
 
     let locations = metadata_locations?;
 
-    // 4. Register all 8 Iceberg tables into Hive Metastore using Spark 4.1.
     let mut reg_session = SparkSession::start(
         repo_root,
         &run.compose_project,

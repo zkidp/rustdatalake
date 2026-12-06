@@ -66,6 +66,9 @@ enum Command {
     },
     /// Run benchmarks.
     Bench(bench::BenchArgs),
+    /// Internal containerized DataFusion benchmark worker.
+    #[command(hide = true, name = "bench-worker")]
+    BenchWorker(bench::BenchWorkerArgs),
 }
 
 #[derive(Clone, ValueEnum)]
@@ -151,6 +154,15 @@ async fn run_lifecycle_cmd(root: &std::path::Path, command: Command) -> anyhow::
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::BenchWorker(args) = cli.command {
+        return match bench::run_worker(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let root = match lifecycle::project_root(cli.project_dir) {
         Ok(root) => root,
         Err(error) => {

@@ -30,14 +30,51 @@ pub struct ImageRecord {
     pub size_bytes: Option<u64>,
 }
 
-/// Documentation of Stack J's persistent Spark session timing method.
+/// Observed execution metadata for one cgroup-constrained R/M DataFusion worker container.
+#[derive(Clone, Debug, Serialize)]
+pub struct DataFusionObservation {
+    pub stack: String,
+    pub scale: String,
+    pub container_name: String,
+    pub configured_cpus: f64,
+    pub configured_memory_mb: u64,
+    pub observed_cpu_max: Option<String>,
+    pub observed_memory_max: Option<String>,
+    pub target_partitions: Option<usize>,
+    pub available_parallelism: Option<usize>,
+}
+
+/// Documentation of R/M DataFusion containerized execution, network mode, and binary accounting.
+#[derive(Clone, Debug, Serialize)]
+pub struct DataFusionRuntimeInfo {
+    pub enforcement: String,
+    pub network_mode: String,
+    pub runtime_image: String,
+    pub rdl_binary_bytes: Option<u64>,
+    pub rdl_binary_build_profile: String,
+    pub included_in_rm_image_total: bool,
+    pub observations: Vec<DataFusionObservation>,
+}
+
+/// Documentation of Stack J's persistent Spark session timing, network mode, and core config.
 #[derive(Clone, Debug, Serialize)]
 pub struct StackJTimingInfo {
     pub mode: String,
+    pub network_mode: String,
+    pub driver_and_executor_cores: String,
     pub description: String,
     pub default_conf: String,
     pub tuned_conf: String,
     pub cloud_tuned_overrides: Vec<String>,
+}
+
+/// Documentation of how each stack executes seeding (unconstrained by query-phase cgroup limits).
+#[derive(Clone, Debug, Serialize)]
+pub struct SeedingExecutionInfo {
+    pub constrained: bool,
+    pub r: String,
+    pub m: String,
+    pub j: String,
 }
 
 /// Diagnostic note recorded for any FAIL or MISMATCH event.
@@ -60,11 +97,13 @@ pub struct Manifest {
     pub git_dirty: Option<bool>,
     pub seed: u64,
     pub sampler: SamplerKind,
-    pub host_process_sampling: String,
+    pub network_comparison: String,
     pub answer_verification: BTreeMap<String, String>,
     pub profile: BenchProfile,
     pub service_limits: BTreeMap<String, BTreeMap<String, ServiceLimit>>,
+    pub datafusion_runtime: DataFusionRuntimeInfo,
     pub stack_j_timing: StackJTimingInfo,
+    pub seeding_execution: SeedingExecutionInfo,
     pub plan: BenchPlan,
     pub machine: MachineInfo,
     pub locked_images: BTreeMap<String, String>,

@@ -1,10 +1,16 @@
-use std::{env, path::PathBuf};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use rdl_bench::{
-    BenchOptions, StackSelection, format_summary_table, prepare_bench, run_prepared_bench,
+    BenchError, BenchOptions, StackSelection, WorkerSchedule, format_summary_table, prepare_bench,
+    run_prepared_bench, run_worker_probe, run_worker_schedule,
 };
+use rdl_common::Config;
 
 #[derive(Args)]
 pub(crate) struct BenchArgs {
@@ -26,6 +32,22 @@ pub(crate) struct BenchArgs {
     /// Print the deterministic execution plan without starting containers.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct BenchWorkerArgs {
+    /// Directory containing TPC-H SQL files (`q01.sql`..`q22.sql`).
+    #[arg(long)]
+    queries_dir: PathBuf,
+    /// Per-query execution timeout in seconds.
+    #[arg(long, default_value_t = 600)]
+    timeout_secs: u64,
+    /// Run cold-start probe (`SELECT 1` + `information_schema.tables`) and exit.
+    #[arg(long)]
+    probe: bool,
+    /// JSON-encoded WorkerSchedule describing rounds and query order.
+    #[arg(long)]
+    schedule_json: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -62,10 +84,9 @@ impl ProfileArg {
     }
 }
 
-pub(crate) fn run(args: BenchArgs) -> Result<()> {
-    let repo_root = find_repo_root()?;
+pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
     let options = BenchOptions {
-        repo_root,
+        repo_root: root.to_path_buf(),
         selection: args.stack.into(),
         profile_name: args.profile.as_str().to_owned(),
         seed_override: args.seed,
@@ -144,14 +165,35 @@ pub(crate) fn run(args: BenchArgs) -> Result<()> {
     Ok(())
 }
 
-fn find_repo_root() -> Result<PathBuf> {
-    let cwd = env::current_dir().context("read current working directory")?;
-    for ancestor in cwd.ancestors() {
-        if ancestor.join("versions.lock").is_file()
-            && ancestor.join("bench").join("profiles").is_dir()
-        {
-            return Ok(ancestor.to_path_buf());
-        }
+#[tokio::main(flavor = "multi_thread")]
+pub(crate) async fn run_worker(args: BenchWorkerArgs) -> Result<()> {
+    let config = Config::from_env().context("read worker connection settings from environment")?;
+    if args.probe {
+        run_worker_probe(&config)
+            .await
+            .context("DataFusion worker probe failed")?;
+        return Ok(());
     }
-    Ok(cwd)
+
+    let raw_schedule = args
+        .schedule_json
+        .context("missing --schedule-json for bench-worker")?;
+    let schedule: WorkerSchedule =
+        serde_json::from_str(&raw_schedule).context("parse --schedule-json")?;
+    let timeout = Duration::from_secs(args.timeout_secs);
+
+    let mut stdout = io::stdout().lock();
+    run_worker_schedule(&config, &args.queries_dir, &schedule, timeout, |event| {
+        let line = serde_json::to_string(event).map_err(|e| BenchError::Json(e.to_string()))?;
+        writeln!(stdout, "{line}").map_err(|source| BenchError::Io {
+            path: PathBuf::from("<stdout>"),
+            source,
+        })?;
+        stdout.flush().map_err(|source| BenchError::Io {
+            path: PathBuf::from("<stdout>"),
+            source,
+        })
+    })
+    .await
+    .context("execute DataFusion worker schedule")
 }
