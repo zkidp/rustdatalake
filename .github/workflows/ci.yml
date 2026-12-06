@@ -46,7 +46,6 @@ jobs:
       # is verified manually on rdl-dev where rdl-compactor:local is preserved.
       RDL_IT_E2E_SEED: "tpch-sf0.1"
       RDL_IT_E2E_COMPACTION: "false"
-      RDL_IT_LOG_DIR: "${{ runner.temp }}/rdl-container-logs"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,9 +54,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: docker info
       - name: Run fast Docker integration tests
+        env:
+          RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
         run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_compaction_run_once --skip it_compaction_daemon
       - name: Collect container logs on failure
         if: failure()
+        env:
+          RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
         run: |
           mkdir -p "${RDL_IT_LOG_DIR}/leftover"
           docker ps -a > "${RDL_IT_LOG_DIR}/leftover/docker-ps.txt" 2>&1 || true
