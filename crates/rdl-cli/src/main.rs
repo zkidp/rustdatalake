@@ -2,8 +2,9 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rdl_common::Config;
-use rdl_init::{InitError, StepOutcome};
+use rdl_init::{InitError, S3HealthPath, StepOutcome};
 
+mod bench;
 mod lifecycle;
 mod seed;
 mod sql;
@@ -40,6 +41,9 @@ enum Command {
         /// Maximum health wait per service, in seconds.
         #[arg(long = "timeout", alias = "timeout-secs", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
+        /// Override S3 readiness probe path (defaults to /minio/health/ready for MinIO, /health/ready for RustFS).
+        #[arg(long)]
+        s3_health_path: Option<String>,
     },
     /// Load a sample dataset.
     Seed(seed::SeedArgs),
@@ -61,12 +65,10 @@ enum Command {
         yes: bool,
     },
     /// Run benchmarks.
-    Bench {
-        #[arg(value_enum)]
-        stack: Stack,
-        #[arg(long, value_enum)]
-        profile: Option<Profile>,
-    },
+    Bench(bench::BenchArgs),
+    /// Internal containerized DataFusion benchmark worker.
+    #[command(hide = true, name = "bench-worker")]
+    BenchWorker(bench::BenchWorkerArgs),
 }
 
 #[derive(Clone, ValueEnum)]
@@ -76,21 +78,15 @@ enum Stream {
     Both,
 }
 
-#[derive(Clone, ValueEnum)]
-enum Stack {
-    R,
-    J,
-    M,
-    All,
-}
-
-#[derive(Clone, ValueEnum)]
-enum Profile {
-    Local,
-    Cloud,
-}
-
 async fn run_init(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
+    run_init_with_health(root, timeout_secs, None).await
+}
+
+async fn run_init_with_health(
+    root: &std::path::Path,
+    timeout_secs: u64,
+    s3_health_path: Option<String>,
+) -> ExitCode {
     let mut config = match Config::from_project(root) {
         Ok(config) => config,
         Err(error) => {
@@ -100,7 +96,15 @@ async fn run_init(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
     };
     config.health_timeout = Duration::from_secs(timeout_secs);
 
-    if report_step("创建存储桶", rdl_init::step_buckets(&config).await)
+    let bucket_step = match s3_health_path {
+        Some(raw) => match S3HealthPath::parse(&raw) {
+            Ok(health) => rdl_init::step_buckets_with_health(&config, &health).await,
+            Err(error) => Err(error),
+        },
+        None => rdl_init::step_buckets(&config).await,
+    };
+
+    if report_step("创建存储桶", bucket_step)
         && report_step("引导 Lakekeeper", rdl_init::step_bootstrap(&config).await)
         && report_step("创建仓库", rdl_init::step_warehouse(&config).await)
         && report_step("创建命名空间", rdl_init::step_namespace(&config).await)
@@ -150,8 +154,12 @@ fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn run_init_cmd(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
-    run_init(root, timeout_secs).await
+async fn run_init_cmd(
+    root: &std::path::Path,
+    timeout_secs: u64,
+    s3_health_path: Option<String>,
+) -> ExitCode {
+    run_init_with_health(root, timeout_secs, s3_health_path).await
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -166,6 +174,15 @@ async fn run_lifecycle_cmd(root: &std::path::Path, command: Command) -> anyhow::
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::BenchWorker(args) = cli.command {
+        return match bench::run_worker(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let root = match lifecycle::project_root(cli.project_dir) {
         Ok(root) => root,
         Err(error) => {
@@ -174,7 +191,10 @@ fn main() -> ExitCode {
         }
     };
     match cli.command {
-        Command::Init { timeout_secs } => run_init_cmd(&root, timeout_secs),
+        Command::Init {
+            timeout_secs,
+            s3_health_path,
+        } => run_init_cmd(&root, timeout_secs, s3_health_path),
         Command::Seed(args) => match run_seed_cmd(&root, args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -183,6 +203,13 @@ fn main() -> ExitCode {
             }
         },
         Command::Sql(args) => match sql::run(&root, args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Bench(args) => match bench::run(&root, args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error:#}");

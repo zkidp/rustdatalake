@@ -8,10 +8,24 @@ license.workspace = true
 arrow-array = "~58.4.0"
 arrow-cast = "~58.4.0"
 arrow-schema = "~58.4.0"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+csv = "1.4.0"
+getrandom = "0.3.4"
 hex = "0.4.3"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rand = { version = "0.9.5", default-features = false, features = ["std", "std_rng"] }
+rand_chacha = "0.9.0"
+rdl-common = { path = "../rdl-common" }
+rdl-init = { path = "../rdl-init" }
+rdl-loader = { path = "../rdl-loader" }
+rdl-sql = { path = "../rdl-sql" }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+toml = "0.9"
+tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

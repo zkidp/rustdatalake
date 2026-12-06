@@ -1,0 +1,66 @@
+# Local benchmark profile (rdl-dev: 4 vCPU, 15 GB RAM host -> 4 vCPU / 12 GiB stack budget).
+# All three stacks (R, M, J) share identical total CPU and memory budgets, split symmetrically
+# across object storage, catalog, metadata DB, and query engine.
+
+name = "local"
+scales = [1]
+warm_rounds = 5
+query_timeout_secs = 600
+idle_wait_secs = 300
+sample_interval_ms = 1000
+seed = 20261206
+
+[limits]
+cpus = 4.0
+memory_gb = 12
+
+# Stack R (RustFS + Lakekeeper + Postgres + DataFusion): sum = 4.0 CPUs, 12288 MiB (12 GiB)
+[limits.stacks.r.rustfs]
+cpus = 0.75
+memory_mb = 2048
+
+[limits.stacks.r.lakekeeper]
+cpus = 0.50
+memory_mb = 1536
+
+[limits.stacks.r.postgres]
+cpus = 0.25
+memory_mb = 512
+
+[limits.stacks.r.datafusion]
+cpus = 2.50
+memory_mb = 8192
+
+# Stack M (MinIO + Lakekeeper + Postgres + DataFusion): sum = 4.0 CPUs, 12288 MiB (12 GiB)
+[limits.stacks.m.minio]
+cpus = 0.75
+memory_mb = 2048
+
+[limits.stacks.m.lakekeeper]
+cpus = 0.50
+memory_mb = 1536
+
+[limits.stacks.m.postgres]
+cpus = 0.25
+memory_mb = 512
+
+[limits.stacks.m.datafusion]
+cpus = 2.50
+memory_mb = 8192
+
+# Stack J (MinIO + Hive Metastore + Postgres + Spark): sum = 4.0 CPUs, 12288 MiB (12 GiB)
+[limits.stacks.j.minio]
+cpus = 0.75
+memory_mb = 2048
+
+[limits.stacks.j.hive-metastore]
+cpus = 0.50
+memory_mb = 1536
+
+[limits.stacks.j.postgres]
+cpus = 0.25
+memory_mb = 512
+
+[limits.stacks.j.spark]
+cpus = 2.50
+memory_mb = 8192

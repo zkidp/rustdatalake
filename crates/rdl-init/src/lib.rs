@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{env, fmt, path::PathBuf, time::Duration};
 
 use rdl_common::{Config, s3_error_code};
 use reqwest::Url;
@@ -11,6 +11,84 @@ pub mod risingwave;
 pub use risingwave::{RISINGWAVE_DEFAULT_ENABLE_COMPACTION, step_stream_risingwave};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
+pub const S3_HEALTH_PATH_ENV: &str = "RDL_S3_HEALTH_PATH";
+
+/// S3-compatible storage readiness probe path.
+///
+/// RustFS exposes `/health/ready`, whereas MinIO (used in Stack M / Stack J) exposes
+/// `/minio/health/ready`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum S3HealthPath {
+    RustFs,
+    Minio,
+    Custom(Vec<String>),
+}
+
+impl S3HealthPath {
+    /// Parse a readiness probe path such as `/health/ready` or `/minio/health/ready`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(InitError::InvalidHealthPath(raw.to_owned()));
+        }
+        let segments: Vec<String> = trimmed.split('/').map(str::to_owned).collect();
+        if segments
+            .iter()
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(InitError::InvalidHealthPath(raw.to_owned()));
+        }
+        match segments
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["health", "ready"] => Ok(Self::RustFs),
+            ["minio", "health", "ready"] => Ok(Self::Minio),
+            _ => Ok(Self::Custom(segments)),
+        }
+    }
+
+    /// Select the S3 readiness probe path from `RDL_S3_HEALTH_PATH` (if set) or the
+    /// configured warehouse S3 endpoint (`http://minio:...` -> MinIO, otherwise RustFS).
+    pub fn from_config(config: &Config) -> Result<Self> {
+        if let Ok(raw) = env::var(S3_HEALTH_PATH_ENV)
+            && !raw.trim().is_empty()
+        {
+            return Self::parse(&raw);
+        }
+        Ok(Self::infer_from_endpoint(&config.warehouse_s3_endpoint))
+    }
+
+    /// Infer the default health check path from a warehouse S3 endpoint URL.
+    pub fn infer_from_endpoint(warehouse_s3_endpoint: &Url) -> Self {
+        if warehouse_s3_endpoint
+            .host_str()
+            .is_some_and(|host| host.to_ascii_lowercase().contains("minio"))
+        {
+            Self::Minio
+        } else {
+            Self::RustFs
+        }
+    }
+
+    pub fn service_name(&self) -> &'static str {
+        match self {
+            Self::RustFs => "RustFS",
+            Self::Minio => "MinIO",
+            Self::Custom(_) => "S3",
+        }
+    }
+
+    pub fn segments(&self) -> Vec<&str> {
+        match self {
+            Self::RustFs => vec!["health", "ready"],
+            Self::Minio => vec!["minio", "health", "ready"],
+            Self::Custom(segments) => segments.iter().map(String::as_str).collect(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepOutcome {
@@ -60,6 +138,8 @@ pub enum InitError {
     WarehouseMismatch(String),
     #[error("cannot append an API path to {0}")]
     InvalidBase(&'static str),
+    #[error("invalid S3 health check path: {0:?}")]
+    InvalidHealthPath(String),
     #[error("cannot read RisingWave SQL file {path}: {source}")]
     RisingWaveSqlIo {
         path: PathBuf,
@@ -78,7 +158,22 @@ pub enum InitError {
 type Result<T> = std::result::Result<T, InitError>;
 
 pub async fn step_buckets(config: &Config) -> Result<StepOutcome> {
-    wait_for_health(config, "RustFS", &config.s3_endpoint, &["health", "ready"]).await?;
+    let health = S3HealthPath::from_config(config)?;
+    step_buckets_with_health(config, &health).await
+}
+
+pub async fn step_buckets_with_health(
+    config: &Config,
+    health: &S3HealthPath,
+) -> Result<StepOutcome> {
+    let segments = health.segments();
+    wait_for_health(
+        config,
+        health.service_name(),
+        &config.s3_endpoint,
+        &segments,
+    )
+    .await?;
     let s3 = config.s3();
     let mut created = false;
     for bucket in ["lake", "stream-state"] {
@@ -187,4 +282,72 @@ fn api_url(base: &Url, path: &[&str], service: &'static str) -> Result<Url> {
         .pop_if_empty()
         .extend(path.iter().copied());
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    use super::*;
+
+    #[test]
+    fn parses_and_infers_s3_health_paths() -> Result<()> {
+        assert_eq!(S3HealthPath::parse("/health/ready")?, S3HealthPath::RustFs);
+        assert_eq!(
+            S3HealthPath::parse("/minio/health/ready")?,
+            S3HealthPath::Minio
+        );
+        assert_eq!(
+            S3HealthPath::parse("custom/probe/")?,
+            S3HealthPath::Custom(vec!["custom".into(), "probe".into()])
+        );
+        assert!(S3HealthPath::parse("").is_err());
+        assert!(S3HealthPath::parse("/../ready").is_err());
+
+        let rustfs_url = Url::parse("http://rustfs:9000").expect("valid constant URL");
+        let minio_url = Url::parse("http://minio:9000").expect("valid constant URL");
+        assert_eq!(
+            S3HealthPath::infer_from_endpoint(&rustfs_url),
+            S3HealthPath::RustFs
+        );
+        assert_eq!(
+            S3HealthPath::infer_from_endpoint(&minio_url),
+            S3HealthPath::Minio
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_health_supports_minio_and_rustfs_paths() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/minio/health/ready"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/health/ready"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let base = Url::parse(&server.uri()).expect("valid mock URL");
+        let minio = S3HealthPath::Minio;
+        let url = api_url(&base, &minio.segments(), minio.service_name())?;
+        let response = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .map_err(|source| InitError::Http {
+                operation: "health",
+                source,
+            })?;
+        assert!(response.status().is_success());
+        Ok(())
+    }
 }

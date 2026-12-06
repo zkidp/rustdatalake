@@ -1,7 +1,9 @@
 use std::{cmp::Ordering, fmt};
 
+use serde::{Deserialize, Serialize};
+
 /// Canonical logical type used for engine-agnostic result comparison.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ColumnType {
     /// Exact integer value (keys, counts, extracted years).
     Integer,
@@ -14,14 +16,14 @@ pub enum ColumnType {
 }
 
 /// Engine-agnostic cell representation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Cell {
     Null,
     Value(String),
 }
 
 /// Engine-agnostic tabular query output.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResultSet {
     pub columns: Vec<ColumnType>,
     pub rows: Vec<Vec<Cell>>,
