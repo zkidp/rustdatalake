@@ -167,16 +167,38 @@ async fn assert_rustfs_state_store_populated(root: &Path) -> Result<usize> {
     Ok(count)
 }
 
-fn docker_stats_snapshot() -> Result<String> {
-    let output = Command::new("docker")
+fn docker_stats_snapshot(project: &str) -> Result<String> {
+    let ids_output = Command::new("docker")
         .args([
-            "stats",
-            "--no-stream",
-            "--format",
-            "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}",
+            "ps",
+            "-q",
+            "--filter",
+            &format!("label=com.docker.compose.project={project}"),
         ])
         .output()
-        .context("run docker stats")?;
+        .context("list project containers for docker stats")?;
+    ensure!(
+        ids_output.status.success(),
+        "docker ps failed: {}",
+        String::from_utf8_lossy(&ids_output.stderr)
+    );
+    let ids: Vec<String> = String::from_utf8(ids_output.stdout)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    ensure!(!ids.is_empty(), "no running containers found for {project}");
+
+    let mut command = Command::new("docker");
+    command.args([
+        "stats",
+        "--no-stream",
+        "--format",
+        "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}",
+    ]);
+    command.args(&ids);
+    let output = command.output().context("run docker stats")?;
     ensure!(
         output.status.success(),
         "docker stats failed: {}",
@@ -306,7 +328,12 @@ async fn it_stream_rw() -> Result<()> {
             "expected >= {min_snapshots} snapshots, found {final_snapshots}"
         );
 
-        let stats = docker_stats_snapshot()?;
+        let project = root
+            .file_name()
+            .context("project name")?
+            .to_string_lossy()
+            .into_owned();
+        let stats = docker_stats_snapshot(&project)?;
         println!("=== docker stats snapshot ===\n{stats}");
 
         // Restart all four RisingWave containers and verify recovery without row-count regression.
