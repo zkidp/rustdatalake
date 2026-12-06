@@ -1,0 +1,885 @@
+{
+  "timestamp_utc": "2026-12-06T17:51:59Z",
+  "git_commit": "4ddfb54c261d63d87963f6ac5f49017b653fbbcd",
+  "git_dirty": true,
+  "seed": 20261206,
+  "sampler": "cgroup-v2",
+  "network_comparison": "DataFusion worker container uses --network host; Spark runs on Compose bridge network (rdl-j).",
+  "answer_verification": {
+    "1": "official-tpch-sf1-sha256-verified"
+  },
+  "profile": {
+    "name": "local",
+    "scales": [
+      "1"
+    ],
+    "warm_rounds": 5,
+    "query_timeout_secs": 600,
+    "idle_wait_secs": 300,
+    "sample_interval_ms": 1000,
+    "seed": 20261206,
+    "limits": {
+      "cpus": 4.0,
+      "memory_gb": 12,
+      "stacks": {
+        "j": {
+          "hive-metastore": {
+            "cpus": 0.5,
+            "memory_mb": 1536
+          },
+          "minio": {
+            "cpus": 0.75,
+            "memory_mb": 2048
+          },
+          "postgres": {
+            "cpus": 0.25,
+            "memory_mb": 512
+          },
+          "spark": {
+            "cpus": 2.5,
+            "memory_mb": 8192
+          }
+        },
+        "m": {
+          "datafusion": {
+            "cpus": 2.5,
+            "memory_mb": 8192
+          },
+          "lakekeeper": {
+            "cpus": 0.5,
+            "memory_mb": 1536
+          },
+          "minio": {
+            "cpus": 0.75,
+            "memory_mb": 2048
+          },
+          "postgres": {
+            "cpus": 0.25,
+            "memory_mb": 512
+          }
+        },
+        "r": {
+          "datafusion": {
+            "cpus": 2.5,
+            "memory_mb": 8192
+          },
+          "lakekeeper": {
+            "cpus": 0.5,
+            "memory_mb": 1536
+          },
+          "postgres": {
+            "cpus": 0.25,
+            "memory_mb": 512
+          },
+          "rustfs": {
+            "cpus": 0.75,
+            "memory_mb": 2048
+          }
+        }
+      }
+    }
+  },
+  "service_limits": {
+    "j": {
+      "hive-metastore": {
+        "cpus": 0.5,
+        "memory_mb": 1536
+      },
+      "minio": {
+        "cpus": 0.75,
+        "memory_mb": 2048
+      },
+      "postgres": {
+        "cpus": 0.25,
+        "memory_mb": 512
+      },
+      "spark": {
+        "cpus": 2.5,
+        "memory_mb": 8192
+      }
+    },
+    "m": {
+      "datafusion": {
+        "cpus": 2.5,
+        "memory_mb": 8192
+      },
+      "lakekeeper": {
+        "cpus": 0.5,
+        "memory_mb": 1536
+      },
+      "minio": {
+        "cpus": 0.75,
+        "memory_mb": 2048
+      },
+      "postgres": {
+        "cpus": 0.25,
+        "memory_mb": 512
+      }
+    },
+    "r": {
+      "datafusion": {
+        "cpus": 2.5,
+        "memory_mb": 8192
+      },
+      "lakekeeper": {
+        "cpus": 0.5,
+        "memory_mb": 1536
+      },
+      "postgres": {
+        "cpus": 0.25,
+        "memory_mb": 512
+      },
+      "rustfs": {
+        "cpus": 0.75,
+        "memory_mb": 2048
+      }
+    }
+  },
+  "datafusion_runtime": {
+    "enforcement": "docker run --rm --cpus <cpus> --memory <mb>m --memory-swap <mb>m --network host (rdl bench-worker inside rdl_runtime container, sampled via container cgroup v2 as container=rdl-datafusion; bench parent process excluded)",
+    "network_mode": "host",
+    "runtime_image": "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "rdl_binary_bytes": 213720672,
+    "rdl_binary_build_profile": "release",
+    "included_in_rm_image_total": true,
+    "observations": [
+      {
+        "stack": "m",
+        "scale": "1",
+        "container_name": "rdl-bench-m-datafusion",
+        "configured_cpus": 2.5,
+        "configured_memory_mb": 8192,
+        "observed_cpu_max": "250000 100000",
+        "observed_memory_max": "8589934592",
+        "target_partitions": 2,
+        "available_parallelism": 2
+      },
+      {
+        "stack": "r",
+        "scale": "1",
+        "container_name": "rdl-bench-r-datafusion",
+        "configured_cpus": 2.5,
+        "configured_memory_mb": 8192,
+        "observed_cpu_max": "250000 100000",
+        "observed_memory_max": "8589934592",
+        "target_partitions": 2,
+        "available_parallelism": 2
+      }
+    ]
+  },
+  "stack_j_timing": {
+    "mode": "persistent-spark-sql-session",
+    "network_mode": "compose",
+    "driver_and_executor_cores": "spark.master=local[*] (driver and executor share the local JVM inside the Spark container bounded by cgroup cpus limit); default shuffle partitions=200, tuned=16",
+    "description": "Single long-lived spark-sql JVM session inside the Spark container executes all queries sequentially; exec_ms measures per-query execution via Spark 'Time taken:' excluding JVM startup, while session_start is recorded separately in queries.csv and included in cold_start_ms.",
+    "default_conf": "bench/stacks/j/conf/default.conf",
+    "tuned_conf": "bench/stacks/j/conf/tuned.conf",
+    "cloud_tuned_overrides": []
+  },
+  "seeding_execution": {
+    "constrained": false,
+    "r": "Host bench main process runs rdl_loader::write_tpch directly against RustFS + Lakekeeper (unconstrained by query-phase cgroup limits; timed separately as seed_ms).",
+    "m": "Host bench main process runs rdl_loader::write_tpch directly against MinIO + Lakekeeper after rdl-init (unconstrained by query-phase cgroup limits; timed separately as seed_ms).",
+    "j": "Temporary Lakekeeper (--profile seed) initialized via rdl-init (MinIO /minio/health/ready), host bench main process runs rdl_loader::write_tpch into MinIO, temporary Lakekeeper stopped and removed, then all 8 tables registered into Hive Metastore 3.1.3 via Spark CALL hms.system.register_table."
+  },
+  "plan": {
+    "seed": 20261206,
+    "runs": [
+      {
+        "scale": "1",
+        "stack": "j",
+        "config": "tuned",
+        "round_queries": [
+          [
+            7,
+            2,
+            5,
+            13,
+            4,
+            17,
+            14,
+            16,
+            15,
+            8,
+            18,
+            6,
+            21,
+            11,
+            20,
+            9,
+            1,
+            19,
+            22,
+            12,
+            3,
+            10
+          ],
+          [
+            12,
+            2,
+            1,
+            3,
+            5,
+            17,
+            7,
+            14,
+            20,
+            16,
+            9,
+            6,
+            13,
+            19,
+            8,
+            21,
+            22,
+            10,
+            4,
+            11,
+            15,
+            18
+          ],
+          [
+            6,
+            18,
+            15,
+            16,
+            7,
+            3,
+            20,
+            1,
+            8,
+            10,
+            11,
+            9,
+            22,
+            5,
+            4,
+            17,
+            21,
+            13,
+            14,
+            2,
+            19,
+            12
+          ],
+          [
+            2,
+            15,
+            5,
+            9,
+            3,
+            22,
+            12,
+            21,
+            4,
+            18,
+            6,
+            20,
+            8,
+            7,
+            13,
+            1,
+            19,
+            14,
+            16,
+            10,
+            17,
+            11
+          ],
+          [
+            22,
+            1,
+            6,
+            9,
+            3,
+            17,
+            7,
+            11,
+            14,
+            13,
+            16,
+            21,
+            12,
+            4,
+            5,
+            10,
+            8,
+            2,
+            18,
+            20,
+            15,
+            19
+          ],
+          [
+            18,
+            12,
+            21,
+            19,
+            1,
+            15,
+            8,
+            7,
+            22,
+            16,
+            10,
+            17,
+            5,
+            9,
+            2,
+            6,
+            14,
+            20,
+            11,
+            3,
+            4,
+            13
+          ]
+        ]
+      },
+      {
+        "scale": "1",
+        "stack": "j",
+        "config": "default",
+        "round_queries": [
+          [
+            12,
+            18,
+            16,
+            14,
+            6,
+            19,
+            1,
+            3,
+            17,
+            11,
+            9,
+            5,
+            10,
+            8,
+            20,
+            2,
+            21,
+            22,
+            15,
+            13,
+            4,
+            7
+          ],
+          [
+            14,
+            6,
+            1,
+            21,
+            17,
+            12,
+            15,
+            4,
+            3,
+            5,
+            2,
+            10,
+            13,
+            22,
+            9,
+            20,
+            8,
+            11,
+            16,
+            18,
+            7,
+            19
+          ],
+          [
+            1,
+            13,
+            6,
+            12,
+            15,
+            9,
+            4,
+            5,
+            3,
+            18,
+            22,
+            11,
+            21,
+            20,
+            7,
+            16,
+            10,
+            14,
+            2,
+            19,
+            8,
+            17
+          ],
+          [
+            15,
+            9,
+            12,
+            8,
+            14,
+            5,
+            13,
+            2,
+            1,
+            7,
+            3,
+            20,
+            19,
+            22,
+            21,
+            17,
+            16,
+            18,
+            10,
+            11,
+            6,
+            4
+          ],
+          [
+            1,
+            19,
+            14,
+            11,
+            17,
+            3,
+            6,
+            7,
+            2,
+            8,
+            13,
+            9,
+            4,
+            12,
+            20,
+            21,
+            22,
+            10,
+            15,
+            5,
+            16,
+            18
+          ],
+          [
+            19,
+            6,
+            8,
+            11,
+            18,
+            2,
+            9,
+            13,
+            12,
+            22,
+            1,
+            3,
+            4,
+            16,
+            14,
+            21,
+            17,
+            10,
+            20,
+            7,
+            5,
+            15
+          ]
+        ]
+      },
+      {
+        "scale": "1",
+        "stack": "m",
+        "config": "default",
+        "round_queries": [
+          [
+            5,
+            2,
+            12,
+            21,
+            3,
+            13,
+            14,
+            17,
+            19,
+            9,
+            1,
+            7,
+            18,
+            16,
+            8,
+            22,
+            4,
+            11,
+            15,
+            10,
+            6,
+            20
+          ],
+          [
+            6,
+            17,
+            15,
+            7,
+            22,
+            5,
+            12,
+            20,
+            18,
+            1,
+            3,
+            19,
+            21,
+            8,
+            4,
+            13,
+            11,
+            16,
+            2,
+            14,
+            10,
+            9
+          ],
+          [
+            9,
+            6,
+            16,
+            7,
+            17,
+            20,
+            8,
+            3,
+            11,
+            5,
+            21,
+            1,
+            4,
+            19,
+            18,
+            15,
+            10,
+            12,
+            13,
+            22,
+            2,
+            14
+          ],
+          [
+            11,
+            21,
+            12,
+            17,
+            15,
+            7,
+            1,
+            3,
+            20,
+            10,
+            16,
+            9,
+            18,
+            6,
+            5,
+            2,
+            19,
+            22,
+            14,
+            13,
+            8,
+            4
+          ],
+          [
+            8,
+            3,
+            15,
+            20,
+            9,
+            14,
+            18,
+            12,
+            4,
+            10,
+            5,
+            2,
+            17,
+            19,
+            1,
+            22,
+            21,
+            7,
+            11,
+            6,
+            13,
+            16
+          ],
+          [
+            11,
+            10,
+            14,
+            9,
+            16,
+            20,
+            8,
+            13,
+            2,
+            3,
+            22,
+            12,
+            7,
+            15,
+            21,
+            5,
+            1,
+            19,
+            4,
+            18,
+            17,
+            6
+          ]
+        ]
+      },
+      {
+        "scale": "1",
+        "stack": "r",
+        "config": "default",
+        "round_queries": [
+          [
+            5,
+            10,
+            3,
+            16,
+            20,
+            1,
+            6,
+            22,
+            19,
+            17,
+            9,
+            18,
+            4,
+            12,
+            11,
+            13,
+            8,
+            2,
+            14,
+            7,
+            21,
+            15
+          ],
+          [
+            9,
+            16,
+            2,
+            4,
+            7,
+            3,
+            12,
+            14,
+            19,
+            5,
+            6,
+            17,
+            18,
+            13,
+            8,
+            10,
+            21,
+            1,
+            22,
+            20,
+            11,
+            15
+          ],
+          [
+            17,
+            16,
+            10,
+            12,
+            15,
+            22,
+            1,
+            7,
+            8,
+            9,
+            6,
+            21,
+            5,
+            18,
+            4,
+            3,
+            20,
+            14,
+            19,
+            13,
+            11,
+            2
+          ],
+          [
+            17,
+            10,
+            5,
+            21,
+            2,
+            14,
+            16,
+            20,
+            22,
+            13,
+            9,
+            11,
+            19,
+            8,
+            3,
+            4,
+            15,
+            18,
+            12,
+            1,
+            7,
+            6
+          ],
+          [
+            21,
+            17,
+            14,
+            22,
+            4,
+            20,
+            11,
+            6,
+            7,
+            10,
+            5,
+            9,
+            19,
+            16,
+            3,
+            12,
+            15,
+            8,
+            1,
+            18,
+            13,
+            2
+          ],
+          [
+            18,
+            13,
+            22,
+            21,
+            9,
+            5,
+            3,
+            17,
+            8,
+            11,
+            20,
+            2,
+            15,
+            14,
+            12,
+            6,
+            19,
+            7,
+            4,
+            1,
+            16,
+            10
+          ]
+        ]
+      }
+    ]
+  },
+  "machine": {
+    "cpu_model": "Intel(R) N100",
+    "cpu_cores": 4,
+    "memory_bytes": 16461803520,
+    "os": "Ubuntu 22.04.5 LTS",
+    "kernel": "5.15.0-204-generic",
+    "arch": "x86_64",
+    "docker_version": "29.1.5",
+    "compose_version": "2.40.3"
+  },
+  "locked_images": {
+    "arroyo": "ghcr.io/arroyosystems/arroyo:0.16.0@sha256:e107387dd7520e199bde3c404c407a242512140b49104f02afb82ff0dcff353f",
+    "hive_metastore": "apache/hive:3.1.3@sha256:d102ba29ad07e93c303894896203a80b903c0001d80221f1cb9fea92dcac06e4",
+    "lakekeeper": "quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec",
+    "minio": "ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7",
+    "postgres": "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+    "rdl_runtime": "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "risingwave": "risingwavelabs/risingwave:v3.1.2@sha256:7efe24b9006baf4b40cd9623557ebc1c344d3740b81f0b16dac7605aed082d38",
+    "rustfs": "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+    "spark": "apache/spark:4.1.4-scala2.13-java21-ubuntu@sha256:d7a09d9408dbae2a85f312d0768eacfe9f66727f56102c031f843e881bc44be5"
+  },
+  "inspected_images": {
+    "j": [
+      {
+        "reference": "ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7",
+        "id": "sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7",
+        "size_bytes": 64148777
+      },
+      {
+        "reference": "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "id": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "size_bytes": 166208812
+      },
+      {
+        "reference": "rdl-bench-hms:3.1.3",
+        "id": "sha256:9e91ef325a02ff0b164773cbb51b4a36566ae5fc0ab3bd5ec0ab307365b8b3b8",
+        "size_bytes": 900060657
+      },
+      {
+        "reference": "rdl-bench-spark:4.1.4-iceberg-1.12.0",
+        "id": "sha256:2a12360ae701e7b041be2ce8e1b218ed3b0176ea13c5c26b85b1319a387ba59f",
+        "size_bytes": 800011564
+      }
+    ],
+    "m": [
+      {
+        "reference": "ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7",
+        "id": "sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7",
+        "size_bytes": 64148777
+      },
+      {
+        "reference": "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "id": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "size_bytes": 166208812
+      },
+      {
+        "reference": "quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec",
+        "id": "sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec",
+        "size_bytes": 83665753
+      },
+      {
+        "reference": "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+        "id": "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+        "size_bytes": 28255085
+      }
+    ],
+    "r": [
+      {
+        "reference": "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+        "id": "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+        "size_bytes": 139378235
+      },
+      {
+        "reference": "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "id": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+        "size_bytes": 166208812
+      },
+      {
+        "reference": "quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec",
+        "id": "sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec",
+        "size_bytes": 83665753
+      },
+      {
+        "reference": "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+        "id": "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+        "size_bytes": 28255085
+      }
+    ]
+  },
+  "diagnostics": [],
+  "raw_outputs": []
+}

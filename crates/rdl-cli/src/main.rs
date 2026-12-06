@@ -272,4 +272,31 @@ mod tests {
         assert!(Cli::try_parse_from(["rdl", "up", "--seed", "tpch-sf0.1"]).is_ok());
         assert!(Cli::try_parse_from(["rdl", "up", "--seed", "unknown"]).is_err());
     }
+
+    #[test]
+    fn bench_subcommand_arguments() {
+        assert!(
+            Cli::try_parse_from(["rdl", "bench", "all", "--profile", "local", "--dry-run"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["rdl", "bench", "r", "--profile", "cloud", "--seed", "42"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["rdl", "bench", "j"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "bench", "m"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "bench", "report", "results/local/run1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "rdl",
+                "bench",
+                "report",
+                "results/local/run2",
+                "--compare",
+                "results/local/run1",
+                "--output",
+                "out/report",
+            ])
+            .is_ok()
+        );
+    }
 }

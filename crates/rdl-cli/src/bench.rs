@@ -5,18 +5,36 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use rdl_bench::{
-    BenchError, BenchOptions, StackSelection, WorkerSchedule, format_summary_table, prepare_bench,
+    BenchError, BenchOptions, ReportOptions, StackSelection, WorkerSchedule,
+    format_comparison_markdown, format_summary_table, generate_report, prepare_bench,
     run_prepared_bench, run_worker_probe, run_worker_schedule,
 };
 use rdl_common::Config;
 
 #[derive(Args)]
 pub(crate) struct BenchArgs {
-    /// Stack to benchmark: r (all-Rust), j (JVM baseline), m (MinIO ablation), or all.
-    #[arg(value_enum)]
-    stack: StackArg,
+    #[command(subcommand)]
+    command: BenchCommand,
+}
+
+#[derive(Subcommand)]
+enum BenchCommand {
+    /// Benchmark Stack R (all-Rust: RustFS + Lakekeeper + DataFusion).
+    R(BenchRunArgs),
+    /// Benchmark Stack J (JVM baseline: MinIO + Hive Metastore + Spark SQL).
+    J(BenchRunArgs),
+    /// Benchmark Stack M (ablation: MinIO + Lakekeeper + DataFusion).
+    M(BenchRunArgs),
+    /// Benchmark all stacks (R, M, J default & tuned).
+    All(BenchRunArgs),
+    /// Generate SVG charts and Markdown report from a benchmark results directory.
+    Report(BenchReportArgs),
+}
+
+#[derive(Args)]
+struct BenchRunArgs {
     /// Benchmark profile (`local` or `cloud`).
     #[arg(long, value_enum, default_value_t = ProfileArg::Local)]
     profile: ProfileArg,
@@ -32,6 +50,18 @@ pub(crate) struct BenchArgs {
     /// Print the deterministic execution plan without starting containers.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Args)]
+struct BenchReportArgs {
+    /// Benchmark results directory containing manifest.json, summary.csv, and queries.csv.
+    results_dir: PathBuf,
+    /// Output directory for README.md and charts/*.svg (defaults to `<results-dir>/report`).
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Optional rerun results directory for reproducibility deviation comparison (> 15% flagged).
+    #[arg(long)]
+    compare: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -51,25 +81,6 @@ pub(crate) struct BenchWorkerArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum StackArg {
-    R,
-    J,
-    M,
-    All,
-}
-
-impl From<StackArg> for StackSelection {
-    fn from(value: StackArg) -> Self {
-        match value {
-            StackArg::R => Self::R,
-            StackArg::J => Self::J,
-            StackArg::M => Self::M,
-            StackArg::All => Self::All,
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
     Local,
     Cloud,
@@ -85,9 +96,41 @@ impl ProfileArg {
 }
 
 pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
+    match args.command {
+        BenchCommand::R(run_args) => run_bench(root, StackSelection::R, run_args),
+        BenchCommand::J(run_args) => run_bench(root, StackSelection::J, run_args),
+        BenchCommand::M(run_args) => run_bench(root, StackSelection::M, run_args),
+        BenchCommand::All(run_args) => run_bench(root, StackSelection::All, run_args),
+        BenchCommand::Report(report_args) => run_report(report_args),
+    }
+}
+
+fn run_report(args: BenchReportArgs) -> Result<()> {
+    let output_dir = args
+        .output
+        .unwrap_or_else(|| args.results_dir.join("report"));
+    let mut options = ReportOptions::new(args.results_dir, output_dir);
+    options.compare_dir = args.compare;
+
+    let generated = generate_report(&options).context("generate benchmark report")?;
+
+    println!("Report written to: {}", generated.readme_path.display());
+    for chart in &generated.chart_paths {
+        println!("Chart written to:  {}", chart.display());
+    }
+
+    if let Some(cmp) = &generated.comparison {
+        println!();
+        print!("{}", format_comparison_markdown(cmp));
+    }
+
+    Ok(())
+}
+
+fn run_bench(root: &Path, selection: StackSelection, args: BenchRunArgs) -> Result<()> {
     let options = BenchOptions {
         repo_root: root.to_path_buf(),
-        selection: args.stack.into(),
+        selection,
         profile_name: args.profile.as_str().to_owned(),
         seed_override: args.seed,
         output_dir_override: args.output,
