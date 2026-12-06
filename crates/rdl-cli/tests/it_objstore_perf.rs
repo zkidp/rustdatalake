@@ -316,8 +316,8 @@ fn it_objstore_perf() -> Result<()> {
         .context("load bench/profiles/local.toml")?;
     let locked = LockedImages::load_from_project(&repo).context("load versions.lock")?;
 
-    let mut stack_r = PerfStack::new(&repo, &profile, &locked, StackKind::R)?;
-    let mut stack_m = PerfStack::new(&repo, &profile, &locked, StackKind::M)?;
+    let mut stack_r = PerfStack::new(&repo, &profile, &locked, StackKind::R, &[], None)?;
+    let mut stack_m = PerfStack::new(&repo, &profile, &locked, StackKind::M, &[], None)?;
 
     let proxy_r_listener = StdTcpListener::bind("127.0.0.1:0")?;
     proxy_r_listener.set_nonblocking(true)?;
@@ -407,6 +407,396 @@ fn it_objstore_perf() -> Result<()> {
     };
 
     print_comparison_summary(&report_r, &report_m);
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct ProcIoDelta {
+    rchar: u64,
+    wchar: u64,
+    syscr: u64,
+    syscw: u64,
+    read_bytes: u64,
+    voluntary_cs: u64,
+    nonvoluntary_cs: u64,
+}
+
+fn read_container_proc_io(container_id: &str) -> Option<ProcIoDelta> {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            container_id,
+            "/bin/sh",
+            "-c",
+            "cat /proc/1/io 2>/dev/null; grep -E '^(voluntary|nonvoluntary)_ctxt_switches' /proc/1/status 2>/dev/null",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut s = ProcIoDelta {
+        rchar: 0,
+        wchar: 0,
+        syscr: 0,
+        syscw: 0,
+        read_bytes: 0,
+        voluntary_cs: 0,
+        nonvoluntary_cs: 0,
+    };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(val) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k.trim() {
+            "rchar" => s.rchar = val,
+            "wchar" => s.wchar = val,
+            "syscr" => s.syscr = val,
+            "syscw" => s.syscw = val,
+            "read_bytes" => s.read_bytes = val,
+            "voluntary_ctxt_switches" => s.voluntary_cs = val,
+            "nonvoluntary_ctxt_switches" => s.nonvoluntary_cs = val,
+            _ => {}
+        }
+    }
+    Some(s)
+}
+
+impl ProcIoDelta {
+    fn delta(&self, before: &Self) -> Self {
+        Self {
+            rchar: self.rchar.saturating_sub(before.rchar),
+            wchar: self.wchar.saturating_sub(before.wchar),
+            syscr: self.syscr.saturating_sub(before.syscr),
+            syscw: self.syscw.saturating_sub(before.syscw),
+            read_bytes: self.read_bytes.saturating_sub(before.read_bytes),
+            voluntary_cs: self.voluntary_cs.saturating_sub(before.voluntary_cs),
+            nonvoluntary_cs: self.nonvoluntary_cs.saturating_sub(before.nonvoluntary_cs),
+        }
+    }
+}
+
+struct AbCellSpec {
+    name: &'static str,
+    kind: StackKind,
+    cpus: f64,
+    extra_env: &'static [(&'static str, &'static str)],
+}
+
+struct AbCellSummary {
+    name: &'static str,
+    cpus: f64,
+    sum_exec_ms: f64,
+    sum_cpu_ms: f64,
+    sum_user_ms: f64,
+    sum_sys_ms: f64,
+    sum_throttled_ms: f64,
+    proxy_ttfb_p50_ms: f64,
+    proxy_total_p50_ms: f64,
+    sweep_4m_wall_ms: f64,
+    sweep_4m_sys_ms: f64,
+    sweep_4m_proc_io: Option<ProcIoDelta>,
+}
+
+#[test]
+#[ignore = "requires Docker Compose, cgroup v2 (rdl-dev), and SF1 TPC-H reference answers"]
+fn it_objstore_perf_ab() -> Result<()> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let profile = BenchProfile::load(&repo.join("bench/profiles/local.toml"))
+        .context("load bench/profiles/local.toml")?;
+    let locked = LockedImages::load_from_project(&repo).context("load versions.lock")?;
+
+    let cells = [
+        AbCellSpec {
+            name: "R_baseline_0.75",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[],
+        },
+        AbCellSpec {
+            name: "R_direct_read_copy",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[("RUSTFS_OBJECT_MMAP_READ_METHOD", "direct_read_copy")],
+        },
+        AbCellSpec {
+            name: "R_mmap_disabled",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[("RUSTFS_OBJECT_MMAP_READ_ENABLE", "false")],
+        },
+        AbCellSpec {
+            name: "R_buffer_analytics",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[("RUSTFS_BUFFER_PROFILE", "DataAnalytics")],
+        },
+        AbCellSpec {
+            name: "R_console_off",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[("RUSTFS_CONSOLE_ENABLE", "false")],
+        },
+        AbCellSpec {
+            name: "R_codec_streaming",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[
+                ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", "on"),
+                ("RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE", "true"),
+            ],
+        },
+        AbCellSpec {
+            name: "R_skip_bitrot_diag",
+            kind: StackKind::R,
+            cpus: BASELINE_CPUS,
+            extra_env: &[("RUSTFS_OBJECT_GET_SKIP_BITROT_VERIFY", "true")],
+        },
+        AbCellSpec {
+            name: "R_fresh_2.00_cpu",
+            kind: StackKind::R,
+            cpus: RELAXED_CPUS,
+            extra_env: &[],
+        },
+        AbCellSpec {
+            name: "M_baseline_0.75",
+            kind: StackKind::M,
+            cpus: BASELINE_CPUS,
+            extra_env: &[],
+        },
+        AbCellSpec {
+            name: "M_fresh_2.00_cpu",
+            kind: StackKind::M,
+            cpus: RELAXED_CPUS,
+            extra_env: &[],
+        },
+    ];
+
+    // Prepare all stack configs on the single main thread before creating the Tokio runtime.
+    let mut prepared = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let stack = PerfStack::new(
+            &repo,
+            &profile,
+            &locked,
+            cell.kind,
+            cell.extra_env,
+            Some(cell.cpus),
+        )?;
+        let proxy_listener = StdTcpListener::bind("127.0.0.1:0")?;
+        proxy_listener.set_nonblocking(true)?;
+        let proxy_url = format!("http://{}", proxy_listener.local_addr()?);
+        let cfg_direct = stack.load_config(&[])?;
+        let cfg_proxy = stack.load_config(&[("RDL_S3_ENDPOINT", &proxy_url)])?;
+        prepared.push((cell, stack, proxy_listener, cfg_direct, cfg_proxy));
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let target_queries = runtime.block_on(load_target_queries(&repo))?;
+
+    println!("================================================================");
+    println!("T20 A/B Matrix: Single-Variable RustFS Knobs & True Fresh-Start 2.00 CPU H1");
+    println!("================================================================\n");
+
+    let mut summaries = Vec::with_capacity(prepared.len());
+    for (cell, mut stack, proxy_listener, cfg_direct, cfg_proxy) in prepared {
+        let upstream: SocketAddr = match cell.kind {
+            StackKind::R => "127.0.0.1:9000".parse()?,
+            StackKind::M => "127.0.0.1:19000".parse()?,
+            StackKind::J => anyhow::bail!("unsupported stack J"),
+        };
+        let health = match cell.kind {
+            StackKind::R => S3HealthPath::RustFs,
+            StackKind::M => S3HealthPath::Minio,
+            StackKind::J => anyhow::bail!("unsupported stack J"),
+        };
+
+        let cell_res = (|| -> Result<AbCellSummary> {
+            stack.up()?;
+            let cid = stack.objstore_container_id()?;
+            let cgroup = CgroupPaths::for_container(&cid);
+            runtime.block_on(async {
+                println!(
+                    "--- Cell: {} (cpus={:.2}, env={:?}, cpu.max={:?}) ---",
+                    cell.name,
+                    cell.cpus,
+                    cell.extra_env,
+                    cgroup.as_ref().and_then(CgroupPaths::read_cpu_max)
+                );
+                rdl_init::step_buckets_with_health(&cfg_direct, &health).await?;
+                rdl_init::step_bootstrap(&cfg_direct).await?;
+                rdl_init::step_warehouse(&cfg_direct).await?;
+                rdl_init::step_namespace(&cfg_direct).await?;
+                let _ = rdl_loader::write_tpch(
+                    &cfg_direct,
+                    Scale::Sf1,
+                    &cfg_direct.namespace,
+                    WriteOptions::default(),
+                )
+                .await?;
+                let inventory = collect_table_inventory(&cfg_direct).await?;
+
+                // 1. Direct 8-query measurement (1 cold + 3 warm).
+                let rows = run_direct_queries(&cfg_direct, cgroup.as_ref(), &target_queries).await?;
+                print_query_table(cell.name, &rows);
+                let sum_exec_ms: f64 = rows.iter().map(|r| r.warm_exec_median_ms).sum();
+                let sum_cpu_ms: f64 = rows.iter().filter_map(|r| r.warm_cpu_median_ms).sum();
+                let sum_user_ms: f64 = rows.iter().filter_map(|r| r.warm_user_median_ms).sum();
+                let sum_sys_ms: f64 = rows.iter().filter_map(|r| r.warm_sys_median_ms).sum();
+                let sum_throttled_ms: f64 =
+                    rows.iter().filter_map(|r| r.warm_throttled_median_ms).sum();
+
+                // 2. Proxy warm-round TTFB & Total latency.
+                let proxy = start_keepalive_timing_proxy(proxy_listener, upstream)?;
+                let ctx_proxy = connect_with_partitions(&cfg_proxy, TARGET_PARTITIONS).await?;
+                for (q, sql, expected) in &target_queries {
+                    let res = tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
+                        .await??;
+                    let actual = from_arrow_batches(&res.batches)?;
+                    ensure!(matches!(
+                        compare_results(expected, &actual, q.order),
+                        QueryStatus::Match
+                    ));
+                }
+                proxy.clear();
+                for (q, sql, expected) in &target_queries {
+                    proxy.set_tag(q.name);
+                    let res = tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
+                        .await??;
+                    let actual = from_arrow_batches(&res.batches)?;
+                    ensure!(matches!(
+                        compare_results(expected, &actual, q.order),
+                        QueryStatus::Match
+                    ));
+                }
+                let recs = proxy.take();
+                let mut ttfbs: Vec<f64> = recs
+                    .iter()
+                    .filter(|r| r.method == "GET" && r.range.is_some())
+                    .map(|r| r.ttfb_us as f64 / 1000.0)
+                    .collect();
+                let mut totals: Vec<f64> = recs
+                    .iter()
+                    .filter(|r| r.method == "GET" && r.range.is_some())
+                    .map(|r| r.total_us as f64 / 1000.0)
+                    .collect();
+                ttfbs.sort_by(f64::total_cmp);
+                totals.sort_by(f64::total_cmp);
+                let proxy_ttfb_p50_ms = percentile_sorted(&ttfbs, 0.50);
+                let proxy_total_p50_ms = percentile_sorted(&totals, 0.50);
+
+                // 3. 30x 4 MiB single-stream sweep with /proc/1/io syscall & ctxt-switch delta.
+                let fio = inventory
+                    .file_ios
+                    .get("lineitem")
+                    .context("missing lineitem FileIO")?
+                    .clone();
+                let (s3_path, file_size) = inventory
+                    .by_table
+                    .get("lineitem")
+                    .and_then(|m| m.values().max_by_key(|(_, sz)| *sz))
+                    .context("missing lineitem parquet file")?
+                    .clone();
+                let len = 4 * 1024 * 1024u64;
+                let usable = file_size.saturating_sub(len).max(1);
+                let tasks: Vec<_> = (0..30usize)
+                    .map(|i| {
+                        let off = ((i as u64) * 1_048_573) % usable;
+                        (fio.clone(), s3_path.clone(), off..(off + len))
+                    })
+                    .collect();
+                let proc_before = read_container_proc_io(&cid);
+                let sweep = run_range_tasks(
+                    &format!("{} 4MiB", cell.name),
+                    tasks,
+                    cgroup.as_ref(),
+                    cell.cpus,
+                    1,
+                )
+                .await?;
+                let proc_after = read_container_proc_io(&cid);
+                let sweep_4m_proc_io = match (proc_before, proc_after) {
+                    (Some(a), Some(b)) => Some(b.delta(&a)),
+                    _ => None,
+                };
+                if let Some(ref pio) = sweep_4m_proc_io {
+                    println!(
+                        "  4MiB x30 /proc/1/io: rchar={:.1}MiB, wchar={:.1}MiB, syscr={}, syscw={}, disk_rbytes={:.1}MiB, vol_cs={}, nonvol_cs={}",
+                        pio.rchar as f64 / 1048576.0,
+                        pio.wchar as f64 / 1048576.0,
+                        pio.syscr,
+                        pio.syscw,
+                        pio.read_bytes as f64 / 1048576.0,
+                        pio.voluntary_cs,
+                        pio.nonvoluntary_cs,
+                    );
+                }
+                let sweep_4m_sys_ms = sweep.cpu.map_or(0.0, |c| c.system_usec as f64 / 1000.0);
+
+                Ok(AbCellSummary {
+                    name: cell.name,
+                    cpus: cell.cpus,
+                    sum_exec_ms,
+                    sum_cpu_ms,
+                    sum_user_ms,
+                    sum_sys_ms,
+                    sum_throttled_ms,
+                    proxy_ttfb_p50_ms,
+                    proxy_total_p50_ms,
+                    sweep_4m_wall_ms: sweep.wall_ms,
+                    sweep_4m_sys_ms,
+                    sweep_4m_proc_io,
+                })
+            })
+        })();
+        let teardown = stack.down();
+        let summary = cell_res?;
+        teardown?;
+        summaries.push(summary);
+    }
+
+    println!("\n================================================================");
+    println!("T20 A/B MATRIX SUMMARY (8 Queries Warm Exec Median Sum)");
+    println!("================================================================");
+    println!(
+        "| Cell | CPUs | 8q Exec Sum (ms) | Obj CPU (ms) | User/Sys (ms) | Throttled (ms) | GET TTFB p50 (ms) | GET Total p50 (ms) | 4MiB x30 Wall (ms) | 4MiB Sys (ms) | 4MiB rchar (MiB) | 4MiB syscr/syscw | 4MiB vol_cs |"
+    );
+    println!(
+        "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |"
+    );
+    for s in &summaries {
+        let (rchar_s, sys_io_s, vcs_s) = match &s.sweep_4m_proc_io {
+            Some(p) => (
+                format!("{:.1}", p.rchar as f64 / 1048576.0),
+                format!("{}/{}", p.syscr, p.syscw),
+                format!("{}", p.voluntary_cs),
+            ),
+            None => ("-".into(), "-".into(), "-".into()),
+        };
+        println!(
+            "| {} | {:.2} | {:.1} | {:.1} | {:.1}/{:.1} | {:.1} | {:.2} | {:.2} | {:.1} | {:.1} | {} | {} | {} |",
+            s.name,
+            s.cpus,
+            s.sum_exec_ms,
+            s.sum_cpu_ms,
+            s.sum_user_ms,
+            s.sum_sys_ms,
+            s.sum_throttled_ms,
+            s.proxy_ttfb_p50_ms,
+            s.proxy_total_p50_ms,
+            s.sweep_4m_wall_ms,
+            s.sweep_4m_sys_ms,
+            rchar_s,
+            sys_io_s,
+            vcs_s,
+        );
+    }
     Ok(())
 }
 
@@ -1828,6 +2218,8 @@ impl PerfStack {
         profile: &BenchProfile,
         locked: &LockedImages,
         kind: StackKind,
+        extra_service_env: &[(&str, &str)],
+        objstore_cpus_override: Option<f64>,
     ) -> Result<Self> {
         let random = Command::new("openssl")
             .args(["rand", "-hex", "86"])
@@ -1864,7 +2256,26 @@ impl PerfStack {
         };
 
         let limits_path = directory.join("compose.limits.yaml");
-        fs::write(&limits_path, profile.compose_limits_yaml(kind)?)?;
+        let mut limits_yaml = profile.compose_limits_yaml(kind)?;
+        if let Some(cpus) = objstore_cpus_override {
+            let needle = format!("  {objstore_service}:\n    cpus: {:.2}\n", BASELINE_CPUS);
+            let replacement = format!("  {objstore_service}:\n    cpus: {cpus:.2}\n");
+            if limits_yaml.contains(&needle) {
+                limits_yaml = limits_yaml.replace(&needle, &replacement);
+            }
+        }
+        if !extra_service_env.is_empty() {
+            let mut env_block = String::from("    environment:\n");
+            for (k, v) in extra_service_env {
+                env_block.push_str(&format!("      {k}: \"{v}\"\n"));
+            }
+            let needle = format!("  {objstore_service}:\n");
+            if let Some(pos) = limits_yaml.find(&needle) {
+                let insert_at = pos + needle.len();
+                limits_yaml.insert_str(insert_at, &env_block);
+            }
+        }
+        fs::write(&limits_path, limits_yaml)?;
 
         let env_path = directory.join(".env");
         let mut options = OpenOptions::new();
