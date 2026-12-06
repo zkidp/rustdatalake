@@ -272,6 +272,24 @@ pub fn spawn_worker_container(
         &bin_mount,
         "-v",
         &queries_mount,
+    ]);
+
+    // `debian:bookworm-slim` omits system CA certificates, while reqwest's rustls client
+    // requires a CA bundle at startup even for local HTTP endpoints. Mount the host's public
+    // CA bundle read-only when present.
+    if let Some(ca_bundle) = find_host_ca_bundle() {
+        cmd.args([
+            "-v",
+            &format!(
+                "{}:/etc/ssl/certs/ca-certificates.crt:ro",
+                ca_bundle.display()
+            ),
+            "-e",
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        ]);
+    }
+
+    cmd.args([
         "-e",
         &format!("RDL_S3_ENDPOINT={}", spec.config.s3_endpoint),
         "-e",
@@ -315,6 +333,16 @@ pub fn spawn_worker_container(
         command: format!("docker run {}", spec.container_name),
         message: source.to_string(),
     })
+}
+
+fn find_host_ca_bundle() -> Option<&'static Path> {
+    [
+        Path::new("/etc/ssl/certs/ca-certificates.crt"),
+        Path::new("/etc/pki/tls/certs/ca-bundle.crt"),
+        Path::new("/etc/ssl/ca-bundle.pem"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 #[cfg(test)]
