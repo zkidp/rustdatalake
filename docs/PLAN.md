@@ -1,6 +1,6 @@
 # rustdatalake 开发规划
 
-整个开发拆成 6 个里程碑、18 张任务卡（T18 为 T08 之后追加的性能调查）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+整个开发拆成 6 个里程碑、19 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
 
 ## 里程碑与任务
 
@@ -21,6 +21,7 @@
 | **M5 基准（本机）** | T13 基线栈 J 和 M | T02、T07 | 代理 | `bench/stacks/` |
 |  | T14 基准框架 | T08、T13 | 代理 | `rdl-bench` crate、`rdl bench` |
 |  | T18 DataFusion 读 Iceberg 偏慢的调查 | T08 | 代理调查，修复需开发者批准 | `docs/reports/T18.md`、定位结论与修复 |
+|  | T19 J 栈 spark-sql 输出解析修复 | T14 | 代理 | `spark.rs` 分帧、FAIL 时保存原始输出 |
 |  | T15 本机阶段试跑 | T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
 | **M6 基准（云上）与发布** | T16 AWS 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/aws/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
@@ -50,6 +51,8 @@ graph LR
   T14 --> T15
   T08 --> T18
   T18 --> T15
+  T14 --> T19
+  T19 --> T15
   T14 --> T16
   T15 --> T17
   T16 --> T17
@@ -99,9 +102,10 @@ graph LR
 | T12 | 未开始 |  |  |
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
-| T15 | 未开始 |  |  |
+| T15 | 第 1 次试跑完成，G3 未通过（1 条 J 栈解析 FAIL、22 组离散度超标），待 T19 后复跑 |  | [T15](reports/T15.md) |
 | T16 | 未开始 |  |  |
 | T17 | 未开始 |  |  |
+| T19 | 未开始 |  |  |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
 ## 目标仓库结构
