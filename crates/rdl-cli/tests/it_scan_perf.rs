@@ -63,6 +63,8 @@ const TABLES: [&str; 8] = [
 const TARGET_QUERY_IDS: [u8; 6] = [1, 3, 6, 9, 18, 21];
 const WARM_RUNS: usize = 3;
 const DEFAULT_RG_NAMESPACE: &str = "demo_default_rg";
+const LEGACY_RG_NAMESPACE: &str = "demo_before_8k";
+const LEGACY_MAX_RG_ROWS: usize = 8_192;
 
 #[derive(Clone, Copy, Debug)]
 struct ModeSpec {
@@ -196,6 +198,284 @@ fn it_scan_perf() -> Result<()> {
     teardown
 }
 
+#[test]
+#[ignore = "requires Docker Compose, OpenSSL, and SF1 TPC-H reference answers"]
+fn it_scan_perf_before_after() -> Result<()> {
+    let mut stack = Stack::new()?;
+    let proxy_listener =
+        StdTcpListener::bind("127.0.0.1:0").context("bind local S3 counting proxy")?;
+    proxy_listener
+        .set_nonblocking(true)
+        .context("set proxy listener nonblocking")?;
+    let proxy_addr = proxy_listener.local_addr()?;
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let config_after = stack.load_config(&[])?;
+    let config_before = stack.load_config(&[("RDL_NAMESPACE", LEGACY_RG_NAMESPACE)])?;
+    let config_proxy_after = stack.load_config(&[("RDL_S3_ENDPOINT", &proxy_url)])?;
+    let config_proxy_before = stack.load_config(&[
+        ("RDL_NAMESPACE", LEGACY_RG_NAMESPACE),
+        ("RDL_S3_ENDPOINT", &proxy_url),
+    ])?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let verification: Result<()> = (|| {
+        stack.up()?;
+        let rustfs_container_id = stack.rustfs_container_id().ok();
+        runtime.block_on(run_before_after(
+            &stack.repo,
+            &stack.directory,
+            proxy_listener,
+            &config_after,
+            &config_before,
+            &config_proxy_after,
+            &config_proxy_before,
+            rustfs_container_id.as_deref(),
+        ))
+    })();
+
+    let teardown = stack.down();
+    verification?;
+    teardown
+}
+
+async fn connect_legacy_iceberg(config: &Config) -> Result<SessionContext> {
+    let catalog = rdl_sql::connect_catalog(config).await?;
+    let provider = iceberg_datafusion::IcebergCatalogProvider::try_new(Arc::new(catalog)).await?;
+    let session_config = SessionConfig::new()
+        .with_create_default_catalog_and_schema(false)
+        .with_default_catalog_and_schema(&config.warehouse, &config.namespace)
+        .with_information_schema(true);
+    let ctx = SessionContext::new_with_config(session_config);
+    ctx.register_catalog(&config.warehouse, Arc::new(provider));
+    Ok(ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_before_after(
+    repo: &Path,
+    work_dir: &Path,
+    proxy_listener: StdTcpListener,
+    config_after: &Config,
+    config_before: &Config,
+    config_proxy_after: &Config,
+    config_proxy_before: &Config,
+    rustfs_container_id: Option<&str>,
+) -> Result<()> {
+    let upstream: SocketAddr = "127.0.0.1:9000".parse()?;
+    let proxy = start_http_counting_proxy(proxy_listener, upstream)?;
+
+    rdl_init::step_buckets(config_after)
+        .await
+        .context("initialize RustFS buckets")?;
+    rdl_init::step_bootstrap(config_after)
+        .await
+        .context("bootstrap Lakekeeper")?;
+    rdl_init::step_warehouse(config_after)
+        .await
+        .context("ensure Lakekeeper warehouse")?;
+    rdl_init::step_namespace(config_after)
+        .await
+        .context("ensure Iceberg namespace")?;
+
+    println!(
+        "=== Seeding F1 Dataset (demo, max {} rows/RG, Zstd) ===",
+        rdl_loader::DEFAULT_MAX_ROW_GROUP_ROWS
+    );
+    let reports = rdl_loader::write_tpch(
+        config_after,
+        Scale::Sf1,
+        &config_after.namespace,
+        WriteOptions::default(),
+    )
+    .await
+    .context("seed SF1 F1 dataset")?;
+    for report in &reports {
+        println!(
+            "  {}.{}: {:?}, {} rows ({:.2}s)",
+            config_after.namespace,
+            report.table,
+            report.action,
+            report.rows,
+            report.elapsed.as_secs_f64()
+        );
+    }
+
+    // Verify F1 table property `rdl.loader.max-row-group-rows` is recorded on lineitem.
+    {
+        let catalog = rdl_sql::connect_catalog(config_after).await?;
+        let ident = TableIdent::new(
+            NamespaceIdent::new(config_after.namespace.clone()),
+            "lineitem".into(),
+        );
+        let table = catalog.load_table(&ident).await?;
+        let rg_prop = table
+            .metadata()
+            .properties()
+            .get("rdl.loader.max-row-group-rows")
+            .map(String::as_str);
+        ensure!(
+            rg_prop == Some("131072"),
+            "expected rdl.loader.max-row-group-rows=131072, got {rg_prop:?}"
+        );
+    }
+
+    let dataset_after = snapshot_and_download_dataset(
+        config_after,
+        &config_after.namespace,
+        work_dir.join("dataset_after_131k"),
+    )
+    .await?;
+
+    println!(
+        "\n=== Seeding Pre-F1 Dataset ({LEGACY_RG_NAMESPACE}, max {LEGACY_MAX_RG_ROWS} rows/RG, Zstd) ==="
+    );
+    write_repacked_dataset(
+        config_after,
+        &dataset_after,
+        LEGACY_RG_NAMESPACE,
+        Some(LEGACY_MAX_RG_ROWS),
+        "rdl-tpch-8k",
+    )
+    .await?;
+    let dataset_before = snapshot_and_download_dataset(
+        config_after,
+        LEGACY_RG_NAMESPACE,
+        work_dir.join("dataset_before_8k"),
+    )
+    .await?;
+
+    print_parquet_stats("Before (8,192 rows/RG)", &dataset_before.local_dir)?;
+    print_parquet_stats("After F1 (131,072 rows/RG)", &dataset_after.local_dir)?;
+
+    let queries_dir = repo.join("bench/queries/tpch");
+    let answers_dir = default_answers_dir(repo);
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("build HTTP client for reference answers")?;
+    let mut target_queries: Vec<(&TpchQuery, String, rdl_bench::ResultSet)> = Vec::new();
+    for id in TARGET_QUERY_IDS {
+        let query = TPCH_QUERIES
+            .iter()
+            .find(|q| q.id == id)
+            .with_context(|| format!("missing TPC-H query Q{id:02}"))?;
+        let sql = load_query_sql(&queries_dir, query)?;
+        let answer_text = ensure_sf1_answer_with_client(&http, &answers_dir, query).await?;
+        let expected = from_tpch_answer(&answer_text, query.columns)?;
+        target_queries.push((query, sql, expected));
+    }
+
+    let ctx_before = connect_legacy_iceberg(config_before).await?;
+    let ctx_f1_only = connect_legacy_iceberg(config_after).await?;
+    let ctx_after = rdl_sql::connect(config_after).await?;
+
+    let modes: Vec<(ModeSpec, &SessionContext)> = vec![
+        (
+            ModeSpec {
+                label: "C_before",
+                description: "Before fix: 8K RG + IcebergTableScan",
+            },
+            &ctx_before,
+        ),
+        (
+            ModeSpec {
+                label: "C_after_F1",
+                description: "After F1 only: 131K RG + IcebergTableScan",
+            },
+            &ctx_f1_only,
+        ),
+        (
+            ModeSpec {
+                label: "C_after_F1+F2",
+                description: "After F1+F2: 131K RG + ParallelIcebergScanExec",
+            },
+            &ctx_after,
+        ),
+    ];
+
+    let mut all_results = Vec::with_capacity(modes.len());
+    for (spec, ctx) in &modes {
+        println!(
+            "\n--- Running Mode {} ({}) ---",
+            spec.label, spec.description
+        );
+        let mut timings = Vec::with_capacity(target_queries.len());
+        for (query, sql, expected) in &target_queries {
+            let timing = benchmark_query(ctx, query, sql, expected).await?;
+            println!(
+                "  {}: {} | cold={:.1}ms | warm_med={:.1}ms (min={:.1}, max={:.1}) | plan={:.1}ms",
+                timing.query_label,
+                timing.status.label(),
+                timing.cold_ms,
+                timing.warm_median_ms,
+                timing.warm_min_ms,
+                timing.warm_max_ms,
+                timing.plan_median_ms,
+            );
+            ensure!(
+                timing.status.is_match(),
+                "Mode {} {} did not MATCH: {}",
+                spec.label,
+                timing.query_label,
+                timing.status
+            );
+            timings.push(timing);
+        }
+        all_results.push(ModeResults {
+            spec: *spec,
+            timings,
+        });
+    }
+
+    print_summary_tables(&all_results);
+
+    let q1_sql = &target_queries[0].1;
+    let q6_sql = &target_queries[2].1;
+    let rustfs_cgroup = rustfs_container_id.and_then(find_container_cgroup_cpu_stat);
+    println!(
+        "\n=== Q1 CPU Utilization Before/After (warm run; rustfs cgroup: {:?}) ===",
+        rustfs_cgroup
+    );
+    let mut cpu_rows = Vec::with_capacity(modes.len());
+    for (spec, ctx) in &modes {
+        cpu_rows.push(measure_q1_cpu(spec.label, ctx, q1_sql, rustfs_cgroup.as_deref()).await?);
+    }
+    print_cpu_table(&cpu_rows);
+
+    println!("\n=== Q6 RustFS HTTP Request Count & Bytes Before/After ===");
+    let ctx_before_proxy = connect_legacy_iceberg(config_proxy_before).await?;
+    let ctx_f1_proxy = connect_legacy_iceberg(config_proxy_after).await?;
+    let ctx_after_proxy = rdl_sql::connect(config_proxy_after).await?;
+    let mut proxy_stats = Vec::new();
+    for (label, ctx) in [
+        ("C_before", &ctx_before_proxy),
+        ("C_after_F1", &ctx_f1_proxy),
+        ("C_after_F1+F2", &ctx_after_proxy),
+    ] {
+        let _ = run_sql_collect(ctx, q6_sql).await?;
+        proxy.clear();
+        let start = Instant::now();
+        let _ = run_sql_collect(ctx, q6_sql).await?;
+        let wall_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let records = proxy.take();
+        proxy_stats.push(summarize_proxy_records(label, wall_ms, &records));
+    }
+    print_proxy_stats(&proxy_stats);
+
+    for (q_label, sql) in [("Q01", q1_sql), ("Q06", q6_sql)] {
+        println!("\n=== EXPLAIN ANALYZE [C_after_F1+F2] {q_label} ===");
+        let explain_sql = format!("EXPLAIN ANALYZE {sql}");
+        let (batches, _, _) = run_sql_collect(&ctx_after, &explain_sql).await?;
+        println!("{}", format_explain_batches(&batches)?);
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_investigation(
     repo: &Path,
@@ -253,7 +533,14 @@ async fn run_investigation(
     // 4. Write Dataset 2 (demo_default_rg, default Parquet row group size: no max limit, Zstd)
     //    reading exact Arrow RecordBatches from Dataset 1's downloaded Parquet files.
     println!("\n=== Seeding Dataset 2 ({DEFAULT_RG_NAMESPACE}, Parquet default RG size, Zstd) ===");
-    write_default_rg_dataset(config_d1, &dataset1, DEFAULT_RG_NAMESPACE).await?;
+    write_repacked_dataset(
+        config_d1,
+        &dataset1,
+        DEFAULT_RG_NAMESPACE,
+        None,
+        "rdl-tpch-def",
+    )
+    .await?;
     let dataset2 =
         snapshot_and_download_dataset(config_d1, DEFAULT_RG_NAMESPACE, work_dir.join("dataset2"))
             .await?;
@@ -526,10 +813,12 @@ async fn snapshot_and_download_dataset(
     })
 }
 
-async fn write_default_rg_dataset(
+async fn write_repacked_dataset(
     config: &Config,
     source: &TableDataset,
     target_namespace: &str,
+    max_row_group_rows: Option<usize>,
+    file_prefix: &str,
 ) -> Result<()> {
     let catalog = rdl_sql::connect_catalog(config).await?;
     let ns = NamespaceIdent::new(target_namespace.to_owned());
@@ -537,9 +826,13 @@ async fn write_default_rg_dataset(
         catalog.create_namespace(&ns, HashMap::new()).await?;
     }
 
-    let writer_props = WriterProperties::builder()
-        .set_compression(ParquetCompression::ZSTD(ZstdLevel::default()))
-        .build();
+    let mut props_builder =
+        WriterProperties::builder().set_compression(ParquetCompression::ZSTD(ZstdLevel::default()));
+    if let Some(max_rows) = max_row_group_rows {
+        props_builder = props_builder.set_max_row_group_row_count(Some(max_rows));
+    }
+    let writer_props = props_builder.build();
+    let read_batch_size = max_row_group_rows.unwrap_or(65_536);
 
     for table_name in TABLES {
         let start = Instant::now();
@@ -570,14 +863,14 @@ async fn write_default_rg_dataset(
             DEFAULT_TARGET_FILE_SIZE,
             table.file_io().clone(),
             DefaultLocationGenerator::new(table.metadata())?,
-            DefaultFileNameGenerator::new("rdl-tpch-def".into(), None, DataFileFormat::Parquet),
+            DefaultFileNameGenerator::new(file_prefix.into(), None, DataFileFormat::Parquet),
         );
         let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
         let mut total_rows: u64 = 0;
 
         for file_path in &files {
             let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file_path)?)?
-                .with_batch_size(65_536)
+                .with_batch_size(read_batch_size)
                 .build()?;
             for batch in reader {
                 let batch = batch?;

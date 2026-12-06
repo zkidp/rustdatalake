@@ -4444,6 +4444,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iceberg",
+ "iceberg-datafusion",
  "object_store",
  "parquet",
  "rdl-bench",
@@ -4509,14 +4510,20 @@ dependencies = [
 name = "rdl-sql"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "datafusion",
+ "futures",
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
  "rdl-common",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
  "typetag",
 ]
 

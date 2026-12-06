@@ -42,9 +42,10 @@ use rdl_common::Config;
 use thiserror::Error;
 
 mod tpch;
-use tpch::{BATCH_ROWS, TABLES, TableData, TableSpec};
+use tpch::{TABLES, TableData, TableSpec};
 
 pub const DEFAULT_TARGET_FILE_SIZE: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_ROW_GROUP_ROWS: usize = 131_072;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Scale {
@@ -264,6 +265,10 @@ async fn write_table(
             "rdl.loader.compression".to_owned(),
             options.compression.to_string(),
         ),
+        (
+            "rdl.loader.max-row-group-rows".to_owned(),
+            DEFAULT_MAX_ROW_GROUP_ROWS.to_string(),
+        ),
     ]);
     let creation = TableCreation::builder()
         .name(spec.name.to_owned())
@@ -388,8 +393,9 @@ pub fn export_parquet(scale: Scale, dir: impl AsRef<Path>) -> Result<()> {
 fn writer_properties(compression: Compression) -> WriterProperties {
     WriterProperties::builder()
         .set_compression(compression.parquet())
-        // Flush bounded groups so rolling file size tracks compressed data.
-        .set_max_row_group_row_count(Some(BATCH_ROWS))
+        // 131,072 rows/group (~4–5 MiB compressed for lineitem) avoids small-row-group
+        // S3 range-GET amplification while leaving enough groups to split evenly across cores.
+        .set_max_row_group_row_count(Some(DEFAULT_MAX_ROW_GROUP_ROWS))
         .build()
 }
 
@@ -474,6 +480,13 @@ mod tests {
             assert_eq!(scale.to_string().parse::<Scale>().unwrap(), scale);
         }
         assert!("0.2".parse::<Scale>().is_err());
+    }
+
+    #[test]
+    fn writer_properties_use_default_row_group_size() {
+        assert_eq!(DEFAULT_MAX_ROW_GROUP_ROWS, 131_072);
+        let props = writer_properties(Compression::Zstd);
+        assert_eq!(props.max_row_group_row_count(), Some(131_072));
     }
 
     #[test]

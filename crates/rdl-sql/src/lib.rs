@@ -1,7 +1,6 @@
 use std::{io::Write, sync::Arc, time::Instant};
 
 use datafusion::{error::DataFusionError, physical_plan::collect, prelude::SessionConfig};
-use iceberg_datafusion::IcebergCatalogProvider;
 use rdl_common::Config;
 use thiserror::Error;
 
@@ -10,6 +9,7 @@ pub use datafusion::{arrow, parquet, prelude::SessionContext, sql::sqlparser};
 use arrow::{error::ArrowError, record_batch::RecordBatch};
 
 mod lakekeeper;
+mod parallel_scan;
 
 pub use lakekeeper::connect_catalog;
 
@@ -27,7 +27,8 @@ pub enum SqlError {
 
 pub async fn connect(config: &Config) -> Result<SessionContext, SqlError> {
     let catalog = connect_catalog(config).await?;
-    let provider = IcebergCatalogProvider::try_new(Arc::new(catalog)).await?;
+    let provider =
+        parallel_scan::ParallelIcebergCatalogProvider::try_new(Arc::new(catalog)).await?;
     let session_config = SessionConfig::new()
         .with_create_default_catalog_and_schema(false)
         .with_default_catalog_and_schema(&config.warehouse, &config.namespace)
