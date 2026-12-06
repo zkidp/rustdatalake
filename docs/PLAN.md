@@ -102,7 +102,7 @@ graph LR
 | T12 | 已合并（G2 通过，完整 `rdl up` 145.5s） | [#15](https://github.com/zkidp/rustdatalake/pull/15) | [T12](reports/T12.md) |
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
-| T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标已解释，待开发者确认放行 T16） |  | [T15](reports/T15.md) |
+| T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标的解释已接受，放行 T16） |  | [T15](reports/T15.md) |
 | T16 | 未开始 |  |  |
 | T17 | 未开始 |  |  |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
