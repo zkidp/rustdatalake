@@ -21,7 +21,7 @@
 | **M5 基准（本机）** | T13 基线栈 J 和 M | T02、T07 | 代理 | `bench/stacks/` |
 |  | T14 基准框架 | T08、T13 | 代理 | `rdl-bench` crate、`rdl bench` |
 |  | T18 DataFusion 读 Iceberg 偏慢的调查 | T08 | 代理调查，修复需开发者批准 | `docs/reports/T18.md`、定位结论与修复 |
-|  | T15 本机阶段试跑 | T12、T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
+|  | T15 本机阶段试跑 | T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
 | **M6 基准（云上）与发布** | T16 AWS 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/aws/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
 
@@ -47,7 +47,6 @@ graph LR
   T07 --> T13
   T08 --> T14
   T13 --> T14
-  T12 --> T15
   T14 --> T15
   T08 --> T18
   T18 --> T15
@@ -103,7 +102,7 @@ graph LR
 | T15 | 未开始 |  |  |
 | T16 | 未开始 |  |  |
 | T17 | 未开始 |  |  |
-| T18 | 调查完成，修复进行中（已批准 F1、F2、F3） | [#10](https://github.com/zkidp/rustdatalake/pull/10) |  |
+| T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
 ## 目标仓库结构
 

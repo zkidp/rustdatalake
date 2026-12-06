@@ -1,7 +1,7 @@
 # T15 本机阶段试跑（闸门 G3）
 
 - **里程碑：** M5
-- **前置任务：** T12、T14、T18
+- **前置任务：** T14、T18（基准只依赖这两项；T12 属于产品线，不阻塞本机试跑）
 - **执行者：** 开发者本人在自己机器上运行；代理负责准备命令和分析结果。
 - **范围：** `results/local/`（原始数据不提交，只提交 summary 和分析）、`docs/reports/T15.md`。
 
@@ -15,16 +15,22 @@
 
 ```sh
 ssh rdl-dev
-cd ~/work/rustdatalake && git pull
-rdl down --volumes --yes
-rdl bench all --profile local
+tmux new -s t15                      # 全程约 1.5–2 小时，断开 SSH 不影响
+cd ~/work/rustdatalake
+git fetch && git switch main && git pull --ff-only
+cargo build --release -p rdl-cli     # worker 容器挂载的就是这个二进制
+flock /tmp/rdl-docker.lock -c './target/release/rdl bench all --profile local; docker ps -aq --filter name=rdl-bench- | xargs -r docker rm -f'
 ```
+
+- 必须在 Docker 排他锁内运行，和代理的集成测试排队，不要绕过。
+- 用 `./target/release/rdl`，不要用 debug 构建。
+- `rdl-dev` 上开发者自己的常驻容器（与本项目无关）可以保留，但要在报告里记下它们运行前后的 CPU 和内存占用。
 
 `rdl-dev` 只有 4 核、15 GB 内存，所以 local profile 的资源限额默认设为 4 核、12 GB（见 T14）。
 
 ## 代理的工作
 
-1. 运行前检查：`rdl-dev` 上可用内存至少 13 GB，磁盘剩余空间至少 50 GB，没有其他容器在运行。把这些写成检查清单交给开发者。
+1. 运行前检查：`rdl-dev` 上可用内存至少 13 GB，磁盘剩余空间至少 25 GB，没有本项目的其他容器在运行（锁空闲）。把这些写成检查清单交给开发者。
 2. 运行后分析 `summary.csv` 和 `queries.csv`：
    - 是否有 FAIL 或 MISMATCH；
    - 同一查询 5 轮热查询之间的离散度（最大值除以最小值），超过 1.5 的标出来；
