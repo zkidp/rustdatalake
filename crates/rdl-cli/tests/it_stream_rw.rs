@@ -70,6 +70,7 @@ fn risingwave_compose_and_sql_match_requirements() -> Result<()> {
         "status",
         "ts",
         "datagen.rows.per.second = '100'",
+        "fields.order_id.end = '1000000000000'",
         "catalog.type = 'rest'",
         "catalog.uri = 'http://lakekeeper:8181/catalog'",
         "warehouse.path = 'lake'",

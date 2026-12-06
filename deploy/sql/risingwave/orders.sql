@@ -11,6 +11,7 @@ CREATE SOURCE IF NOT EXISTS orders_rw_source (
     connector = 'datagen',
     fields.order_id.kind = 'sequence',
     fields.order_id.start = '1',
+    fields.order_id.end = '1000000000000',
     fields.customer_id.kind = 'random',
     fields.customer_id.min = '1',
     fields.customer_id.max = '10000',
