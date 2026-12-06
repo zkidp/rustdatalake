@@ -1,0 +1,40 @@
+# 仅限开发环境，鉴权已关闭。
+# 与 deploy/compose.yaml 一起加载：--profile compaction。
+# 本地构建镜像，不推送到任何镜像仓库。
+services:
+  compactor:
+    profiles: [compaction]
+    image: rdl-compactor:local
+    build:
+      context: ${RDL_COMPACTOR_CONTEXT:-../compactor}
+      dockerfile: Dockerfile
+      args:
+        COMPACTOR_BUILDER_IMAGE: ${COMPACTOR_BUILDER_IMAGE:-rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc}
+        COMPACTOR_RUNTIME_IMAGE: ${COMPACTOR_RUNTIME_IMAGE:-debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e}
+    restart: unless-stopped
+    environment:
+      RUST_LOG: ${RDL_COMPACTION_LOG:-info,iceberg_compaction_core=info}
+      RDL_CATALOG_URI: http://lakekeeper:8181/catalog
+      RDL_WAREHOUSE: ${RDL_WAREHOUSE:-lake}
+      RDL_COMPACTION_CREDENTIAL_MODE: ${RDL_COMPACTION_CREDENTIAL_MODE:-vended}
+      RDL_S3_ENDPOINT: ${RDL_S3_ENDPOINT:-http://rustfs:9000}
+      RDL_S3_REGION: us-east-1
+      RDL_COMPACTION_TARGET_FILE_SIZE: ${RDL_COMPACTION_TARGET_FILE_SIZE:-128MB}
+      RDL_COMPACTION_MIN_FILES: ${RDL_COMPACTION_MIN_FILES:-20}
+      RDL_COMPACTION_INTERVAL_SECS: ${RDL_COMPACTION_INTERVAL_SECS:-600}
+      RDL_COMPACTION_TABLE_PATTERN: ${RDL_COMPACTION_TABLE_PATTERN:-demo.orders_*}
+      RDL_COMPACTION_MAX_RETRIES: ${RDL_COMPACTION_MAX_RETRIES:-3}
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?required}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?required}
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rdl-compactor", "--help"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

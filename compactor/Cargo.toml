@@ -1,0 +1,24 @@
+# Standalone Cargo project isolated from the main rustdatalake workspace because
+# nimtable/iceberg-compaction depends on the risingwavelabs/iceberg-rust fork
+# and nightly-2026-03-05 (see docs/research.md Q8).
+[workspace]
+
+[package]
+name = "rdl-compactor"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "rdl-compactor"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
+iceberg-compaction-core = { git = "https://github.com/nimtable/iceberg-compaction.git", rev = "65998fee970e1f4745c32655f39818bae9b8ceb5" }
+iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "6e974ce0b94b93a3bf0a1c5005628529794a96d4", features = ["opendal-s3"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
