@@ -6,8 +6,8 @@ use futures::TryStreamExt;
 use iceberg_compaction_core::CompactionConfig;
 use iceberg_compaction_core::compaction::{CommitManagerRetryConfig, CompactionBuilder};
 use iceberg_compaction_core::config::{
-    BinPackConfig, CompactionExecutionConfigBuilder, CompactionPlanningConfig,
-    GroupFiltersBuilder, GroupingStrategy, SmallFilesConfigBuilder,
+    BinPackConfig, CompactionExecutionConfigBuilder, CompactionPlanningConfig, GroupFiltersBuilder,
+    GroupingStrategy, SmallFilesConfigBuilder,
 };
 use iceberg_compaction_core::iceberg::table::Table;
 use iceberg_compaction_core::iceberg::{Catalog, TableIdent};
@@ -187,7 +187,8 @@ pub async fn compact_table(
                 error = %error,
                 "compaction failed (if due to concurrent commit conflict, retries are exhausted)"
             );
-            return Err(error).with_context(|| format!("compaction failed for table '{table_name}'"));
+            return Err(error)
+                .with_context(|| format!("compaction failed for table '{table_name}'"));
         }
     };
 

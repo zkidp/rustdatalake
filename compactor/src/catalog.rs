@@ -52,7 +52,10 @@ pub fn build_catalog_props(cfg: &CatalogConfig) -> Result<HashMap<String, String
         REST_CATALOG_PROP_URI.to_owned(),
         cfg.catalog_uri.trim_end_matches('/').to_owned(),
     );
-    props.insert(REST_CATALOG_PROP_WAREHOUSE.to_owned(), cfg.warehouse.clone());
+    props.insert(
+        REST_CATALOG_PROP_WAREHOUSE.to_owned(),
+        cfg.warehouse.clone(),
+    );
     props.insert(S3_PATH_STYLE_ACCESS.to_owned(), "true".to_owned());
     props.insert(S3_DISABLE_CONFIG_LOAD.to_owned(), "true".to_owned());
     props.insert(S3_DISABLE_EC2_METADATA.to_owned(), "true".to_owned());
@@ -79,13 +82,17 @@ pub fn build_catalog_props(cfg: &CatalogConfig) -> Result<HashMap<String, String
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .context("RUSTFS_ACCESS_KEY / --s3-access-key is required in client-managed mode")?;
+                .context(
+                    "RUSTFS_ACCESS_KEY / --s3-access-key is required in client-managed mode",
+                )?;
             let secret = cfg
                 .s3_secret_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .context("RUSTFS_SECRET_KEY / --s3-secret-key is required in client-managed mode")?;
+                .context(
+                    "RUSTFS_SECRET_KEY / --s3-secret-key is required in client-managed mode",
+                )?;
             let endpoint = cfg
                 .s3_endpoint
                 .as_deref()
@@ -132,7 +139,12 @@ pub fn parse_table_ident(raw: &str) -> Result<TableIdent> {
 }
 
 pub fn format_table_ident(ident: &TableIdent) -> String {
-    let mut parts: Vec<&str> = ident.namespace().as_ref().iter().map(String::as_str).collect();
+    let mut parts: Vec<&str> = ident
+        .namespace()
+        .as_ref()
+        .iter()
+        .map(String::as_str)
+        .collect();
     parts.push(ident.name());
     parts.join(".")
 }
@@ -172,7 +184,9 @@ fn collect_namespaces<'a>(
             .context("failed to list Iceberg namespaces")?;
         let mut all = Vec::with_capacity(direct.len());
         for ns in direct {
-            let children = collect_namespaces(catalog, Some(&ns)).await.unwrap_or_default();
+            let children = collect_namespaces(catalog, Some(&ns))
+                .await
+                .unwrap_or_default();
             all.push(ns);
             all.extend(children);
         }
@@ -208,7 +222,9 @@ mod tests {
         };
         let props = build_catalog_props(&vended).unwrap();
         assert_eq!(
-            props.get("header.X-Iceberg-Access-Delegation").map(String::as_str),
+            props
+                .get("header.X-Iceberg-Access-Delegation")
+                .map(String::as_str),
             Some("vended-credentials")
         );
         assert!(!props.contains_key(S3_ACCESS_KEY_ID));
@@ -224,11 +240,19 @@ mod tests {
         };
         let props = build_catalog_props(&client_managed).unwrap();
         assert_eq!(
-            props.get("header.X-Iceberg-Access-Delegation").map(String::as_str),
+            props
+                .get("header.X-Iceberg-Access-Delegation")
+                .map(String::as_str),
             Some("client-managed")
         );
-        assert_eq!(props.get(S3_ENDPOINT).map(String::as_str), Some(DEFAULT_S3_ENDPOINT));
+        assert_eq!(
+            props.get(S3_ENDPOINT).map(String::as_str),
+            Some(DEFAULT_S3_ENDPOINT)
+        );
         assert_eq!(props.get(S3_ACCESS_KEY_ID).map(String::as_str), Some("ak"));
-        assert_eq!(props.get(S3_SECRET_ACCESS_KEY).map(String::as_str), Some("sk"));
+        assert_eq!(
+            props.get(S3_SECRET_ACCESS_KEY).map(String::as_str),
+            Some("sk")
+        );
     }
 }
