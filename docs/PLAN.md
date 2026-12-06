@@ -105,8 +105,8 @@ graph LR
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
 | T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标的解释已接受，放行 T16） |  | [T15](reports/T15.md) |
 | T16 | 进行中 | `task/T16-gcp-run-scripts` |  |
-| T17 | 第 1 阶段（报告生成器）排在 T20 之后 | `task/T17-report-generator` |  |
-| T20 | 进行中 | `task/T20-rustfs-vs-minio` |  |
+| T17 | 第 1 阶段（报告生成器）已提交 PR，待审阅合并；第 2 阶段等云上结果 | [#18](https://github.com/zkidp/rustdatalake/pull/18) |  |
+| T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
