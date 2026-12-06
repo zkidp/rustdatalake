@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rdl_common::{Config, VersionsLock, ensure_env};
 use serde::Deserialize;
 
-use crate::{Command, Stream, run_init, run_stream_risingwave};
+use crate::{Command, Stream, compaction, run_init, run_stream_risingwave};
 
 pub(crate) fn project_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(root) = explicit {
@@ -142,34 +142,84 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                     "initialization failed"
                 );
             }
-            let mut command = compose(root, &files, false);
-            if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
-                command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
-            }
-            for profile in &profiles {
-                command.args(["--profile", profile]);
-            }
-            command
-                .args(["up", "-d", "--wait", "--wait-timeout"])
-                .arg(timeout.to_string());
-            execute(&mut command, "docker compose up")?;
+            let stream_profiles: Vec<&'static str> = profiles
+                .iter()
+                .copied()
+                .filter(|profile| *profile != "compaction")
+                .collect();
+            let stream_files: Vec<PathBuf> = files
+                .iter()
+                .filter(|file| {
+                    file.file_name().and_then(|name| name.to_str())
+                        != Some("compose.compaction.yaml")
+                })
+                .cloned()
+                .collect();
+
             if profiles.is_empty() {
+                let mut command = compose(root, &files, false);
+                command
+                    .args(["up", "-d", "--wait", "--wait-timeout"])
+                    .arg(timeout.to_string());
+                execute(&mut command, "docker compose up")?;
                 ensure!(
                     run_init(root, timeout).await == ExitCode::SUCCESS,
                     "initialization failed"
                 );
+            } else if !stream_profiles.is_empty() {
+                let mut command = compose(root, &stream_files, false);
+                if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+                    command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
+                }
+                for profile in &stream_profiles {
+                    command.args(["--profile", profile]);
+                }
+                command
+                    .args(["up", "-d", "--wait", "--wait-timeout"])
+                    .arg(timeout.to_string());
+                execute(&mut command, "docker compose up")?;
             }
-            if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+            let rw_enabled = matches!(stream, Some(Stream::Risingwave | Stream::Both));
+            if rw_enabled {
                 ensure!(
                     run_stream_risingwave(root, timeout).await == ExitCode::SUCCESS,
                     "RisingWave stream initialization failed"
                 );
+            }
+            if compaction {
+                // Confirm/disable RisingWave built-in Iceberg compaction before starting
+                // the external compactor daemon so the two never contend on the same table.
+                compaction::ensure_risingwave_compaction_disabled(rw_enabled).await?;
+                let mut command = compose(root, &files, false);
+                if rw_enabled {
+                    command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
+                }
+                compaction::inject_compactor_env(&mut command, root, &versions)?;
+                command
+                    .args([
+                        "--profile",
+                        "compaction",
+                        "up",
+                        "-d",
+                        "--wait",
+                        "--wait-timeout",
+                    ])
+                    .arg(timeout.to_string());
+                execute(&mut command, "docker compose up")?;
             }
             if let Some(dataset) = seed {
                 crate::seed::run(root, crate::seed::SeedArgs::for_dataset(dataset)).await?;
             }
             endpoints(&Config::from_project(root)?);
             println!("Ready in {:.1}s", started.elapsed().as_secs_f64());
+        }
+        Command::Compact {
+            table,
+            target_file_size,
+            min_files,
+        } => {
+            check_docker()?;
+            compaction::run_compact(root, &table, &target_file_size, min_files)?;
         }
         Command::Status => {
             check_docker()?;

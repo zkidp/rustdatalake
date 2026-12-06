@@ -5,6 +5,7 @@ use rdl_common::Config;
 use rdl_init::{InitError, S3HealthPath, StepOutcome};
 
 mod bench;
+mod compaction;
 mod lifecycle;
 mod seed;
 mod sql;
@@ -54,6 +55,9 @@ enum Command {
         table: String,
         #[arg(long, default_value = "128MB")]
         target_file_size: String,
+        /// Minimum small file count required to trigger compaction (default: 2).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        min_files: Option<u32>,
     },
     /// Show service and warehouse status.
     Status,
