@@ -10,9 +10,9 @@ pub(crate) struct SeedArgs {
     /// Dataset to generate and write.
     #[arg(value_enum)]
     dataset: Dataset,
-    /// TPC-H scale factor: 0.1, 1, 10, or 100.
-    #[arg(long, default_value_t = Scale::Sf1)]
-    scale: Scale,
+    /// TPC-H scale factor: 0.1, 1, 10, or 100 (defaults to the dataset scale).
+    #[arg(long)]
+    scale: Option<Scale>,
     /// Iceberg namespace (defaults to the configured namespace).
     #[arg(long)]
     namespace: Option<String>,
@@ -31,7 +31,7 @@ impl SeedArgs {
     pub(crate) fn for_dataset(dataset: Dataset) -> Self {
         Self {
             dataset,
-            scale: Scale::Sf1,
+            scale: Some(dataset.default_scale()),
             namespace: None,
             target_file_size: rdl_loader::DEFAULT_TARGET_FILE_SIZE,
             compression: Codec::Zstd,
@@ -40,10 +40,28 @@ impl SeedArgs {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum Dataset {
     #[value(name = "tpch-sf1")]
     TpchSf1,
+    #[value(name = "tpch-sf0.1")]
+    TpchSf01,
+}
+
+impl Dataset {
+    pub(crate) fn default_scale(self) -> Scale {
+        match self {
+            Self::TpchSf1 => Scale::Sf1,
+            Self::TpchSf01 => Scale::Sf01,
+        }
+    }
+
+    pub(crate) fn expected_lineitem_rows(self) -> u64 {
+        match self {
+            Self::TpchSf1 => rdl_init::TPCH_SF1_LINEITEM_ROWS,
+            Self::TpchSf01 => rdl_init::TPCH_SF01_LINEITEM_ROWS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -70,9 +88,7 @@ fn target_bytes(input: &str) -> Result<usize, String> {
 }
 
 pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
-    match args.dataset {
-        Dataset::TpchSf1 => {}
-    }
+    let scale = args.scale.unwrap_or_else(|| args.dataset.default_scale());
     let config = Config::from_project(root).context("read lakehouse configuration")?;
     let namespace = args.namespace.as_deref().unwrap_or(&config.namespace);
     let options = WriteOptions {
@@ -84,7 +100,7 @@ pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
         },
         replace: args.replace,
     };
-    rdl_loader::write_tpch_with_progress(&config, args.scale, namespace, options, |table| {
+    rdl_loader::write_tpch_with_progress(&config, scale, namespace, options, |table| {
         let action = match table.action {
             Action::Created => "Created",
             Action::Skipped => "Skipped",

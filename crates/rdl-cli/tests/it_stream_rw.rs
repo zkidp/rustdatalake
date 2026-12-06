@@ -247,7 +247,7 @@ async fn it_stream_rw() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(120);
-    let min_snapshots: usize = if total_minutes >= 10 { 8 } else { 1 };
+    let min_snapshots: usize = if total_minutes >= 10 { 8 } else { 2 };
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lock = VersionsLock::read(&repo)?;
@@ -296,7 +296,13 @@ async fn it_stream_rw() -> Result<()> {
         );
 
         let samples = ((total_minutes * 60) / sample_interval_secs).max(1);
-        let mut prev_count: i64 = 0;
+        let initial_count = query_row_count(&root)?;
+        let initial_snaps = count_snapshots(&root).await?;
+        println!(
+            "[initial] demo.orders_rw count = {initial_count}, snapshots = {initial_snaps}"
+        );
+        let mut prev_count = initial_count;
+        let mut prev_snaps = initial_snaps;
         let observe_start = Instant::now();
         for idx in 1..=samples {
             tokio::time::sleep(Duration::from_secs(sample_interval_secs)).await;
@@ -310,7 +316,12 @@ async fn it_stream_rw() -> Result<()> {
                 count > prev_count,
                 "expected row count to grow strictly (prev={prev_count}, current={count})"
             );
+            ensure!(
+                snaps > prev_snaps,
+                "expected snapshot count to grow strictly (prev={prev_snaps}, current={snaps})"
+            );
             prev_count = count;
+            prev_snaps = snaps;
         }
 
         // Also run the exact table-format acceptance command at least once.
@@ -373,6 +384,36 @@ async fn it_stream_rw() -> Result<()> {
         Ok(())
     }
     .await;
+
+    if verification.is_err()
+        && let Ok(log_dir) = env::var("RDL_IT_LOG_DIR")
+        && !log_dir.trim().is_empty()
+    {
+        let dir = std::path::PathBuf::from(log_dir).join("it_stream_rw");
+        if fs::create_dir_all(&dir).is_ok() {
+            let mut cmd = Command::new("docker");
+            cmd.current_dir(&root)
+                .env("RISINGWAVE_IMAGE", &rw_image)
+                .args(["compose", "--project-directory"])
+                .arg(&root)
+                .arg("--env-file")
+                .arg(root.join("deploy/.env"))
+                .args([
+                    "-f",
+                    "deploy/compose.yaml",
+                    "-f",
+                    "deploy/compose.risingwave.yaml",
+                    "--profile",
+                    "risingwave",
+                    "logs",
+                    "--no-color",
+                    "--timestamps",
+                ]);
+            if let Ok(logs) = cmd.output() {
+                let _ = fs::write(dir.join("compose-logs.txt"), logs.stdout);
+            }
+        }
+    }
 
     let cleanup = rdl(&root, &["down", "--volumes", "--yes"]);
     let volumes = Command::new("docker")

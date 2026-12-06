@@ -178,6 +178,14 @@ async fn run_lifecycle_cmd(root: &std::path::Path, command: Command) -> anyhow::
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Up {
+        stream: Some(Stream::Arroyo | Stream::Both),
+        ..
+    } = &cli.command
+    {
+        eprintln!("error: Arroyo 推迟到 v1.1，见 docs/reports/T10.md");
+        return ExitCode::from(2);
+    }
     if let Command::BenchWorker(args) = cli.command {
         return match bench::run_worker(args) {
             Ok(()) => ExitCode::SUCCESS,
@@ -258,7 +266,10 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["rdl", "up", "--stream", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["rdl", "up", "--stream", "arroyo"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "up", "--stream", "both"]).is_ok());
         assert!(Cli::try_parse_from(["rdl", "up", "--seed", "tpch-sf1"]).is_ok());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "tpch-sf0.1"]).is_ok());
         assert!(Cli::try_parse_from(["rdl", "up", "--seed", "unknown"]).is_err());
     }
 }

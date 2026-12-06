@@ -35,6 +35,17 @@ jobs:
 
   it:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Shorten RisingWave soak to 3 min in CI (still verifying strict snapshot growth);
+      # full 10 min soak runs manually on rdl-dev.
+      RDL_IT_STREAM_RW_MINUTES: "3"
+      RDL_IT_STREAM_RW_INTERVAL_SECS: "90"
+      # CI E2E uses SF0.1 and omits --compaction to avoid cold-building rdl-compactor:local
+      # (~46 min on 4 cores) within the 30-min job budget. Full `--compaction --seed tpch-sf1`
+      # is verified manually on rdl-dev where rdl-compactor:local is preserved.
+      RDL_IT_E2E_SEED: "tpch-sf0.1"
+      RDL_IT_E2E_COMPACTION: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,4 +53,25 @@ jobs:
       - run: rustup toolchain install --profile minimal --component rustfmt,clippy --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: docker info
-      - run: cargo test -- --ignored --skip it_scan_perf --skip it_compaction_run_once --skip it_compaction_daemon
+      - name: Run fast Docker integration tests
+        env:
+          RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
+        run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_compaction_run_once --skip it_compaction_daemon
+      - name: Collect container logs on failure
+        if: failure()
+        env:
+          RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
+        run: |
+          mkdir -p "${RDL_IT_LOG_DIR}/leftover"
+          docker ps -a > "${RDL_IT_LOG_DIR}/leftover/docker-ps.txt" 2>&1 || true
+          for cid in $(docker ps -aq); do
+            cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+            docker logs --timestamps "$cid" > "${RDL_IT_LOG_DIR}/leftover/${cname:-$cid}.log" 2>&1 || true
+          done
+      - name: Upload container logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: it-container-logs
+          path: ${{ runner.temp }}/rdl-container-logs
+          if-no-files-found: warn
