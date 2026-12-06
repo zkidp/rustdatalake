@@ -111,6 +111,26 @@ async fn run_init(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
     }
 }
 
+async fn run_stream_risingwave(root: &std::path::Path, timeout_secs: u64) -> ExitCode {
+    let mut config = match Config::from_project(root) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("✗ 读取配置：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    config.health_timeout = Duration::from_secs(timeout_secs);
+
+    if report_step(
+        "初始化 RisingWave 流作业",
+        rdl_init::step_stream_risingwave(&config, root).await,
+    ) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn report_step(name: &str, result: Result<StepOutcome, InitError>) -> bool {
     match result {
         Ok(outcome) => {
