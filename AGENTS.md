@@ -55,6 +55,12 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - **同时开工的代理不超过 2 个。** 再多只会排队等锁和抢 CPU。长时间占锁的测试（10 分钟以上的浸泡测试、基准）在报告里写明占锁时长。
 - **基准运行期间不要编译。** 开发者跑 `rdl bench`（如 T15）时会持有锁并占满 4 核；此时代理的编译会干扰测量结果。看到 `ps` 里有 `rdl bench` 在跑，就等它结束再编译。
 - **长期保留的镜像：** `rdl-compactor:local` 冷构建约 46 分钟，跑完测试后保留，不要 `docker rmi`。
+- **仅在 `rdl-dev` 上手动运行的集成测试：** CI 的 `it` job 只运行快速集成测试（总超时 30 分钟）。以下耗时较长或依赖 `rdl-compactor:local` 镜像的测试在 CI 中跳过或使用精简参数，完整验证仅在 `rdl-dev` 的 `/tmp/rdl-docker.lock` 锁内手动运行：
+  - `it_scan_perf`、`it_scan_perf_before_after`（T18 扫描性能调查，约 15 分钟，CI 跳过）；
+  - `it_compaction_run_once`（T11 单次合并 30 分钟浸泡，依赖 `rdl-compactor:local`，CI 跳过）；
+  - `it_compaction_daemon`（T11 守护模式 1 小时连续合并，依赖 `rdl-compactor:local`，CI 跳过）；
+  - 完整 10 分钟版 `it_stream_rw`（默认参数；CI 中通过 `RDL_IT_STREAM_RW_MINUTES=3` 与 `RDL_IT_STREAM_RW_INTERVAL_SECS=90` 缩短浸泡时长，仍要求快照数随时间严格增长）；
+  - 完整版 `it_e2e`（默认 `rdl up --stream risingwave --compaction --seed tpch-sf1`，验证 G2 ≤ 5 分钟与 compaction 守护进程；CI 中通过 `RDL_IT_E2E_SEED=tpch-sf0.1` 与 `RDL_IT_E2E_COMPACTION=false` 运行快速冒烟）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 

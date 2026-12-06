@@ -7,8 +7,13 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 pub mod lakekeeper;
 pub mod risingwave;
+pub mod smoke;
 
 pub use risingwave::{RISINGWAVE_DEFAULT_ENABLE_COMPACTION, step_stream_risingwave};
+pub use smoke::{
+    CompactionCheck, DEFAULT_MAX_SNAPSHOT_AGE, SmokeCheckOptions, SmokeCheckReport,
+    StreamSnapshotInfo, TPCH_SF01_LINEITEM_ROWS, TPCH_SF1_LINEITEM_ROWS, step_smoke_check,
+};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 pub const S3_HEALTH_PATH_ENV: &str = "RDL_S3_HEALTH_PATH";
@@ -153,6 +158,8 @@ pub enum InitError {
         operation: &'static str,
         message: String,
     },
+    #[error("smoke check failed ({check}): {message}")]
+    SmokeCheck { check: String, message: String },
 }
 
 type Result<T> = std::result::Result<T, InitError>;

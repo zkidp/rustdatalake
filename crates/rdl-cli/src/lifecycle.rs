@@ -3,11 +3,12 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use rdl_common::{Config, VersionsLock, ensure_env};
+use rdl_init::{CompactionCheck, DEFAULT_MAX_SNAPSHOT_AGE, SmokeCheckOptions, SmokeCheckReport};
 use serde::Deserialize;
 
 use crate::{Command, Stream, compaction, run_init, run_stream_risingwave};
@@ -75,15 +76,14 @@ fn up_files(
     stream: Option<Stream>,
     compaction: bool,
 ) -> Result<(Vec<PathBuf>, Vec<&'static str>)> {
+    if matches!(stream, Some(Stream::Arroyo | Stream::Both)) {
+        bail!("Arroyo 推迟到 v1.1，见 docs/reports/T10.md");
+    }
     let mut names = vec!["compose.yaml"];
     let mut profiles = Vec::new();
-    if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+    if matches!(stream, Some(Stream::Risingwave)) {
         names.push("compose.risingwave.yaml");
         profiles.push("risingwave");
-    }
-    if matches!(stream, Some(Stream::Arroyo | Stream::Both)) {
-        names.push("compose.arroyo.yaml");
-        profiles.push("arroyo");
     }
     if compaction {
         names.push("compose.compaction.yaml");
@@ -125,6 +125,7 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             let (files, profiles) = up_files(root, stream.clone(), compaction)?;
             check_docker()?;
             let started = Instant::now();
+            let mut step_timings: Vec<(&'static str, f64)> = Vec::new();
             let versions = VersionsLock::read(root)?;
             let added = ensure_env(&root.join("deploy/.env"), &versions)?;
             if !added.is_empty() {
@@ -133,14 +134,19 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             if !profiles.is_empty() {
                 // Start base storage/catalog first and run init so buckets (stream-state)
                 // and warehouse/namespace exist before stream or compaction profiles start.
+                let phase = Instant::now();
                 let mut base = compose(root, &files[..1], false);
                 base.args(["up", "-d", "--wait", "--wait-timeout"])
                     .arg(timeout.to_string());
                 execute(&mut base, "docker compose up")?;
+                step_timings.push(("base-compose", phase.elapsed().as_secs_f64()));
+
+                let phase = Instant::now();
                 ensure!(
                     run_init(root, timeout).await == ExitCode::SUCCESS,
                     "initialization failed"
                 );
+                step_timings.push(("init", phase.elapsed().as_secs_f64()));
             }
             let stream_profiles: Vec<&'static str> = profiles
                 .iter()
@@ -157,18 +163,24 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                 .collect();
 
             if profiles.is_empty() {
+                let phase = Instant::now();
                 let mut command = compose(root, &files, false);
                 command
                     .args(["up", "-d", "--wait", "--wait-timeout"])
                     .arg(timeout.to_string());
                 execute(&mut command, "docker compose up")?;
+                step_timings.push(("base-compose", phase.elapsed().as_secs_f64()));
+
+                let phase = Instant::now();
                 ensure!(
                     run_init(root, timeout).await == ExitCode::SUCCESS,
                     "initialization failed"
                 );
+                step_timings.push(("init", phase.elapsed().as_secs_f64()));
             } else if !stream_profiles.is_empty() {
+                let phase = Instant::now();
                 let mut command = compose(root, &stream_files, false);
-                if matches!(stream, Some(Stream::Risingwave | Stream::Both)) {
+                if matches!(stream, Some(Stream::Risingwave)) {
                     command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
                 }
                 for profile in &stream_profiles {
@@ -178,15 +190,19 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                     .args(["up", "-d", "--wait", "--wait-timeout"])
                     .arg(timeout.to_string());
                 execute(&mut command, "docker compose up")?;
+                step_timings.push(("stream-compose", phase.elapsed().as_secs_f64()));
             }
-            let rw_enabled = matches!(stream, Some(Stream::Risingwave | Stream::Both));
+            let rw_enabled = matches!(stream, Some(Stream::Risingwave));
             if rw_enabled {
+                let phase = Instant::now();
                 ensure!(
                     run_stream_risingwave(root, timeout).await == ExitCode::SUCCESS,
                     "RisingWave stream initialization failed"
                 );
+                step_timings.push(("stream-init", phase.elapsed().as_secs_f64()));
             }
             if compaction {
+                let phase = Instant::now();
                 // Confirm/disable RisingWave built-in Iceberg compaction before starting
                 // the external compactor daemon so the two never contend on the same table.
                 compaction::ensure_risingwave_compaction_disabled(rw_enabled).await?;
@@ -206,12 +222,40 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                     ])
                     .arg(timeout.to_string());
                 execute(&mut command, "docker compose up")?;
+                step_timings.push(("compaction-compose", phase.elapsed().as_secs_f64()));
             }
             if let Some(dataset) = seed {
+                let phase = Instant::now();
                 crate::seed::run(root, crate::seed::SeedArgs::for_dataset(dataset)).await?;
+                step_timings.push(("seed", phase.elapsed().as_secs_f64()));
             }
-            endpoints(&Config::from_project(root)?);
-            println!("Ready in {:.1}s", started.elapsed().as_secs_f64());
+            let mut config = Config::from_project(root)?;
+            config.health_timeout = Duration::from_secs(timeout);
+            let smoke_options = SmokeCheckOptions {
+                expected_lineitem_rows: seed.map(crate::seed::Dataset::expected_lineitem_rows),
+                stream_tables: if rw_enabled {
+                    vec!["orders_rw".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                max_snapshot_age: DEFAULT_MAX_SNAPSHOT_AGE,
+                compaction: if compaction {
+                    CompactionCheck::ComposeProject(root.to_path_buf())
+                } else {
+                    CompactionCheck::Disabled
+                },
+            };
+            if !smoke_options.is_empty() {
+                let phase = Instant::now();
+                let report = rdl_init::step_smoke_check(&config, &smoke_options)
+                    .await
+                    .context("冒烟检查未通过")?;
+                step_timings.push(("smoke-check", phase.elapsed().as_secs_f64()));
+                print_smoke_report(&config.namespace, &report);
+            }
+            print_step_timings(&step_timings);
+            endpoints(&config);
+            println!("就绪（Ready in {:.1}s）", started.elapsed().as_secs_f64());
         }
         Command::Compact {
             table,
@@ -273,6 +317,32 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
         _ => bail!("not implemented"),
     }
     Ok(())
+}
+
+fn print_smoke_report(namespace: &str, report: &SmokeCheckReport) {
+    let mut details = Vec::new();
+    if let Some(rows) = report.lineitem_rows {
+        details.push(format!("{namespace}.lineitem={rows} rows"));
+    }
+    for snap in &report.stream_snapshots {
+        details.push(format!("{} snapshot={}", snap.table, snap.snapshot_id));
+    }
+    if report.compaction_alive == Some(true) {
+        details.push("compactor=running".to_owned());
+    }
+    println!("✓ 冒烟检查：Verified（{}）", details.join(", "));
+}
+
+fn print_step_timings(timings: &[(&'static str, f64)]) {
+    if timings.is_empty() {
+        return;
+    }
+    let summary = timings
+        .iter()
+        .map(|(name, secs)| format!("{name}={secs:.1}s"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("• 阶段耗时：{summary}");
 }
 
 fn endpoints(config: &Config) {
