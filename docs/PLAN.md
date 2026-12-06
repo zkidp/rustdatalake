@@ -105,7 +105,7 @@ graph LR
 | T15 | 第 1 次试跑完成，G3 未通过（1 条 J 栈解析 FAIL、22 组离散度超标），待 T19 后复跑 |  | [T15](reports/T15.md) |
 | T16 | 未开始 |  |  |
 | T17 | 未开始 |  |  |
-| T19 | 未开始 |  |  |
+| T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
 ## 目标仓库结构
