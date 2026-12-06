@@ -186,7 +186,7 @@ async fn is_cluster_ready(client: &Client) -> bool {
     match client
         .query_one(
             "SELECT count(*) FROM rw_catalog.rw_worker_nodes \
-             WHERE type = 'COMPUTE_NODE' AND state = 'RUNNING'",
+             WHERE type = 'WORKER_TYPE_COMPUTE_NODE' AND state = 'RUNNING'",
             &[],
         )
         .await
