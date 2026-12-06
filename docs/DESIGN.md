@@ -6,7 +6,7 @@
 
 1. 在一台 16 GB 内存的机器上，执行 `rdl up` 后 5 分钟内能用 SQL 查到示例 Iceberg 表（暂定指标）。
 2. 数据路径上的服务不含 JVM（Postgres 除外，它只存元数据）；项目自身代码全部用 Rust。
-3. 流引擎同时支持 RisingWave 和 Arroyo，两者写入的 Iceberg 表都能被 DataFusion 读到。
+3. 流引擎同时支持 RisingWave 和 Arroyo，两者写入的 Iceberg 表都能被 DataFusion 读到。**v1 只包含 RisingWave**：Arroyo v0.16.0 的 Iceberg sink 无法使用 Lakekeeper 下发的 STS 临时凭据（缺少 `s3.session-token` 映射），实测写不进去，按 T10 停止规则推迟到 v1.1，详见 `docs/reports/T10.md`。
 4. 小文件合并单独接入 iceberg-compaction，不依赖任何流引擎。
 5. 基准先在本机跑通，再在 AWS 上正式测试并发布结果（预算 20 美元）。
 
@@ -35,7 +35,7 @@
 | Postgres 16 | Lakekeeper 与 RisingWave meta 的元数据库 | 5432 | 常驻 |
 | Lakekeeper | Iceberg REST Catalog | 8181 | 常驻 |
 | RisingWave | 流处理 → Iceberg | 4566 | `risingwave` |
-| Arroyo | 流处理 → Iceberg | T02 确认 | `arroyo` |
+| Arroyo（v1.1） | 流处理 → Iceberg | 5115 | `arroyo` |
 | iceberg-compaction | 小文件合并 | 无 | `compaction` |
 | rdl-sql | DataFusion + iceberg-rust 的 SQL 终端 | 无（内嵌在 CLI） | — |
 

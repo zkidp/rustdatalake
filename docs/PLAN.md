@@ -15,9 +15,9 @@
 |  | T07 加载器与 `seed tpch-sf1` | T04 | 代理 | `rdl-loader` crate |
 |  | T08 TPC-H 正确性套件 | T06、T07 | 代理 | 22 条查询加参考答案比对 |
 | **M3 流写入** | T09 RisingWave profile | T05 | 代理 | profile `risingwave`、`demo.orders_rw` |
-|  | T10 Arroyo profile | T05 | 代理 | profile `arroyo`、`demo.orders_arroyo` |
+|  | T10 Arroyo profile（推迟到 v1.1） | T05 | 代理 | profile `arroyo`、`demo.orders_arroyo` |
 | **M4 合并与端到端** | T11 iceberg-compaction | T09 或 T10 | 代理 | profile `compaction`、`rdl compact` |
-|  | T12 端到端与 CI | T08、T09、T10、T11 | 代理 | `rdl up` 全流程、CI 冒烟测试、README |
+|  | T12 端到端与 CI | T08、T09、T11 | 代理 | `rdl up` 全流程、CI 冒烟测试、README |
 | **M5 基准（本机）** | T13 基线栈 J 和 M | T02、T07 | 代理 | `bench/stacks/` |
 |  | T14 基准框架 | T08、T13 | 代理 | `rdl-bench` crate、`rdl bench` |
 |  | T18 DataFusion 读 Iceberg 偏慢的调查 | T08 | 代理调查，修复需开发者批准 | `docs/reports/T18.md`、定位结论与修复 |
@@ -42,7 +42,6 @@ graph LR
   T10 -.或.-> T11
   T08 --> T12
   T09 --> T12
-  T10 --> T12
   T11 --> T12
   T02 --> T13
   T07 --> T13
@@ -95,8 +94,8 @@ graph LR
 | T06 | 已合并 | [#5](https://github.com/zkidp/rustdatalake/pull/5) | [T06](reports/T06.md) |
 | T07 | 已合并 | [#6](https://github.com/zkidp/rustdatalake/pull/6) | [T07](reports/T07.md) |
 | T08 | 已合并（G1 通过，22/22 MATCH） | [#8](https://github.com/zkidp/rustdatalake/pull/8) | [T08](reports/T08.md) |
-| T09 | 未开始 |  |  |
-| T10 | 未开始 |  |  |
+| T09 | 已合并 | [#12](https://github.com/zkidp/rustdatalake/pull/12) | [T09](reports/T09.md) |
+| T10 | 推迟到 v1.1（停止规则：Arroyo sink 不支持 STS 临时凭据） | [#11](https://github.com/zkidp/rustdatalake/pull/11) | [T10](reports/T10.md) |
 | T11 | 未开始 |  |  |
 | T12 | 未开始 |  |  |
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
@@ -104,7 +103,7 @@ graph LR
 | T15 | 未开始 |  |  |
 | T16 | 未开始 |  |  |
 | T17 | 未开始 |  |  |
-| T18 | 未开始 |  |  |
+| T18 | 调查完成，修复进行中（已批准 F1、F2、F3） | [#10](https://github.com/zkidp/rustdatalake/pull/10) |  |
 
 ## 目标仓库结构
 
