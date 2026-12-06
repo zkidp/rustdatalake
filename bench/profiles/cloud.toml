@@ -1,4 +1,4 @@
-# Cloud benchmark profile (AWS m7i.2xlarge: 8 vCPU, 32 GB RAM host -> 8 vCPU / 28 GiB stack budget).
+# Cloud benchmark profile (Google Cloud c3-standard-8: 8 vCPU, 32 GB RAM host -> 8 vCPU / 28 GiB stack budget).
 # All three stacks (R, M, J) share identical total CPU and memory budgets, split symmetrically
 # across object storage, catalog, metadata DB, and query engine.
 

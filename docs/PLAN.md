@@ -23,7 +23,7 @@
 |  | T18 DataFusion 读 Iceberg 偏慢的调查 | T08 | 代理调查，修复需开发者批准 | `docs/reports/T18.md`、定位结论与修复 |
 |  | T19 J 栈 spark-sql 输出解析修复 | T14 | 代理 | `spark.rs` 分帧、FAIL 时保存原始输出 |
 |  | T15 本机阶段试跑 | T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
-| **M6 基准（云上）与发布** | T16 AWS 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/aws/` |
+| **M6 基准（云上）与发布** | T16 Google Cloud 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/gcp/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
 
 ## 依赖与并行
@@ -73,7 +73,7 @@ graph LR
 | G1 | T08 完成后 | SF1 上 22 条查询全部与参考答案一致 | 列出失败的查询，评估是否需要向上游提 issue；不改写查询 |
 | G2 | T12 完成后 | CI 在干净的 runner 上通过，`rdl up` 到"就绪"不超过 5 分钟 | 定位最慢的步骤，单独开任务处理 |
 | G3 | T15 完成后 | 本机阶段三套栈全部跑完，没有 FAIL 和 MISMATCH | 不开云实例，先修问题 |
-| G4 | T16 执行中 | AWS 累计费用低于 20 美元 | 立即终止实例，汇报 |
+| G4 | T16 执行中 | Google Cloud 累计费用（不扣除赠金）低于 20 美元 | 立即运行 `cleanup.sh` 删除资源，汇报 |
 
 ## 派发方式
 
@@ -128,7 +128,7 @@ rustdatalake/
 │   ├── compose.risingwave.yaml
 │   ├── compose.arroyo.yaml
 │   ├── compose.compaction.yaml
-│   └── aws/                  # 云上基准脚本（T16）
+│   └── gcp/                  # 云上基准脚本（T16）
 ├── bench/
 │   ├── stacks/{j,m}/         # 基线栈
 │   └── queries/tpch/         # 22 条查询与参考答案

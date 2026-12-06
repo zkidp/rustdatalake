@@ -8,7 +8,7 @@
 2. 数据路径上的服务不含 JVM（Postgres 除外，它只存元数据）；项目自身代码全部用 Rust。
 3. 流引擎同时支持 RisingWave 和 Arroyo，两者写入的 Iceberg 表都能被 DataFusion 读到。**v1 只包含 RisingWave**：Arroyo v0.16.0 的 Iceberg sink 无法使用 Lakekeeper 下发的 STS 临时凭据（缺少 `s3.session-token` 映射），实测写不进去，按 T10 停止规则推迟到 v1.1，详见 `docs/reports/T10.md`。
 4. 小文件合并单独接入 iceberg-compaction，不依赖任何流引擎。
-5. 基准先在本机跑通，再在 AWS 上正式测试并发布结果（预算 20 美元）。
+5. 基准先在本机跑通，再在 Google Cloud 上正式测试并发布结果（预算 20 美元）。
 
 **非目标：** 高可用、多租户、Kerberos、Hadoop API 兼容；v1 不做 Helm/K8s。
 
@@ -96,5 +96,5 @@
 **阶段**
 
 - 本机阶段：只跑 SF1，结果仅内部使用。
-- 云上阶段：等本机阶段全部成功后才开始。使用 AWS us-east-1 的 m7i.2xlarge（按需实例，不用 Spot），跑 SF1 和 SF10。每次新开实例，记录机器规格，跑完立即释放。AWS Budgets 在 15 美元时告警，20 美元为上限。
+- 云上阶段：等本机阶段全部成功后才开始。使用 Google Cloud us-central1 的 c3-standard-8（8 vCPU、32 GB，按需实例，不用 Spot），跑 SF1 和 SF10。每次新开虚拟机，记录机器规格，跑完立即删除。预算在 15 美元时提醒，20 美元为上限（按不扣除赠金的实际消耗计）。原计划用 AWS m7i.2xlarge，2026-12-07 因开发者有 Google Cloud 赠金改用规格相同的 c3-standard-8；基准不依赖云厂商的托管服务，换云不影响可比性。
 - 只发布云上阶段结果：原始 CSV、镜像 digest、全部配置，以及复现命令 `rdl bench all --profile cloud`。

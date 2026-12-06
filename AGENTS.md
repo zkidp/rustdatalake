@@ -29,7 +29,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 依赖版本以 `versions.lock`（T02 产出）为准；新增依赖要在报告里说明理由。
 - 每次提交前：`cargo fmt --all`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
 - 需要 Docker 的集成测试放在 `crates/rdl-cli/tests/`（如 `it_compose.rs`）下，需要的其他 crate 作为 `rdl-cli` 的 dev-dependencies 引入；根目录是虚拟 workspace，不要在根目录建 `tests/`，也不要用 `[[test]]` 指向包目录外的路径。测试都要标 `#[ignore]`，用 `cargo test -- --ignored` 运行；CI 中单独一个 job 跑。
-- 项目自身代码全部用 Rust。不要新增 Python / Node / Go 脚本；compose 和 YAML 配置除外。shell 脚本只允许出现在 `deploy/aws/`（云上基准的开机脚本）。
+- 项目自身代码全部用 Rust。不要新增 Python / Node / Go 脚本；compose 和 YAML 配置除外。shell 脚本只允许出现在 `deploy/gcp/`（云上基准的开机脚本）。
 
 ## 开发环境
 
