@@ -455,7 +455,6 @@ pub(crate) fn run_compact(
     validate_table_ident(table)?;
     validate_target_file_size(target_file_size)?;
 
-    let base_compose = root.join("deploy/compose.yaml");
     let compaction_compose = root.join("deploy/compose.compaction.yaml");
     ensure!(
         compaction_compose.is_file(),
@@ -465,30 +464,40 @@ pub(crate) fn run_compact(
     let versions = VersionsLock::read(root)?;
     let _ = ensure_env(&root.join("deploy/.env"), &versions)?;
 
+    let compose_files: Vec<_> = [
+        "compose.yaml",
+        "compose.risingwave.yaml",
+        "compose.arroyo.yaml",
+        "compose.compaction.yaml",
+    ]
+    .into_iter()
+    .map(|name| root.join("deploy").join(name))
+    .filter(|path| path.is_file())
+    .collect();
+
     let mut command = Process::new("docker");
     command
         .current_dir(root)
         .args(["compose", "--project-directory"])
         .arg(root)
         .arg("--env-file")
-        .arg(root.join("deploy/.env"))
-        .arg("-f")
-        .arg(&base_compose)
-        .arg("-f")
-        .arg(&compaction_compose)
-        .args([
-            "--profile",
-            "compaction",
-            "run",
-            "--rm",
-            "--no-deps",
-            "compactor",
-            "run-once",
-            "--table",
-            table.trim(),
-            "--target-file-size",
-            target_file_size.trim(),
-        ]);
+        .arg(root.join("deploy/.env"));
+    for file in &compose_files {
+        command.arg("-f").arg(file);
+    }
+    command.args([
+        "--profile",
+        "compaction",
+        "run",
+        "--rm",
+        "--no-deps",
+        "compactor",
+        "run-once",
+        "--table",
+        table.trim(),
+        "--target-file-size",
+        target_file_size.trim(),
+    ]);
     if let Some(min_files) = min_files {
         command.args(["--min-files", &min_files.to_string()]);
     }

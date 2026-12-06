@@ -62,6 +62,7 @@ fn compactor_isolation_and_compose_match_requirements() -> Result<()> {
     for expected in [
         "profiles: [compaction]",
         "build:",
+        "RDL_S3_ENDPOINT: ${RDL_S3_ENDPOINT:-http://rustfs:9000}",
         "RDL_COMPACTION_TARGET_FILE_SIZE: ${RDL_COMPACTION_TARGET_FILE_SIZE:-128MB}",
         "RDL_COMPACTION_MIN_FILES: ${RDL_COMPACTION_MIN_FILES:-20}",
         "RDL_COMPACTION_INTERVAL_SECS: ${RDL_COMPACTION_INTERVAL_SECS:-600}",
