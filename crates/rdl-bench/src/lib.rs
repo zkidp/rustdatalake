@@ -7,6 +7,7 @@ pub mod compare;
 pub mod manifest;
 pub mod plan;
 pub mod profile;
+pub mod report;
 pub mod runner;
 pub mod sampler;
 pub mod spark;
@@ -26,6 +27,11 @@ pub use manifest::{
 };
 pub use plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection, StackTarget};
 pub use profile::{BenchProfile, ResourceLimits, ServiceLimit};
+pub use report::{
+    ComparisonReport, DEVIATION_THRESHOLD_PCT, GeneratedReport, LoadedRun, QueryComparisonRow,
+    ReportOptions, WarmRoundComparisonRow, compare_runs, format_comparison_markdown,
+    generate_report, load_run,
+};
 pub use runner::{BenchOptions, BenchOutcome, PreparedBench, prepare_bench, run_prepared_bench};
 pub use sampler::{
     ContainerTarget, DockerStatsSample, PhaseSamplingHandle, ResourceSample, ResourceSampler,
@@ -106,6 +112,8 @@ pub enum BenchError {
     Json(String),
     #[error("Spark session error: {0}")]
     Spark(String),
+    #[error("report generation error: {0}")]
+    Report(String),
     #[error("lakehouse initialization error: {0}")]
     Init(#[from] rdl_init::InitError),
     #[error("SQL execution error: {0}")]

@@ -12,6 +12,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 csv = "1.4.0"
 getrandom = "0.3.4"
 hex = "0.4.3"
+plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "all_elements", "all_series"] }
 rand = { version = "0.9.5", default-features = false, features = ["std", "std_rng"] }
 rand_chacha = "0.9.0"
 rdl-common = { path = "../rdl-common" }
