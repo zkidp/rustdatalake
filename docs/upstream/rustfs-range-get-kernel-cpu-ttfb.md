@@ -97,6 +97,17 @@ For `4 KiB` and `64 KiB`, RustFS total CPU per request (`2.05–2.31 ms/req`) is
 
 Disabling `mmap_copy` removes ~17% of kernel CPU on the 8-query mix (confirming `mmap`/`munmap` overhead is a real contributor), yet kernel CPU still remains **2.33x** MinIO's and `4 MiB` reads regress `+29.5%`. Bitrot verification accounts for only `~384 ms` of user CPU and leaves kernel CPU unchanged.
 
+#### 5. Full TPC-H (22 queries) on a cloud VM: the gap grows with data volume
+
+Same two stacks (identical query engine, catalog and Parquet files; only the object store differs), run on a Google Cloud `c3-standard-8` VM (8 vCPU, 32 GiB, `pd-balanced` disk). The object store container is limited to `1.25 CPU / 4 GiB` in both stacks. 1 cold round + 5 warm rounds per scale factor; all 132 query results per stack match the reference answers.
+
+| Scale factor | RustFS warm-round median (s) | MinIO warm-round median (s) | RustFS / MinIO | Whole-stack CPU seconds, RustFS / MinIO |
+| ---: | ---: | ---: | ---: | ---: |
+| SF1 | 6.06 | 4.59 | **1.32x** | 131.5 / 116.7 (+13%) |
+| SF10 | 68.65 | 50.23 | **1.37x** | 1466.8 / 1298.9 (+13%) |
+
+Warm rounds are very stable (SF1 RustFS: 6.05–6.12 s across 5 rounds), so the gap is not noise. On the 4-core N100 host above, the same 8-query comparison showed 1.17x–1.43x depending on the CPU limit; on the cloud VM the gap is 1.32x at SF1 and widens to 1.37x at SF10, where more bytes are served through the range-GET path.
+
 ### Suspected Root Cause (Pinned Source Links)
 
 1. **Full-range materialization + per-request `mmap`/`munmap` (`MmapCopy` default):**
