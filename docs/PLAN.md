@@ -1,6 +1,6 @@
 # rustdatalake 开发规划
 
-整个开发拆成 6 个里程碑、19 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+整个开发拆成 6 个里程碑、22 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
 
 ## 里程碑与任务
 
@@ -27,6 +27,7 @@
 |  | T15 本机阶段试跑 | T14、T18 | **开发者本人**，代理协助分析 | `results/local/`、闸门结论 |
 | **M6 基准（云上）与发布** | T16 Google Cloud 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/gcp/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
+|  | T22 镜像体积口径修复 | 无 | 代理 | 与存储后端无关的镜像体积、离线补算 |
 
 ## 依赖与并行
 
@@ -107,8 +108,9 @@ graph LR
 | T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标的解释已接受，放行 T16） |  | [T15](reports/T15.md) |
 | T16 | 进行中：手动彩排已跑完（结果在本地 `results/cloud/gcp-manual-20261206/`，未入库），脚本尚未提交 | `task/T16-gcp-run-scripts` |  |
 | T17 | 第 1 阶段已合并（`rdl bench report` 与 `--compare`）；第 2 阶段等云上结果 | [#18](https://github.com/zkidp/rustdatalake/pull/18) |  |
-| T21 | 已合并（7 项定论：3 项新 issue 草稿就绪〔#3 #4 #5〕、2 项评论〔#6 #7〕、2 项上游已修复未发布〔#1 #2〕；待开发者提交） | [#19](https://github.com/zkidp/rustdatalake/pull/19) | [T21](reports/T21.md) |
+| T21 | 已合并（3 个新 issue 已提交：iceberg-rust#3847、rustfs#10059、arroyo#1244；#3784、#166 下已发支持评论） | [#19](https://github.com/zkidp/rustdatalake/pull/19) | [T21](reports/T21.md) |
 | T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
+| T22 | 未开始（镜像体积口径修复，T17 发布前必须完成） | `task/T22-image-size-metric` |  |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
