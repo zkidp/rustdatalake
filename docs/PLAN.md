@@ -106,7 +106,7 @@ graph LR
 | T13 | 已合并 | [#7](https://github.com/zkidp/rustdatalake/pull/7) | [T13](reports/T13.md) |
 | T14 | 已合并 | [#13](https://github.com/zkidp/rustdatalake/pull/13) | [T14](reports/T14.md) |
 | T15 | 完成（第 2 次复跑 4 组全部 132/132 MATCH，G3 通过；离散度超标的解释已接受，放行 T16） |  | [T15](reports/T15.md) |
-| T16 | 进行中：主运行（手动机器）与复跑（us-central1-b）均已跑完，复跑热轮中位数偏差全部在 15% 以内；脚本和报告尚未提交 | `task/T16-gcp-run-scripts` |  |
+| T16 | 已合并（#21）：`deploy/gcp/` 四个脚本仅经 `--dry-run` 验证；两轮云上运行（主运行为手动机器 `us-west1-b`，复跑 `us-central1-b`）热轮中位数偏差全部在 15% 以内，估算毛费用低于 2 美元 | `task/T16-gcp-run-scripts` | 自动建删路径尚未实跑 |
 | T17 | 第 1 阶段已合并（`rdl bench report` 与 `--compare`）；第 2 阶段等云上结果 | [#18](https://github.com/zkidp/rustdatalake/pull/18) |  |
 | T21 | 已合并（3 个新 issue 已提交：iceberg-rust#3847、rustfs#10059、arroyo#1244；#3784、#166 下已发支持评论） | [#19](https://github.com/zkidp/rustdatalake/pull/19) | [T21](reports/T21.md) |
 | T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
