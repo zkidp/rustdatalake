@@ -54,3 +54,39 @@ T16 的云上运行要等开发者执行，所以本卡分两个阶段：
 
 - 复现性：主报告和复跑的中位数偏差不超过 15%。超出的指标要在 README 中标注出来，不能删掉。
 - 由开发者审阅 README 后再决定是否公开，代理不得自行发布或推送到公开渠道。
+
+## 第 2 阶段派发说明（2026-12-07 补充）
+
+### 数据位置
+
+云上两轮结果都在开发者本机主检出目录（未入库，`results/` 被忽略）：
+
+| 角色 | 目录 | 机器 | 备注 |
+| --- | --- | --- | --- |
+| 主运行 | `C:\Users\zip\Desktop\rustdatalake\results\cloud\gcp-manual-20261206\` | 手动开的 `c3-standard-8`，`us-west1-b`，Ubuntu 26.04，Docker 29.10.1 | 没有 `run-info.json`，机器信息取自 `manifest.json`；2026-12-06 20:38–22:50 UTC |
+| 复跑 | `C:\Users\zip\Desktop\rustdatalake\results\cloud\20261207t000351z-repeat\` | `c3-standard-8`，`us-central1-b`，Ubuntu 26.04，Docker 29.10.1 | 有 `run-info.json`、`vm-meta.env`、`bench.log`；2026-12-07 00:03–02:16 UTC |
+
+两轮都是 commit `87c04d5`、`--profile cloud`。把两个目录复制到自己的工作树的 `results/cloud/` 下，目录名保持不变。只读取原目录，不要修改或删除。
+
+### 步骤
+
+1. **先补算镜像体积。** 用 T22 的 `rdl bench backfill-image-sizes` 分别处理两个副本目录。补算后 `summary.csv` 为新口径，`summary.orig.csv` 为原始读数，两个文件都提交。预期结果：R 417,482,438 B、M 342,252,987 B、J 1,683,513,198 B（两轮相同）。
+2. 用主运行生成 `results/README.md` 和图表：`rdl bench report results/cloud/gcp-manual-20261206 --compare results/cloud/20261207t000351z-repeat`。
+3. 用 `git add -f` 提交两个结果目录（含 `raw/` 中 J 栈失败查询的原始输出）、图表和 `results/README.md`。
+
+### README 必须写明的事实
+
+- **复现性：** 7 组热轮中位数偏差都在 15% 以内（最大为 M 栈 SF1 的 +8.2%）。单条查询中位数有 8 项超过 15%（5 项 j/default，3 项 M 栈 SF1 的百毫秒级短查询），逐项列出，不能删。
+- **两轮机器不完全相同：** 地区不同（`us-west1-b` 对 `us-central1-b`），主运行是手动开的机器而不是 T16 脚本创建的。
+- **j/default SF10 内存溢出：** 主运行 14 次 FAIL、复跑 20 次 FAIL，全部是 Spark 默认 1 GB 驱动内存不够（Java heap space / UNABLE_TO_ACQUIRE_MEMORY），失败的查询每次不同。按设计如实报告，不重试、不改配置；j/tuned 两轮都是 132/132 MATCH。
+- **R 栈比 M 栈慢：** SF1 1.22–1.32 倍、SF10 1.37–1.38 倍。原因见 `docs/reports/T20.md`，并链接已提交的上游 issue [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)。
+- **镜像体积口径**（见 `docs/reports/T22.md`）：
+  - 镜像为压缩下载体积（`linux/amd64`，栈内共享层去重）；
+  - R、M 的总量另加 `rdl` release 二进制，这部分是**未压缩**大小，对 R、M 偏保守；
+  - J 栈的两个本地构建镜像按“固定基础镜像 + 3 个固定 JAR”计算，不含 Dockerfile 中其他步骤产生的层。
+- 主运行的结论数字（以 README 生成结果为准，先核对）：R 比 j/tuned 快 4.8 倍（SF1）和 2.8 倍（SF10）；SF10 的整栈 CPU 秒 R 1467、j/tuned 6224；SF10 峰值内存三者接近（约 13.7–14.1 GiB）。
+
+### 停止规则（补充）
+
+- `--compare` 的结果与上面列出的复现性数字不一致：停止并汇报，不要调整阈值或剔除数据。
+- 单个结果目录超过 50 MB：停止并询问是否改用 GitHub Release 附件。
