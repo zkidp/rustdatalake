@@ -112,7 +112,7 @@ graph LR
 | T21 | 已合并（3 个新 issue 已提交：iceberg-rust#3847、rustfs#10059、arroyo#1244；#3784、#166 下已发支持评论） | [#19](https://github.com/zkidp/rustdatalake/pull/19) | [T21](reports/T21.md) |
 | T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
 | T22 | 已合并（根因是 Docker 29.8.0 改了 containerd 存储下 `.Size` 的含义；主指标改为压缩下载体积：R 398 / M 326 / J 1606 MiB；新增 `rdl bench backfill-image-sizes`） | [#20](https://github.com/zkidp/rustdatalake/pull/20) | [T22](reports/T22.md) |
-| T23 | 待派发：验证 RustFS `purge_delay=0`（rustfs/rustfs#9211）是范围读内核态 CPU 偏高的主因 | `task/T23-rustfs-purge-delay` |  |
+| T23 | 已合并：推测成立。设 `MIMALLOC_PURGE_DELAY=100–1000` 后 RustFS 内核态 CPU 降约 64%、缺页降 98% 以上，总 CPU 略低于 MinIO；首字节延迟仍差 1.46 ms，空闲回收未验证。#10059 跟进评论草稿待开发者发布 | `task/T23-rustfs-purge-delay` | #23 `80fda7d` |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
