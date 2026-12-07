@@ -125,3 +125,45 @@ Warm rounds are very stable (SF1 RustFS: 6.05–6.12 s across 5 rounds), so the 
 
 1. Reuse a bounded pool of read/stream buffers (e.g., `1–4 MiB` reusable chunks) for local range-GETs so warm analytical reads do not trigger per-request `mmap`/`munmap` and kernel zero-page faults.
 2. For single-disk (`EC:0` / non-parity) local range-GETs, stream verified 1 MiB bitrot blocks directly from `pread` into the HTTP response body without materializing the full range via `MmapCopy` or bouncing through an extra `tokio::io::duplex` copy, reducing both TTFB and `system_usec`.
+
+---
+
+## 跟进评论草稿（#10059）
+
+> 供开发者审阅后自行发布至 [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)（代理未发布）。
+
+````markdown
+Follow-up A/B confirms that `mi_option_purge_delay = 0` (introduced in #9211) is the primary root cause of the 2.4x–3.25x kernel CPU gap above.
+
+Tested on the same `rustfs/rustfs:1.0.7` image (`sha256:69bd3c4d...`), 4-core Intel N100, Ubuntu 22.04, cgroup v2, 100% page-cache hits (`io.stat rbytes = 0`), fresh container per cell (8 TPC-H SF1 queries = 736 range-GETs + `4 MiB × 30` single-stream range-GETs):
+
+| Config (CPU limit) | 8q Warm Sum | Obj CPU (User / Sys) | GET TTFB p50 | 8q Warm1 `minflt` (/range) | `4 MiB × 30` Wall / Sys | `4 MiB` `minflt` (/req) | `anon` Warm / Idle+60s |
+| --- | ---: | --- | ---: | --- | --- | --- | --- |
+| Default `purge_delay=0` (0.75) | 7,975 ms | 5,592 (2,278 / **3,304**) | 8.11 ms | 905,321 (1,230) | 730 / **399 ms** | 140,009 (**4,667**) | 27.0 / 24.8 MiB |
+| `MIMALLOC_PURGE_DELAY=10` (0.75) | 5,441 ms | 3,219 (2,111 / **1,187**) | 4.80 ms | 17,796 (24.2) | 492 / 137 ms | 3,842 (128) | 49.9 / **27.8 MiB** |
+| `MIMALLOC_PURGE_DELAY=100` (0.75) | 5,689 ms | 3,435 (2,287 / **1,192**) | 4.82 ms | 19,147 (26.0) | 324 / **99 ms** | 3,697 (123) | 51.8 / 52.3 MiB |
+| `MIMALLOC_PURGE_DELAY=1000` (0.75) | **5,433 ms** | 3,235 (2,059 / **1,207**) | 4.67 ms | 6,701 (9.1) | **311** / 139 ms | 1,997 (67) | **47.0 / 45.5 MiB** |
+| `MIMALLOC_PURGE_DELAY=-1` (0.75) | 5,380 ms | 3,264 (2,054 / **1,191**) | 4.66 ms | 2 (0.0) | 330 / **94 ms** | 1 (0.0) | 98.5 / 96.0 MiB |
+| `MIMALLOC_PURGE_DELAY=-1` + `direct_read_copy` (0.75) | 5,543 ms | 3,373 (2,262 / 1,233) | 4.73 ms | 441 (0.6) | 312 / 105 ms | 964 (32) | 69.5 / 69.5 MiB |
+| MinIO baseline (0.75) | 6,259 ms | 4,216 (2,981 / 1,250) | 2.98 ms | 7,029 (9.6) | 639 / 221 ms | 0 (0.0) | 267.3 / 267.3 MiB |
+| Default `purge_delay=0` (2.00, 0 throttle) | 5,044 ms | 4,449 (1,875 / **2,645**) | 5.78 ms | 911,783 (1,239) | 464 / **322 ms** | 145,034 (**4,835**) | 29.6 / 27.7 MiB |
+| `MIMALLOC_PURGE_DELAY=-1` (2.00, 0 throttle) | **4,503 ms** | **3,217** (2,016 / **1,153**) | 4.12 ms | 236 (0.3) | **270 / 114 ms** | 0 (0.0) | 116.6 / 116.6 MiB |
+| MinIO baseline (2.00, 0 throttle) | 4,320 ms | 3,289 (2,115 / 1,119) | 2.66 ms | 3,476 (4.7) | 238 / 138 ms | 1 (0.0) | 253.4 / 253.4 MiB |
+
+Key takeaways:
+1. With `purge_delay=0`, each `4 MiB` range-GET triggers ~4,667–4,835 minor page faults (~18.2–18.9 MiB of freshly zeroed pages across read/bitrot/`tokio::io::duplex` buffers). Setting `MIMALLOC_PURGE_DELAY` to `100`–`1000` ms eliminates 98%–99% of `minflt` and 56%–65% of kernel CPU, bringing RustFS total CPU slightly *below* MinIO at both 0.75 and 2.00 CPU while adding only `+20–25 MiB` `anon` RSS (~5x lower than MinIO's 253–267 MiB).
+2. With `purge_delay=-1`, `mmap_copy` vs `direct_read_copy` performs identically (within ~1.5% noise). The remaining `+1.46 ms` TTFB gap at 2.00 CPU (4.12 vs 2.66 ms; Total p50 is already 5.02 vs 4.71 ms) comes from full-range materialization + `tokio::io::duplex` buffering before emitting the first HTTP byte.
+3. Suggestion: change the default in `rustfs/src/main.rs` from `0` to a small non-zero delay (e.g., `100` ms, relying on `allocator_reclaim` for idle return) as an immediate fix, and later pool/stream GET buffers via `BytesPool` to remove the ~4.5x per-request allocation amplification and remaining TTFB gap.
+
+Minimal repro (single-disk `rustfs/rustfs:1.0.7`, `4 MiB` range-GETs):
+```sh
+# Run twice: once without MIMALLOC_PURGE_DELAY, once with -e MIMALLOC_PURGE_DELAY=1000
+docker run -d --name rfs --cpus 2.0 --memory 2g -p 127.0.0.1:9000:9000 \
+  -e RUSTFS_ACCESS_KEY=test -e RUSTFS_SECRET_KEY=test1234 \
+  rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c /data
+# Upload a ~128 MiB object, warm it once, then issue 30x 4 MiB keep-alive Range-GETs while reading:
+PID=$(docker inspect --format '{{.State.Pid}}' rfs)
+awk '{print "minflt="$10}' /proc/$PID/stat
+grep system_usec /sys/fs/cgroup/system.slice/docker-$(docker inspect --format '{{.Id}}' rfs).scope/cpu.stat
+```
+````
