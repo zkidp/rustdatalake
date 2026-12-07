@@ -298,5 +298,9 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(
+            Cli::try_parse_from(["rdl", "bench", "backfill-image-sizes", "results/local/run2",])
+                .is_ok()
+        );
     }
 }

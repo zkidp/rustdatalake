@@ -22,8 +22,13 @@ pub use compare::{
     compare_results_with_tolerance,
 };
 pub use manifest::{
-    DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, MachineInfo,
-    Manifest, RawOutputRecord, SeedingExecutionInfo, StackJTimingInfo,
+    ArtifactSizeRecord, BackfillOutcome, DataFusionObservation, DataFusionRuntimeInfo,
+    DiagnosticEvent, ImageManifestBlobs, ImageRecord, MachineInfo, Manifest, ParsedImageRef,
+    RawOutputRecord, SeedingExecutionInfo, StackImageSpec, StackJTimingInfo, backfill_image_sizes,
+    deduplicated_compressed_bytes, fetch_artifact_content_length, fetch_image_compressed_blobs,
+    fetch_image_compressed_size, inspect_images_compressed, parse_image_manifest_blobs,
+    parse_image_reference, resolve_stack_image_specs, rewrite_summary_csv_image_sizes,
+    select_linux_amd64_manifest,
 };
 pub use plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection, StackTarget};
 pub use profile::{BenchProfile, ResourceLimits, ServiceLimit};
