@@ -46,6 +46,12 @@ const BASELINE_CPUS: f64 = 0.75;
 const TARGET_PARTITIONS: usize = 2;
 const IDLE_PROBE_SECS: u64 = 10;
 const AB_POST_WARM_IDLE_SECS: u64 = 60;
+const T24_IDLE_DURATION_SECS: u64 = 180;
+const T24_IDLE_SAMPLE_INTERVAL_SECS: u64 = 10;
+const T24_RECLAIM_TOLERANCE_BYTES: u64 = 5 * 1024 * 1024;
+const T24_STAGE_SUMMARY_PATH: &str = "/var/log/rustfs/get-stage-summary.log";
+const T24_STAGE_SUMMARY_TMPFS: &str = "/var/log/rustfs:uid=10001,gid=10001,mode=0755";
+const T24_STAGE_FLUSH_WAIT_SECS: u64 = 7;
 
 const OVERRIDDEN_ENV_KEYS: [&str; 17] = [
     "RDL_ENV_FILE",
@@ -744,6 +750,144 @@ const T23_AB_CELLS: [AbCellSpec; 12] = [
     },
 ];
 
+// T24 Step 2: Idle memory timeline matrix (7 primary cells + 2 noise-estimate repeats, SF1 @ 0.75 CPU).
+const T24_IDLE_CELLS: [AbCellSpec; 9] = [
+    AbCellSpec {
+        name: "R_purge_0",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_purge_10",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "10")],
+    },
+    AbCellSpec {
+        name: "R_purge_100",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "100")],
+    },
+    AbCellSpec {
+        name: "R_purge_1000",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "1000")],
+    },
+    AbCellSpec {
+        name: "R_purge_1000_noreclaim",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("MIMALLOC_PURGE_DELAY", "1000"),
+            ("RUSTFS_ALLOCATOR_RECLAIM_ENABLED", "false"),
+        ],
+    },
+    AbCellSpec {
+        name: "R_purge_0_noreclaim",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_ALLOCATOR_RECLAIM_ENABLED", "false")],
+    },
+    AbCellSpec {
+        name: "M_baseline",
+        kind: StackKind::M,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_purge_100_rep2",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "100")],
+    },
+    AbCellSpec {
+        name: "R_purge_1000_rep2",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "1000")],
+    },
+];
+
+// T24 Step 3: 4 MiB x 30 single-stream range-GET fault & stage-summary attribution cells.
+const T24_STAGE_CELLS: [AbCellSpec; 3] = [
+    AbCellSpec {
+        name: "R_stage_mmap_copy",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_ENABLED", "true"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_SAMPLE_RATE", "1"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_INTERVAL_SECS", "5"),
+        ],
+    },
+    AbCellSpec {
+        name: "R_stage_direct_read_copy",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("RUSTFS_OBJECT_MMAP_READ_METHOD", "direct_read_copy"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_ENABLED", "true"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_SAMPLE_RATE", "1"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_INTERVAL_SECS", "5"),
+        ],
+    },
+    AbCellSpec {
+        name: "R_stage_purge_never",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("MIMALLOC_PURGE_DELAY", "-1"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_ENABLED", "true"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_SAMPLE_RATE", "1"),
+            ("RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_INTERVAL_SECS", "5"),
+        ],
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct T24TimelineSample {
+    elapsed_secs: u64,
+    cgroup_anon_bytes: Option<u64>,
+    rss_anon_bytes: Option<u64>,
+    proc_minflt: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct T24IdleCellResult {
+    name: &'static str,
+    post_seed: Vec<T24TimelineSample>,
+    post_read: Vec<T24TimelineSample>,
+    query_sum_exec_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GetStageSummaryRow {
+    path: String,
+    stage: String,
+    object_class: String,
+    size_bucket: String,
+    sampled_count: u64,
+    duration_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+struct T24StageCellResult {
+    name: &'static str,
+    sweep_wall_ms: f64,
+    sweep_user_ms: f64,
+    sweep_sys_ms: f64,
+    sweep_io_rbytes: Option<u64>,
+    sweep_minflt: Option<u64>,
+    sweep_majflt: Option<u64>,
+    summary_file_present: bool,
+    has_fault_fields: bool,
+    stage_rows: Vec<GetStageSummaryRow>,
+    raw_summary_lines: Vec<String>,
+}
+
 #[test]
 #[ignore = "requires Docker Compose, cgroup v2 (rdl-dev), and SF1 TPC-H reference answers"]
 fn it_objstore_perf_ab() -> Result<()> {
@@ -753,11 +897,14 @@ fn it_objstore_perf_ab() -> Result<()> {
     let locked = LockedImages::load_from_project(&repo).context("load versions.lock")?;
 
     let suite = std::env::var("RDL_AB_SUITE").unwrap_or_else(|_| "all".to_owned());
+    if suite == "t24" {
+        return run_t24_suite(&repo, &profile, &locked);
+    }
     let cells: Vec<&'static AbCellSpec> = match suite.as_str() {
         "t20" => T20_AB_CELLS.iter().collect(),
         "t23" => T23_AB_CELLS.iter().collect(),
         "all" => T20_AB_CELLS.iter().chain(T23_AB_CELLS.iter()).collect(),
-        other => anyhow::bail!("unknown RDL_AB_SUITE={other:?} (expected t20, t23, or all)"),
+        other => anyhow::bail!("unknown RDL_AB_SUITE={other:?} (expected t20, t23, t24, or all)"),
     };
 
     // Prepare all stack configs on the single main thread before creating the Tokio runtime.
@@ -1111,6 +1258,551 @@ fn it_objstore_perf_ab() -> Result<()> {
     Ok(())
 }
 
+fn run_t24_suite(repo: &Path, profile: &BenchProfile, locked: &LockedImages) -> Result<()> {
+    let suite_t0 = Instant::now();
+
+    // Prepare all PerfStack configs on the single main thread before creating the Tokio runtime.
+    let mut prepared_idle = Vec::with_capacity(T24_IDLE_CELLS.len());
+    for cell in &T24_IDLE_CELLS {
+        let stack = PerfStack::new(
+            repo,
+            profile,
+            locked,
+            cell.kind,
+            cell.extra_env,
+            Some(cell.cpus),
+        )?;
+        let cfg_direct = stack.load_config(&[])?;
+        prepared_idle.push((cell, stack, cfg_direct));
+    }
+
+    let mut prepared_stage = Vec::with_capacity(T24_STAGE_CELLS.len());
+    for cell in &T24_STAGE_CELLS {
+        let stack = PerfStack::new_with_tmpfs(
+            repo,
+            profile,
+            locked,
+            cell.kind,
+            cell.extra_env,
+            Some(cell.cpus),
+            Some(T24_STAGE_SUMMARY_TMPFS),
+        )?;
+        let cfg_direct = stack.load_config(&[])?;
+        prepared_stage.push((cell, stack, cfg_direct));
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let target_queries = runtime.block_on(load_target_queries(repo))?;
+
+    println!("================================================================");
+    println!(
+        "T24 Suite: Idle Memory Reclaim ({} cells, {}s x2) + Stage Fault Attribution ({} cells)",
+        prepared_idle.len(),
+        T24_IDLE_DURATION_SECS,
+        prepared_stage.len(),
+    );
+    println!("================================================================\n");
+
+    // ---------- Step 2: Idle Memory Timelines ----------
+    let mut idle_results = Vec::with_capacity(prepared_idle.len());
+    for (cell, mut stack, cfg_direct) in prepared_idle {
+        let health = match cell.kind {
+            StackKind::R => S3HealthPath::RustFs,
+            StackKind::M => S3HealthPath::Minio,
+            StackKind::J => anyhow::bail!("unsupported stack J"),
+        };
+
+        let cell_res = (|| -> Result<T24IdleCellResult> {
+            stack.up()?;
+            let cid = stack.objstore_container_id()?;
+            let cgroup = CgroupPaths::for_container(&cid);
+            let host_pid = container_host_pid(&cid);
+            runtime.block_on(async {
+                println!(
+                    "--- T24 Step 2 Cell: {} (cpus={:.2}, env={:?}, cpu.max={:?}, pid={:?}) ---",
+                    cell.name,
+                    cell.cpus,
+                    cell.extra_env,
+                    cgroup.as_ref().and_then(CgroupPaths::read_cpu_max),
+                    host_pid
+                );
+                rdl_init::step_buckets_with_health(&cfg_direct, &health).await?;
+                rdl_init::step_bootstrap(&cfg_direct).await?;
+                rdl_init::step_warehouse(&cfg_direct).await?;
+                rdl_init::step_namespace(&cfg_direct).await?;
+                let _ = rdl_loader::write_tpch(
+                    &cfg_direct,
+                    Scale::Sf1,
+                    &cfg_direct.namespace,
+                    WriteOptions::default(),
+                )
+                .await?;
+
+                let post_seed = sample_idle_timeline(
+                    cell.name,
+                    "post_seed",
+                    cgroup.as_ref(),
+                    host_pid,
+                    T24_IDLE_DURATION_SECS,
+                    T24_IDLE_SAMPLE_INTERVAL_SECS,
+                )
+                .await;
+
+                let rows =
+                    run_direct_queries(&cfg_direct, cgroup.as_ref(), &target_queries).await?;
+                print_query_table(cell.name, &rows);
+                let query_sum_exec_ms: f64 = rows.iter().map(|r| r.warm_exec_median_ms).sum();
+
+                let post_read = sample_idle_timeline(
+                    cell.name,
+                    "post_read",
+                    cgroup.as_ref(),
+                    host_pid,
+                    T24_IDLE_DURATION_SECS,
+                    T24_IDLE_SAMPLE_INTERVAL_SECS,
+                )
+                .await;
+
+                Ok(T24IdleCellResult {
+                    name: cell.name,
+                    post_seed,
+                    post_read,
+                    query_sum_exec_ms,
+                })
+            })
+        })();
+        let teardown = stack.down();
+        let res = cell_res?;
+        teardown?;
+        idle_results.push(res);
+    }
+
+    // ---------- Step 3: Stage Fault Attribution (4 MiB x 30) ----------
+    let mut stage_results = Vec::with_capacity(prepared_stage.len());
+    for (cell, mut stack, cfg_direct) in prepared_stage {
+        let cell_res = (|| -> Result<T24StageCellResult> {
+            stack.up()?;
+            let cid = stack.objstore_container_id()?;
+            let cgroup = CgroupPaths::for_container(&cid);
+            let host_pid = container_host_pid(&cid);
+            runtime.block_on(async {
+                println!(
+                    "--- T24 Step 3 Cell: {} (cpus={:.2}, env={:?}, cpu.max={:?}, pid={:?}) ---",
+                    cell.name,
+                    cell.cpus,
+                    cell.extra_env,
+                    cgroup.as_ref().and_then(CgroupPaths::read_cpu_max),
+                    host_pid
+                );
+                rdl_init::step_buckets_with_health(&cfg_direct, &S3HealthPath::RustFs).await?;
+                rdl_init::step_bootstrap(&cfg_direct).await?;
+                rdl_init::step_warehouse(&cfg_direct).await?;
+                rdl_init::step_namespace(&cfg_direct).await?;
+                let _ = rdl_loader::write_tpch(
+                    &cfg_direct,
+                    Scale::Sf1,
+                    &cfg_direct.namespace,
+                    WriteOptions::default(),
+                )
+                .await?;
+                let inventory = collect_table_inventory(&cfg_direct).await?;
+
+                // Wait one flush interval so seed/inventory stage observations flush before sweep.
+                tokio::time::sleep(Duration::from_secs(T24_STAGE_FLUSH_WAIT_SECS)).await;
+                let before_lines = read_container_stage_summary_lines(&cid)
+                    .map_or(0, |lines| lines.len());
+
+                let fio = inventory
+                    .file_ios
+                    .get("lineitem")
+                    .context("missing lineitem FileIO")?
+                    .clone();
+                let (s3_path, file_size) = inventory
+                    .by_table
+                    .get("lineitem")
+                    .and_then(|m| m.values().max_by_key(|(_, sz)| *sz))
+                    .context("missing lineitem parquet file")?
+                    .clone();
+                let len = 4 * 1024 * 1024u64;
+                let usable = file_size.saturating_sub(len).max(1);
+                let tasks: Vec<_> = (0..30usize)
+                    .map(|i| {
+                        let off = ((i as u64) * 1_048_573) % usable;
+                        (fio.clone(), s3_path.clone(), off..(off + len))
+                    })
+                    .collect();
+
+                let faults_before = host_pid.and_then(read_proc_faults);
+                let sweep = run_range_tasks(
+                    &format!("{} 4MiB", cell.name),
+                    tasks,
+                    cgroup.as_ref(),
+                    cell.cpus,
+                    1,
+                )
+                .await?;
+                let faults_after = host_pid.and_then(read_proc_faults);
+
+                // Wait for the periodic stage summary writer to flush post-sweep rows.
+                tokio::time::sleep(Duration::from_secs(T24_STAGE_FLUSH_WAIT_SECS)).await;
+                let after_lines_opt = read_container_stage_summary_lines(&cid);
+                let summary_file_present = after_lines_opt.is_some();
+                let new_lines: Vec<String> = after_lines_opt
+                    .map(|lines| {
+                        lines
+                            .into_iter()
+                            .skip(before_lines)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let joined = new_lines.join("\n");
+                let stage_rows = parse_get_stage_summary_log(&joined);
+                let has_fault_fields = summary_has_fault_fields(&joined);
+
+                let (sweep_minflt, sweep_majflt) = match (faults_before, faults_after) {
+                    (Some(a), Some(b)) => {
+                        let d = b.delta(&a);
+                        (Some(d.minflt), Some(d.majflt))
+                    }
+                    _ => (None, None),
+                };
+                let sweep_user_ms = sweep.cpu.map_or(0.0, |c| c.user_usec as f64 / 1000.0);
+                let sweep_sys_ms = sweep.cpu.map_or(0.0, |c| c.system_usec as f64 / 1000.0);
+                let sweep_io_rbytes = sweep.io.map(|io| io.rbytes);
+
+                println!(
+                    "  {} 4MiB x30: wall={:.1}ms, user={:.1}ms, sys={:.1}ms, io_rbytes={} MiB, minflt={:?} ({:.1}/req), majflt={:?}, summary_file={}, new_lines={}, fault_fields={}",
+                    cell.name,
+                    sweep.wall_ms,
+                    sweep_user_ms,
+                    sweep_sys_ms,
+                    format_mib_opt(sweep_io_rbytes),
+                    sweep_minflt,
+                    sweep_minflt.unwrap_or(0) as f64 / 30.0,
+                    sweep_majflt,
+                    summary_file_present,
+                    new_lines.len(),
+                    has_fault_fields,
+                );
+
+                Ok(T24StageCellResult {
+                    name: cell.name,
+                    sweep_wall_ms: sweep.wall_ms,
+                    sweep_user_ms,
+                    sweep_sys_ms,
+                    sweep_io_rbytes,
+                    sweep_minflt,
+                    sweep_majflt,
+                    summary_file_present,
+                    has_fault_fields,
+                    stage_rows,
+                    raw_summary_lines: new_lines,
+                })
+            })
+        })();
+        let teardown = stack.down();
+        let res = cell_res?;
+        teardown?;
+        stage_results.push(res);
+    }
+
+    print_t24_idle_summary(&idle_results);
+    print_t24_stage_summary(&stage_results);
+    println!(
+        "\nT24 Suite total wall time: {:.1}s ({:.1} min)",
+        suite_t0.elapsed().as_secs_f64(),
+        suite_t0.elapsed().as_secs_f64() / 60.0,
+    );
+    Ok(())
+}
+
+async fn sample_idle_timeline(
+    cell_name: &str,
+    phase: &str,
+    cgroup: Option<&CgroupPaths>,
+    host_pid: Option<u32>,
+    duration_secs: u64,
+    interval_secs: u64,
+) -> Vec<T24TimelineSample> {
+    let steps = duration_secs / interval_secs;
+    let mut out = Vec::with_capacity((steps + 1) as usize);
+    let anchor = tokio::time::Instant::now();
+    for step in 0..=steps {
+        let elapsed = step * interval_secs;
+        if step > 0 {
+            tokio::time::sleep_until(anchor + Duration::from_secs(elapsed)).await;
+        }
+        let mem = read_mem_snapshot(cgroup, host_pid);
+        let faults = host_pid.and_then(read_proc_faults);
+        let sample = T24TimelineSample {
+            elapsed_secs: elapsed,
+            cgroup_anon_bytes: mem.cgroup_anon_bytes,
+            rss_anon_bytes: mem.rss_anon_bytes,
+            proc_minflt: faults.map(|f| f.minflt),
+        };
+        println!(
+            "  [{cell_name} {phase} +{elapsed:>3}s] anon={} MiB, RssAnon={} MiB, minflt={}",
+            format_mib_opt(sample.cgroup_anon_bytes),
+            format_mib_opt(sample.rss_anon_bytes),
+            sample
+                .proc_minflt
+                .map_or_else(|| "-".into(), |v| v.to_string()),
+        );
+        out.push(sample);
+    }
+    out
+}
+
+fn find_reclaim_time_secs(
+    cell_timeline: &[T24TimelineSample],
+    baseline_timeline: &[T24TimelineSample],
+    tolerance_bytes: u64,
+) -> Option<u64> {
+    for sample in cell_timeline {
+        let Some(cell_anon) = sample.cgroup_anon_bytes else {
+            continue;
+        };
+        let Some(base_anon) = baseline_timeline
+            .iter()
+            .find(|b| b.elapsed_secs == sample.elapsed_secs)
+            .and_then(|b| b.cgroup_anon_bytes)
+        else {
+            continue;
+        };
+        if cell_anon <= base_anon.saturating_add(tolerance_bytes) {
+            return Some(sample.elapsed_secs);
+        }
+    }
+    None
+}
+
+fn read_container_stage_summary_lines(container_id: &str) -> Option<Vec<String>> {
+    let out = Command::new("docker")
+        .args(["exec", container_id, "cat", T24_STAGE_SUMMARY_PATH])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn parse_get_stage_summary_log(content: &str) -> Vec<GetStageSummaryRow> {
+    let mut agg: BTreeMap<(String, String, String, String), (u64, u64)> = BTreeMap::new();
+    for line in content.lines() {
+        for field in line.split('\t') {
+            let Some(stages) = field.strip_prefix("stages=") else {
+                continue;
+            };
+            for entry in stages.split(';') {
+                if entry.trim().is_empty() {
+                    continue;
+                }
+                let mut parts = entry.split('|');
+                let (
+                    Some(path),
+                    Some(stage),
+                    Some(object_class),
+                    Some(size_bucket),
+                    Some(cnt_s),
+                    Some(dur_s),
+                ) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                )
+                else {
+                    continue;
+                };
+                let (Ok(cnt), Ok(dur)) = (cnt_s.parse::<u64>(), dur_s.parse::<u64>()) else {
+                    continue;
+                };
+                let slot = agg
+                    .entry((
+                        path.to_owned(),
+                        stage.to_owned(),
+                        object_class.to_owned(),
+                        size_bucket.to_owned(),
+                    ))
+                    .or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(cnt);
+                slot.1 = slot.1.saturating_add(dur);
+            }
+        }
+    }
+    agg.into_iter()
+        .map(
+            |((path, stage, object_class, size_bucket), (sampled_count, duration_ns))| {
+                GetStageSummaryRow {
+                    path,
+                    stage,
+                    object_class,
+                    size_bucket,
+                    sampled_count,
+                    duration_ns,
+                }
+            },
+        )
+        .collect()
+}
+
+fn summary_has_fault_fields(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.contains("fault") || lower.contains("minflt") || lower.contains("majflt")
+}
+
+fn print_t24_idle_summary(results: &[T24IdleCellResult]) {
+    let baseline = results.iter().find(|r| r.name == "R_purge_0");
+
+    println!("\n================================================================");
+    println!("T24 STEP 2 SUMMARY — IDLE MEMORY RECLAIM OVERVIEW");
+    println!("================================================================");
+    println!(
+        "| Cell | 8q Exec Sum (ms) | Seed +0s anon (MiB) | Seed Reclaim Time (<=R_purge_0+5MiB) | Seed +180s anon/RssAnon (MiB) | Read +0s anon (MiB) | Read Reclaim Time (<=R_purge_0+5MiB) | Read +180s anon/RssAnon (MiB) |"
+    );
+    println!("| --- | ---: | ---: | ---: | --- | ---: | ---: | --- |");
+    for r in results {
+        let seed_0 = r.post_seed.first().and_then(|s| s.cgroup_anon_bytes);
+        let seed_180 = r.post_seed.last();
+        let read_0 = r.post_read.first().and_then(|s| s.cgroup_anon_bytes);
+        let read_180 = r.post_read.last();
+        let seed_rec = baseline.and_then(|b| {
+            find_reclaim_time_secs(&r.post_seed, &b.post_seed, T24_RECLAIM_TOLERANCE_BYTES)
+        });
+        let read_rec = baseline.and_then(|b| {
+            find_reclaim_time_secs(&r.post_read, &b.post_read, T24_RECLAIM_TOLERANCE_BYTES)
+        });
+        let fmt_rec =
+            |v: Option<u64>| v.map_or_else(|| "未回落 (>180s)".into(), |s| format!("{s}s"));
+        println!(
+            "| {} | {:.1} | {} | {} | {}/{} | {} | {} | {}/{} |",
+            r.name,
+            r.query_sum_exec_ms,
+            format_mib_opt(seed_0),
+            fmt_rec(seed_rec),
+            format_mib_opt(seed_180.and_then(|s| s.cgroup_anon_bytes)),
+            format_mib_opt(seed_180.and_then(|s| s.rss_anon_bytes)),
+            format_mib_opt(read_0),
+            fmt_rec(read_rec),
+            format_mib_opt(read_180.and_then(|s| s.cgroup_anon_bytes)),
+            format_mib_opt(read_180.and_then(|s| s.rss_anon_bytes)),
+        );
+    }
+
+    for (phase_title, getter) in [
+        (
+            "POST-SEED IDLE TIMELINE (anon MiB / RssAnon MiB / cum minflt)",
+            (|r: &T24IdleCellResult| r.post_seed.as_slice())
+                as fn(&T24IdleCellResult) -> &[T24TimelineSample],
+        ),
+        (
+            "POST-READ IDLE TIMELINE (anon MiB / RssAnon MiB / cum minflt)",
+            (|r: &T24IdleCellResult| r.post_read.as_slice())
+                as fn(&T24IdleCellResult) -> &[T24TimelineSample],
+        ),
+    ] {
+        println!("\n### T24 {phase_title}");
+        let mut header = String::from("| t(s) |");
+        let mut sep = String::from("| ---: |");
+        for r in results {
+            header.push_str(&format!(" {} |", r.name));
+            sep.push_str(" --- |");
+        }
+        println!("{header}");
+        println!("{sep}");
+        let sample_count = results.first().map_or(0, |r| getter(r).len());
+        for idx in 0..sample_count {
+            let t = results
+                .first()
+                .and_then(|r| getter(r).get(idx))
+                .map_or(0, |s| s.elapsed_secs);
+            let mut row = format!("| {t} |");
+            for r in results {
+                if let Some(s) = getter(r).get(idx) {
+                    row.push_str(&format!(
+                        " {}/{}/{} |",
+                        format_mib_opt(s.cgroup_anon_bytes),
+                        format_mib_opt(s.rss_anon_bytes),
+                        s.proc_minflt.map_or_else(|| "-".into(), |v| v.to_string()),
+                    ));
+                } else {
+                    row.push_str(" - |");
+                }
+            }
+            println!("{row}");
+        }
+    }
+}
+
+fn print_t24_stage_summary(results: &[T24StageCellResult]) {
+    println!("\n================================================================");
+    println!("T24 STEP 3 SUMMARY — 4 MiB x 30 FAULT & STAGE ATTRIBUTION");
+    println!("================================================================");
+    println!(
+        "| Cell | Wall (ms) | User/Sys (ms) | IO rbytes (MiB) | Total minflt (/req) | majflt | Stage Summary File | Has Fault Fields |"
+    );
+    println!("| --- | ---: | --- | ---: | ---: | ---: | --- | --- |");
+    for r in results {
+        let mf_s = r
+            .sweep_minflt
+            .map_or_else(|| "-".into(), |v| format!("{v} ({:.1})", v as f64 / 30.0));
+        let maj_s = r.sweep_majflt.map_or_else(|| "-".into(), |v| v.to_string());
+        println!(
+            "| {} | {:.1} | {:.1}/{:.1} | {} | {} | {} | {} ({} lines) | {} |",
+            r.name,
+            r.sweep_wall_ms,
+            r.sweep_user_ms,
+            r.sweep_sys_ms,
+            format_mib_opt(r.sweep_io_rbytes),
+            mf_s,
+            maj_s,
+            r.summary_file_present,
+            r.raw_summary_lines.len(),
+            r.has_fault_fields,
+        );
+    }
+
+    for r in results {
+        println!(
+            "\n#### Stage Summary Rows: {} (duration-only; page-fault counters not exported to local summary)",
+            r.name
+        );
+        if r.stage_rows.is_empty() {
+            println!("  (no stage summary rows captured)");
+            continue;
+        }
+        println!(
+            "| Path | Stage | Object Class | Size Bucket | Sampled Count | Total Duration (ms) | Avg (ms/sample) |"
+        );
+        println!("| --- | --- | --- | --- | ---: | ---: | ---: |");
+        for row in &r.stage_rows {
+            let total_ms = row.duration_ns as f64 / 1_000_000.0;
+            let avg_ms = total_ms / row.sampled_count.max(1) as f64;
+            println!(
+                "| {} | {} | {} | {} | {} | {:.3} | {:.3} |",
+                row.path,
+                row.stage,
+                row.object_class,
+                row.size_bucket,
+                row.sampled_count,
+                total_ms,
+                avg_ms,
+            );
+        }
+    }
+}
+
 #[test]
 fn parse_proc_parsers_handle_linux_stat_and_status() {
     let stat = "12345 (rustfs worker) S 1 1 1 0 -1 4194560 8890 0 3 0 12 8 0 0 20 0 13 0";
@@ -1125,6 +1817,100 @@ fn parse_proc_parsers_handle_linux_stat_and_status() {
         Some(22420 * 1024)
     );
     assert_eq!(parse_proc_status_kib(status, "VmRSS:"), Some(41200 * 1024));
+}
+
+#[test]
+fn t24_stage_summary_parser_and_reclaim_helper_work() {
+    let log = "\
+timestamp_ms=1796663179488\tsample_rate=1\tstage_count=3\tstages=legacy_duplex|decode|range|gt_1mib|4|30000000;legacy_duplex|stripe_read|||16|8000000;s3_handler|first_byte|||4|50000000\n\
+timestamp_ms=1796663184488\tsample_rate=1\tstage_count=2\tstages=legacy_duplex|decode|range|gt_1mib|2|14388397;legacy_duplex|stripe_read|||8|4813984\n";
+    let rows = parse_get_stage_summary_log(log);
+    assert_eq!(rows.len(), 3);
+    assert!(!summary_has_fault_fields(log));
+    let decode = rows
+        .iter()
+        .find(|r| r.path == "legacy_duplex" && r.stage == "decode")
+        .expect("decode row");
+    assert_eq!(decode.object_class, "range");
+    assert_eq!(decode.size_bucket, "gt_1mib");
+    assert_eq!(decode.sampled_count, 6);
+    assert_eq!(decode.duration_ns, 44_388_397);
+    let stripe = rows
+        .iter()
+        .find(|r| r.path == "legacy_duplex" && r.stage == "stripe_read")
+        .expect("stripe_read row");
+    assert_eq!(stripe.sampled_count, 24);
+    assert_eq!(stripe.duration_ns, 12_813_984);
+
+    let mib = 1024 * 1024u64;
+    let base = vec![
+        T24TimelineSample {
+            elapsed_secs: 0,
+            cgroup_anon_bytes: Some(26 * mib),
+            rss_anon_bytes: Some(25 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 90,
+            cgroup_anon_bytes: Some(25 * mib),
+            rss_anon_bytes: Some(24 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 180,
+            cgroup_anon_bytes: Some(25 * mib),
+            rss_anon_bytes: Some(24 * mib),
+            proc_minflt: Some(100),
+        },
+    ];
+    let reclaimed = vec![
+        T24TimelineSample {
+            elapsed_secs: 0,
+            cgroup_anon_bytes: Some(50 * mib),
+            rss_anon_bytes: Some(49 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 90,
+            cgroup_anon_bytes: Some(29 * mib),
+            rss_anon_bytes: Some(28 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 180,
+            cgroup_anon_bytes: Some(26 * mib),
+            rss_anon_bytes: Some(25 * mib),
+            proc_minflt: Some(100),
+        },
+    ];
+    let never = vec![
+        T24TimelineSample {
+            elapsed_secs: 0,
+            cgroup_anon_bytes: Some(50 * mib),
+            rss_anon_bytes: Some(49 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 90,
+            cgroup_anon_bytes: Some(50 * mib),
+            rss_anon_bytes: Some(49 * mib),
+            proc_minflt: Some(100),
+        },
+        T24TimelineSample {
+            elapsed_secs: 180,
+            cgroup_anon_bytes: Some(49 * mib),
+            rss_anon_bytes: Some(48 * mib),
+            proc_minflt: Some(100),
+        },
+    ];
+    assert_eq!(
+        find_reclaim_time_secs(&reclaimed, &base, T24_RECLAIM_TOLERANCE_BYTES),
+        Some(90)
+    );
+    assert_eq!(
+        find_reclaim_time_secs(&never, &base, T24_RECLAIM_TOLERANCE_BYTES),
+        None
+    );
 }
 
 async fn load_target_queries(repo: &Path) -> Result<Vec<(&'static TpchQuery, String, ResultSet)>> {
@@ -2548,6 +3334,26 @@ impl PerfStack {
         extra_service_env: &[(&str, &str)],
         objstore_cpus_override: Option<f64>,
     ) -> Result<Self> {
+        Self::new_with_tmpfs(
+            repo,
+            profile,
+            locked,
+            kind,
+            extra_service_env,
+            objstore_cpus_override,
+            None,
+        )
+    }
+
+    fn new_with_tmpfs(
+        repo: &Path,
+        profile: &BenchProfile,
+        locked: &LockedImages,
+        kind: StackKind,
+        extra_service_env: &[(&str, &str)],
+        objstore_cpus_override: Option<f64>,
+        extra_tmpfs: Option<&str>,
+    ) -> Result<Self> {
         let random = Command::new("openssl")
             .args(["rand", "-hex", "86"])
             .output()
@@ -2600,6 +3406,14 @@ impl PerfStack {
             if let Some(pos) = limits_yaml.find(&needle) {
                 let insert_at = pos + needle.len();
                 limits_yaml.insert_str(insert_at, &env_block);
+            }
+        }
+        if let Some(tmpfs_spec) = extra_tmpfs {
+            let tmpfs_block = format!("    tmpfs:\n      - \"{tmpfs_spec}\"\n");
+            let needle = format!("  {objstore_service}:\n");
+            if let Some(pos) = limits_yaml.find(&needle) {
+                let insert_at = pos + needle.len();
+                limits_yaml.insert_str(insert_at, &tmpfs_block);
             }
         }
         fs::write(&limits_path, limits_yaml)?;
