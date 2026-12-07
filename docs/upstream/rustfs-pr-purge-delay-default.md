@@ -3,7 +3,7 @@
 - **分支：** `zkidp/rustfs` 的 `fix/mimalloc-purge-delay-default`（基于上游 `main` `e92abff3b`）
 - **改动：** `rustfs/src/main.rs` 把 `option_set_default(mi_option_purge_delay, 0)` 改为 `1000`，补注释；同步更新 `docs/operations/multipart-memory.md`。
 - **依据：** T23（性能）、T24（空闲内存）。
-- **状态：** 未开 PR。下面是英文标题和正文，按上游 `.github/pull_request_template.md` 编写。
+- **状态：** 未开 PR。已在 rdl-dev 上编译该提交（release，81 分钟）并完成 A/B。下面是英文标题和正文，按上游 `.github/pull_request_template.md` 编写。
 
 标题：
 
@@ -48,9 +48,18 @@ Idle memory (cgroup `anon`, sampled every 10 s for 180 s after the warm queries;
 
 With `1000` ms, memory returned to within 2.5 MiB of the current default 60–90 s after traffic stopped, in line with the reclaim loop's 30 s × 3 idle ticks. With reclaim disabled it did not return at all, so the reclaim loop is what restores idle RSS.
 
-Checks run on this commit: `git diff --check`, `rustfmt --check rustfs/src/main.rs`, `scripts/check_doc_paths.sh`, `scripts/check_no_planning_docs.sh`.
+Patched build: this commit was built with `cargo build --release --locked --bin rustfs` (Rust 1.100.1, Ubuntu 22.04) and run directly on the host (single disk, no CPU limit), once with no allocator variables (new default) and once with `MIMALLOC_PURGE_DELAY=0` (previous default). Each run seeds a 128 MiB object, warms it, then reads it as 30 sequential `4 MiB` range-GETs; two runs per setting:
 
-Not run: a Linux build and test of this exact commit (the change is a literal inside a `#[cfg(target_os = "linux")]` block), package Clippy, and a multi-node soak like the one in rustfs/backlog#2872, which I cannot access.
+| Setting | Minor faults per `4 MiB` GET | System CPU (30 GETs) | Wall time (30 GETs) | `RssAnon` right after | `RssAnon` +150 s idle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New default | 0 / 1 | 150 / 150 ms | 530 / 667 ms | 52.7 / 53.8 MiB | 38.0 / 38.7 MiB |
+| `MIMALLOC_PURGE_DELAY=0` | 4,106 / 4,105 | 590 / 620 ms | 1,077 / 1,076 ms | 34.7 / 34.7 MiB | 34.9 / 34.6 MiB |
+
+The new default drops in one step 60 s after the reads stop and stays 3–4 MiB above the previous default at the end of the window. The wall time includes the Python client's per-request signing overhead.
+
+Checks run on this commit: the release build above, `git diff --check`, `rustfmt --check rustfs/src/main.rs`, `scripts/check_doc_paths.sh`, `scripts/check_no_planning_docs.sh`. The build reports one existing `unused_mut` warning in `rustfs/src/pool_reload.rs`, unrelated to this change.
+
+Not run: package Clippy (the change only edits an integer literal and a comment), and a multi-node soak like the one in rustfs/backlog#2872, which I cannot access.
 
 ## Impact
 
