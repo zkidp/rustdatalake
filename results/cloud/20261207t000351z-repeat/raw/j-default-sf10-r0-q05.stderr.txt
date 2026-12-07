@@ -1,0 +1,30 @@
+Time taken: 0.015 seconds, Fetched 1 row(s)
+26/12/07 01:06:08 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:06:08 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:06:08 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:06:11 ERROR Executor: Exception in task 0.0 in stage 218.0 (TID 2080)
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:06:11 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#134,Executor task launch worker for task 0.0 in stage 218.0 (TID 2080),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+26/12/07 01:06:11 ERROR TaskSetManager: Task 0 in stage 218.0 failed 1 times; aborting job
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 3.0 in stage 218.0 (TID 2083) (605b65af2e46 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:)
+Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 1.0 in stage 218.0 (TID 2081) (605b65af2e46 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:)
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 2.0 in stage 218.0 (TID 2082) (605b65af2e46 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:)
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 4.0 in stage 218.0 (TID 2084) (605b65af2e46 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:)
+26/12/07 01:06:11 WARN TaskSetManager: Lost task 5.0 in stage 218.0 (TID 2085) (605b65af2e46 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 0 in stage 218.0 failed 1 times, most recent failure: Lost task 0.0 in stage 218.0 (TID 2080) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:)
+[INTERNAL_ERROR] No active or default Spark session found SQLSTATE: XX000

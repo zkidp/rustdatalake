@@ -1,0 +1,301 @@
+Time taken: 0.023 seconds, Fetched 1 row(s)
+26/12/07 01:13:06 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:13:06 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/07 01:13:07 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/07 01:13:07 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/07 01:13:07 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/07 01:13:08 WARN TaskMemoryManager: Failed to allocate a page (1933243 bytes), try again.
+26/12/07 01:13:08 WARN TaskMemoryManager: Failed to allocate a page (4194304 bytes), try again.
+26/12/07 01:13:09 WARN TaskMemoryManager: Failed to allocate a page (4194304 bytes), try again.
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "RemoteBlock-temp-file-clean-thread"
+26/12/07 01:13:12 WARN TaskMemoryManager: Failed to allocate a page (4194304 bytes), try again.
+26/12/07 01:13:12 WARN TaskMemoryManager: Failed to allocate a page (4194304 bytes), try again.
+26/12/07 01:13:12 ERROR Utils: uncaught error in thread Spark Context Cleaner, stopping SparkContext
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR Executor: Exception in task 5.0 in stage 212.0 (TID 2180)
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR Executor: Exception in task 4.0 in stage 212.0 (TID 2179)
+org.apache.spark.memory.SparkOutOfMemoryError: [UNABLE_TO_ACQUIRE_MEMORY] Unable to acquire 28 bytes of memory, got 0. SQLSTATE: 53200
+	at org.apache.spark.errors.SparkCoreErrors$.outOfMemoryError(SparkCoreErrors.scala:456) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.errors.SparkCoreErrors.outOfMemoryError(SparkCoreErrors.scala) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.memory.MemoryConsumer.throwOom(MemoryConsumer.java:157) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.memory.MemoryConsumer.allocatePage(MemoryConsumer.java:119) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.acquireNewPageIfNecessary(UnsafeExternalSorter.java:445) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.allocateMemoryForRecordIfNecessary(UnsafeExternalSorter.java:465) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.insertRecord(UnsafeExternalSorter.java:513) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.UnsafeExternalRowSorter.insertRow(UnsafeExternalRowSorter.java:140) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage7.sort_addToSorter_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage7.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage9.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage9.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.shuffle.sort.BypassMergeSortShuffleWriter.write(BypassMergeSortShuffleWriter.java:153) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.shuffle.ShuffleWriteProcessor.write(ShuffleWriteProcessor.scala:57) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:111) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:54) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:180) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+	Suppressed: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR Utils: throw uncaught fatal error in thread Spark Context Cleaner
+java.lang.OutOfMemoryError: Java heap space
+Exception in thread "Spark Context Cleaner" java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR Executor: Exception in task 1.0 in stage 212.0 (TID 2176)
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR Executor: Exception in task 0.0 in stage 212.0 (TID 2175)
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+Job 109 cancelled because SparkContext was shut down
+26/12/07 01:13:12 ERROR Executor: Exception in task 2.0 in stage 212.0 (TID 2177)
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#77,Executor task launch worker for task 0.0 in stage 212.0 (TID 2175),5,main]
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#119,Executor task launch worker for task 1.0 in stage 212.0 (TID 2176),5,main]
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#120,Executor task launch worker for task 5.0 in stage 212.0 (TID 2180),5,main]
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR SparkUncaughtExceptionHandler: [Container in shutdown] Uncaught exception in thread Thread[#123,Executor task launch worker for task 2.0 in stage 212.0 (TID 2177),5,main]
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:13:12 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x0000715e199dbd98@5d4e9778 rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 2175]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+26/12/07 01:13:12 ERROR SparkSQLDriver: Failed in [SELECT '__RDL_QUERY_DONE_12__']
+java.lang.NullPointerException: Cannot invoke "org.apache.spark.sql.SparkSession.sessionState()" because the return value of "org.apache.spark.sql.hive.thriftserver.SparkSQLDriver.sparkSession()" is null
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLDriver.run(SparkSQLDriver.scala:66) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processCmd(SparkSQLCLIDriver.scala:444) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1(SparkSQLCLIDriver.scala:562) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1$adapted(SparkSQLCLIDriver.scala:556) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.IterableOnceOps.foreach(IterableOnce.scala:630) [scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.foreach$(IterableOnce.scala:628) [scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterable.foreach(Iterable.scala:936) [scala-library-2.13.17.jar:?]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processLine(SparkSQLCLIDriver.scala:556) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver$.main(SparkSQLCLIDriver.scala:270) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.main(SparkSQLCLIDriver.scala) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method) ~[?:?]
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:75) ~[?:?]
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:52) ~[?:?]
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580) ~[?:?]
+	at org.apache.spark.deploy.JavaMainApplication.start(SparkApplication.scala:52) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.org$apache$spark$deploy$SparkSubmit$$runMain(SparkSubmit.scala:1030) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.doRunMain$1(SparkSubmit.scala:203) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.submit(SparkSubmit.scala:226) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.doSubmit(SparkSubmit.scala:95) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit$$anon$2.doSubmit(SparkSubmit.scala:1168) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit$.main(SparkSubmit.scala:1177) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.main(SparkSubmit.scala) [spark-core_2.13-4.1.4.jar:4.1.4]
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "org.apache.spark.sql.SparkSession.sessionState()" because the return value of "org.apache.spark.sql.hive.thriftserver.SparkSQLEnv$.sparkSession()" is null
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processCmd(SparkSQLCLIDriver.scala:448)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1(SparkSQLCLIDriver.scala:562)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1$adapted(SparkSQLCLIDriver.scala:556)
+	at scala.collection.IterableOnceOps.foreach(IterableOnce.scala:630)
+	at scala.collection.IterableOnceOps.foreach$(IterableOnce.scala:628)
+	at scala.collection.AbstractIterable.foreach(Iterable.scala:936)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processLine(SparkSQLCLIDriver.scala:556)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver$.main(SparkSQLCLIDriver.scala:270)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.main(SparkSQLCLIDriver.scala)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:75)
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:52)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.apache.spark.deploy.JavaMainApplication.start(SparkApplication.scala:52)
+	at org.apache.spark.deploy.SparkSubmit.org$apache$spark$deploy$SparkSubmit$$runMain(SparkSubmit.scala:1030)
+	at org.apache.spark.deploy.SparkSubmit.doRunMain$1(SparkSubmit.scala:203)
+	at org.apache.spark.deploy.SparkSubmit.submit(SparkSubmit.scala:226)
+	at org.apache.spark.deploy.SparkSubmit.doSubmit(SparkSubmit.scala:95)
+	at org.apache.spark.deploy.SparkSubmit$$anon$2.doSubmit(SparkSubmit.scala:1168)
+	at org.apache.spark.deploy.SparkSubmit$.main(SparkSubmit.scala:1177)
+	at org.apache.spark.deploy.SparkSubmit.main(SparkSubmit.scala)
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 6.0 in stage 212.0 (TID 2181) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@4bcefbed rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 7, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 7.0 in stage 212.0 (TID 2182) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@3e84481 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 8.0 in stage 212.0 (TID 2183) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@494fa512 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 9.0 in stage 212.0 (TID 2184) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@755042e7 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 10.0 in stage 212.0 (TID 2185) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@65e90484 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 11.0 in stage 212.0 (TID 2186) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@513f3fe6 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 12.0 in stage 212.0 (TID 2187) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@ce441d rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 13.0 in stage 212.0 (TID 2188) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@1c5ea305 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 14.0 in stage 212.0 (TID 2189) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@2d2fa7db rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 15.0 in stage 212.0 (TID 2190) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@cdd940d rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 16.0 in stage 212.0 (TID 2191) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@4672c119 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 17.0 in stage 212.0 (TID 2192) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@74c1dcec rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 18.0 in stage 212.0 (TID 2193) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@4d12db34 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 19.0 in stage 212.0 (TID 2194) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@41e2ca92 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 20.0 in stage 212.0 (TID 2195) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@6236fe24 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 21.0 in stage 212.0 (TID 2196) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@325a9d8a rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR Executor: Executor launch task task 22.0 in stage 212.0 (TID 2197) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@7deeff86 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 2, active threads = 2, queued tasks = 0, completed tasks = 2179]
+26/12/07 01:13:12 ERROR ShuffleBlockFetcherIterator: Failed to create input stream from local block
+java.io.IOException: Error in reading FileSegmentManagedBuffer[file=/tmp/spark-local/blockmgr-f1110413-3c31-4ffa-a584-6c92c15f5656/2e/shuffle_46_1883_0.data,offset=503088,length=170993]
+	at org.apache.spark.network.buffer.FileSegmentManagedBuffer.createInputStream(FileSegmentManagedBuffer.java:110) ~[spark-network-common_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.storage.ShuffleBlockFetcherIterator.next(ShuffleBlockFetcherIterator.scala:878) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.storage.ShuffleBlockFetcherIterator.next(ShuffleBlockFetcherIterator.scala:86) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.CompletionIterator.next(CompletionIterator.scala:29) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$10.nextCur(Iterator.scala:604) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:618) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.util.CompletionIterator.hasNext(CompletionIterator.scala:31) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.InterruptibleIterator.hasNext(InterruptibleIterator.scala:37) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage8.sort_addToSorter_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage8.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage9.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage9.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage13.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.shuffle.sort.BypassMergeSortShuffleWriter.write(BypassMergeSortShuffleWriter.java:153) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.shuffle.ShuffleWriteProcessor.write(ShuffleWriteProcessor.scala:57) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:111) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:54) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:180) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.io.FileNotFoundException: /tmp/spark-local/blockmgr-f1110413-3c31-4ffa-a584-6c92c15f5656/2e/shuffle_46_1883_0.data (No such file or directory)
+	at java.base/java.io.FileInputStream.open0(Native Method) ~[?:?]
+	at java.base/java.io.FileInputStream.open(FileInputStream.java:213) ~[?:?]
+	at java.base/java.io.FileInputStream.<init>(FileInputStream.java:152) ~[?:?]
+	at org.apache.spark.network.buffer.FileSegmentManagedBuffer.createInputStream(FileSegmentManagedBuffer.java:99) ~[spark-network-common_2.13-4.1.4.jar:4.1.4]
+	... 40 more

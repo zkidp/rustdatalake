@@ -1,0 +1,316 @@
+Time taken: 0.016 seconds, Fetched 1 row(s)
+26/12/06 21:58:43 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/06 21:58:46 ERROR Executor: Exception in task 3.0 in stage 141.0 (TID 1506)
+java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source) ~[?:?]
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source) ~[?:?]
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+26/12/06 21:58:46 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#479,Executor task launch worker for task 3.0 in stage 141.0 (TID 1506),5,main]
+java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source) ~[?:?]
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50) ~[spark-sql_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978) ~[scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313) ~[scala-library-2.13.17.jar:?]
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source) ~[?:?]
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source) ~[?:?]
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+26/12/06 21:58:46 ERROR TaskSetManager: Task 3 in stage 141.0 failed 1 times; aborting job
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 6.0 in stage 141.0 (TID 1509) (920a382e2802 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:)
+Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 5.0 in stage 141.0 (TID 1508) (920a382e2802 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:)
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 4.0 in stage 141.0 (TID 1507) (920a382e2802 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:)
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 0.0 in stage 141.0 (TID 1503) (920a382e2802 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:)
+26/12/06 21:58:46 WARN TaskSetManager: Lost task 2.0 in stage 141.0 (TID 1505) (920a382e2802 executor driver): TaskKilled (Stage cancelled: Job aborted due to stage failure: Task 3 in stage 141.0 failed 1 times, most recent failure: Lost task 3.0 in stage 141.0 (TID 1506) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillReader.<init>(UnsafeSorterSpillReader.java:54)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeSorterSpillWriter.getReader(UnsafeSorterSpillWriter.java:159)
+	at org.apache.spark.util.collection.unsafe.sort.UnsafeExternalSorter.getSortedIterator(UnsafeExternalSorter.java:581)
+	at org.apache.spark.sql.execution.UnsafeKVExternalSorter.sortedIterator(UnsafeKVExternalSorter.java:210)
+	at org.apache.spark.sql.execution.aggregate.HashAggregateExec.finishAggregate(HashAggregateExec.scala:225)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.sort_addToSorter_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage11.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.smj_findNextJoinRows_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_1$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.hashAgg_doAggregateWithKeys_0$(Unknown Source)
+	at org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage12.processNext(Unknown Source)
+	at org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)
+	at org.apache.spark.sql.execution.WholeStageCodegenEvaluatorFactory$WholeStageCodegenPartitionEvaluator$$anon$1.hasNext(WholeStageCodegenEvaluatorFactory.scala:50)
+	at scala.collection.Iterator$$anon$9.hasNext(Iterator.scala:593)
+	at scala.collection.Iterator.isEmpty(Iterator.scala:476)
+	at scala.collection.Iterator.isEmpty$(Iterator.scala:476)
+	at scala.collection.AbstractIterator.isEmpty(Iterator.scala:1313)
+	at scala.collection.IterableOnceOps.nonEmpty(IterableOnce.scala:978)
+	at scala.collection.IterableOnceOps.nonEmpty$(IterableOnce.scala:978)
+	at scala.collection.AbstractIterator.nonEmpty(Iterator.scala:1313)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2(RDD.scala:1567)
+	at org.apache.spark.rdd.RDD.$anonfun$takeOrdered$2$adapted(RDD.scala:1566)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d990dc88.apply(Unknown Source)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.RDD$$Lambda/0x00007314d91616b0.apply(Unknown Source)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+
+Driver stacktrace:)
+[INTERNAL_ERROR] No active or default Spark session found SQLSTATE: XX000

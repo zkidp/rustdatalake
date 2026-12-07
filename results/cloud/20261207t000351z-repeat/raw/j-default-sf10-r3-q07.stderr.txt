@@ -1,0 +1,86 @@
+Time taken: 0.016 seconds, Fetched 1 row(s)
+26/12/07 01:24:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:57 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/07 01:24:58 ERROR Executor: Exception in task 0.0 in stage 152.0 (TID 1718)
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:24:58 ERROR Executor: Exception in task 4.0 in stage 152.0 (TID 1722)
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:24:58 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#120,Executor task launch worker for task 4.0 in stage 152.0 (TID 1722),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:24:58 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#119,Executor task launch worker for task 0.0 in stage 152.0 (TID 1718),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/07 01:24:59 WARN TaskSetManager: Lost task 0.0 in stage 152.0 (TID 1718) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+26/12/07 01:24:59 ERROR TaskSetManager: Task 0 in stage 152.0 failed 1 times; aborting job
+Job aborted due to stage failure: Task 0 in stage 152.0 failed 1 times, most recent failure: Lost task 0.0 in stage 152.0 (TID 1718) (605b65af2e46 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:
+26/12/07 01:24:59 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x00007d2e8198dc98@6cdb332f rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 1720]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+26/12/07 01:24:59 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x00007d2e8198dc98@3a742e33 rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 1720]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+26/12/07 01:24:59 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x00007d2e8198dc98@5c8f19dc rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 1720]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+26/12/07 01:24:59 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x00007d2e8198dc98@25eb4134 rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 1720]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+[INTERNAL_ERROR] No active or default Spark session found SQLSTATE: XX000

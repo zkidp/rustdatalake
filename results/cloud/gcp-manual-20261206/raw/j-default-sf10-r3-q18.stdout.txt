@@ -1,0 +1,42 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_10__';
+__RDL_BEGIN_10__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 18 (Large Volume Customer Query, §2.4.18)
+spark-sql (demo)> -- Validation parameters: QUANTITY = 300
+spark-sql (demo)> -- Dialect adaptation: applied `limit 100` corresponding to specification row limit (`:n 100`).
+spark-sql (demo)> select
+                >     c_name,
+                >     c_custkey,
+                >     o_orderkey,
+                >     o_orderdate,
+                >     o_totalprice,
+                >     sum(l_quantity)
+                > from
+                >     customer,
+                >     orders,
+                >     lineitem
+                > where
+                >     o_orderkey in (
+                >         select
+                >             l_orderkey
+                >         from
+                >             lineitem
+                >         group by
+                >             l_orderkey having
+                >                 sum(l_quantity) > 300
+                >     )
+                >     and c_custkey = o_custkey
+                >     and o_orderkey = l_orderkey
+                > group by
+                >     c_name,
+                >     c_custkey,
+                >     o_orderkey,
+                >     o_orderdate,
+                >     o_totalprice
+                > order by
+                >     o_totalprice desc,
+                >     o_orderdate
+                > limit 100;
+[97.553s][warning][gc,alloc] Executor task launch worker for task 3.0 in stage 141.0 (TID 1506): Retried waiting for GCLocker too often allocating 8388610 words
+[100.358s][warning][gc,alloc] Executor task launch worker for task 3.0 in stage 141.0 (TID 1506): Retried waiting for GCLocker too often allocating 131074 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_10__';
+spark-sql (demo)> 

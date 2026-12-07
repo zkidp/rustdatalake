@@ -1,0 +1,41 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_15__';
+__RDL_BEGIN_15__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 9 (Product Type Profit Measure Query, §2.4.9)
+spark-sql (demo)> -- Validation parameters: COLOR = 'green'
+spark-sql (demo)> -- Dialect adaptation: none.
+spark-sql (demo)> select
+                >     nation,
+                >     o_year,
+                >     sum(amount) as sum_profit
+                > from
+                >     (
+                >         select
+                >             n_name as nation,
+                >             extract(year from o_orderdate) as o_year,
+                >             l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity as amount
+                >         from
+                >             part,
+                >             supplier,
+                >             lineitem,
+                >             partsupp,
+                >             orders,
+                >             nation
+                >         where
+                >             s_suppkey = l_suppkey
+                >             and ps_suppkey = l_suppkey
+                >             and ps_partkey = l_partkey
+                >             and p_partkey = l_partkey
+                >             and o_orderkey = l_orderkey
+                >             and s_nationkey = n_nationkey
+                >             and p_name like '%green%'
+                >     ) as profit
+                > group by
+                >     nation,
+                >     o_year
+                > order by
+                >     nation,
+                >     o_year desc;
+[182.241s][warning][gc,alloc] Executor task launch worker for task 4.0 in stage 268.0 (TID 2503): Retried waiting for GCLocker too often allocating 4194306 words
+[182.889s][warning][gc,alloc] Executor task launch worker for task 5.0 in stage 268.0 (TID 2504): Retried waiting for GCLocker too often allocating 8388610 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_15__';
+spark-sql (demo)> 

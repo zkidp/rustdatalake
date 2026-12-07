@@ -1,0 +1,100 @@
+Time taken: 0.016 seconds, Fetched 1 row(s)
+26/12/06 21:40:57 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+26/12/06 21:40:59 ERROR Executor: Exception in task 4.0 in stage 268.0 (TID 2338)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:40:59 ERROR Utils: uncaught error in thread Spark Context Cleaner, stopping SparkContext
+java.lang.OutOfMemoryError: Java heap space
+	at java.base/java.lang.invoke.DirectMethodHandle.allocateInstance(DirectMethodHandle.java:501) ~[?:?]
+	at java.base/java.lang.invoke.DirectMethodHandle$Holder.newInvokeSpecial(DirectMethodHandle$Holder) ~[?:?]
+	at java.base/java.lang.invoke.Invokers$Holder.linkToTargetMethod(Invokers$Holder) ~[?:?]
+	at org.apache.spark.ContextCleaner.$anonfun$keepCleaning$1(ContextCleaner.scala:196) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner$$Lambda/0x0000767454773020.apply$mcV$sp(Unknown Source) ~[?:?]
+	at org.apache.spark.util.Utils$.tryOrStopSparkContext(Utils.scala:1293) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner.org$apache$spark$ContextCleaner$$keepCleaning(ContextCleaner.scala:190) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner$$anon$1.run(ContextCleaner.scala:80) [spark-core_2.13-4.1.4.jar:4.1.4]
+26/12/06 21:40:59 ERROR Utils: throw uncaught fatal error in thread Spark Context Cleaner
+java.lang.OutOfMemoryError: Java heap space
+	at java.base/java.lang.invoke.DirectMethodHandle.allocateInstance(DirectMethodHandle.java:501) ~[?:?]
+	at java.base/java.lang.invoke.DirectMethodHandle$Holder.newInvokeSpecial(DirectMethodHandle$Holder) ~[?:?]
+	at java.base/java.lang.invoke.Invokers$Holder.linkToTargetMethod(Invokers$Holder) ~[?:?]
+	at org.apache.spark.ContextCleaner.$anonfun$keepCleaning$1(ContextCleaner.scala:196) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner$$Lambda/0x0000767454773020.apply$mcV$sp(Unknown Source) ~[?:?]
+	at org.apache.spark.util.Utils$.tryOrStopSparkContext(Utils.scala:1293) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner.org$apache$spark$ContextCleaner$$keepCleaning(ContextCleaner.scala:190) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.ContextCleaner$$anon$1.run(ContextCleaner.scala:80) [spark-core_2.13-4.1.4.jar:4.1.4]
+Exception in thread "Spark Context Cleaner" java.lang.OutOfMemoryError: Java heap space
+	at java.base/java.lang.invoke.DirectMethodHandle.allocateInstance(DirectMethodHandle.java:501)
+	at java.base/java.lang.invoke.DirectMethodHandle$Holder.newInvokeSpecial(DirectMethodHandle$Holder)
+	at java.base/java.lang.invoke.Invokers$Holder.linkToTargetMethod(Invokers$Holder)
+	at org.apache.spark.ContextCleaner.$anonfun$keepCleaning$1(ContextCleaner.scala:196)
+	at org.apache.spark.ContextCleaner$$Lambda/0x0000767454773020.apply$mcV$sp(Unknown Source)
+	at org.apache.spark.util.Utils$.tryOrStopSparkContext(Utils.scala:1293)
+	at org.apache.spark.ContextCleaner.org$apache$spark$ContextCleaner$$keepCleaning(ContextCleaner.scala:190)
+	at org.apache.spark.ContextCleaner$$anon$1.run(ContextCleaner.scala:80)
+Job 126 cancelled because SparkContext was shut down
+26/12/06 21:40:59 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#125,Executor task launch worker for task 4.0 in stage 268.0 (TID 2338),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:40:59 ERROR TaskSchedulerImpl: Exception in statusUpdate
+java.util.concurrent.RejectedExecutionException: Task org.apache.spark.scheduler.TaskResultGetter$$Lambda/0x00007674559055c0@18078400 rejected from java.util.concurrent.ThreadPoolExecutor@58cda03f[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 2334]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$AbortPolicy.rejectedExecution(ThreadPoolExecutor.java:2081) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]
+	at org.apache.spark.scheduler.TaskResultGetter.enqueueFailedTask(TaskResultGetter.scala:140) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.TaskSchedulerImpl.statusUpdate(TaskSchedulerImpl.scala:786) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.local.LocalEndpoint$$anonfun$receive$1.applyOrElse(LocalSchedulerBackend.scala:73) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.$anonfun$process$1(Inbox.scala:116) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.safelyCall(Inbox.scala:216) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.Inbox.process(Inbox.scala:101) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop.org$apache$spark$rpc$netty$MessageLoop$$receiveLoop(MessageLoop.scala:76) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.rpc.netty.MessageLoop$$anon$1.run(MessageLoop.scala:42) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+26/12/06 21:41:00 ERROR SparkSQLDriver: Failed in [SELECT '__RDL_QUERY_DONE_14__']
+java.lang.NullPointerException: Cannot invoke "org.apache.spark.sql.SparkSession.sessionState()" because the return value of "org.apache.spark.sql.hive.thriftserver.SparkSQLDriver.sparkSession()" is null
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLDriver.run(SparkSQLDriver.scala:66) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processCmd(SparkSQLCLIDriver.scala:444) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1(SparkSQLCLIDriver.scala:562) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1$adapted(SparkSQLCLIDriver.scala:556) ~[spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at scala.collection.IterableOnceOps.foreach(IterableOnce.scala:630) [scala-library-2.13.17.jar:?]
+	at scala.collection.IterableOnceOps.foreach$(IterableOnce.scala:628) [scala-library-2.13.17.jar:?]
+	at scala.collection.AbstractIterable.foreach(Iterable.scala:936) [scala-library-2.13.17.jar:?]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processLine(SparkSQLCLIDriver.scala:556) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver$.main(SparkSQLCLIDriver.scala:270) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.main(SparkSQLCLIDriver.scala) [spark-hive-thriftserver_2.13-4.1.4.jar:4.1.4]
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method) ~[?:?]
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:75) ~[?:?]
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:52) ~[?:?]
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580) ~[?:?]
+	at org.apache.spark.deploy.JavaMainApplication.start(SparkApplication.scala:52) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.org$apache$spark$deploy$SparkSubmit$$runMain(SparkSubmit.scala:1030) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.doRunMain$1(SparkSubmit.scala:203) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.submit(SparkSubmit.scala:226) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.doSubmit(SparkSubmit.scala:95) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit$$anon$2.doSubmit(SparkSubmit.scala:1168) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit$.main(SparkSubmit.scala:1177) [spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.deploy.SparkSubmit.main(SparkSubmit.scala) [spark-core_2.13-4.1.4.jar:4.1.4]
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "org.apache.spark.sql.SparkSession.sessionState()" because the return value of "org.apache.spark.sql.hive.thriftserver.SparkSQLEnv$.sparkSession()" is null
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processCmd(SparkSQLCLIDriver.scala:448)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1(SparkSQLCLIDriver.scala:562)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.$anonfun$processLine$1$adapted(SparkSQLCLIDriver.scala:556)
+	at scala.collection.IterableOnceOps.foreach(IterableOnce.scala:630)
+	at scala.collection.IterableOnceOps.foreach$(IterableOnce.scala:628)
+	at scala.collection.AbstractIterable.foreach(Iterable.scala:936)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.processLine(SparkSQLCLIDriver.scala:556)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver$.main(SparkSQLCLIDriver.scala:270)
+	at org.apache.spark.sql.hive.thriftserver.SparkSQLCLIDriver.main(SparkSQLCLIDriver.scala)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)
+	at java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:75)
+	at java.base/jdk.internal.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:52)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.apache.spark.deploy.JavaMainApplication.start(SparkApplication.scala:52)
+	at org.apache.spark.deploy.SparkSubmit.org$apache$spark$deploy$SparkSubmit$$runMain(SparkSubmit.scala:1030)
+	at org.apache.spark.deploy.SparkSubmit.doRunMain$1(SparkSubmit.scala:203)
+	at org.apache.spark.deploy.SparkSubmit.submit(SparkSubmit.scala:226)
+	at org.apache.spark.deploy.SparkSubmit.doSubmit(SparkSubmit.scala:95)
+	at org.apache.spark.deploy.SparkSubmit$$anon$2.doSubmit(SparkSubmit.scala:1168)
+	at org.apache.spark.deploy.SparkSubmit$.main(SparkSubmit.scala:1177)
+	at org.apache.spark.deploy.SparkSubmit.main(SparkSubmit.scala)
+26/12/06 21:41:00 ERROR Executor: Executor launch task task 6.0 in stage 268.0 (TID 2340) failed, reason: Task org.apache.spark.executor.Executor$TaskRunner@6080d62 rejected from java.util.concurrent.ThreadPoolExecutor@18dac12f[Shutting down, pool size = 6, active threads = 6, queued tasks = 0, completed tasks = 2334]
+26/12/06 21:41:00 ERROR Executor: Exception in task 3.0 in stage 268.0 (TID 2337): Java heap space

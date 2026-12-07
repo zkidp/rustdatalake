@@ -1,0 +1,33 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_19__';
+__RDL_BEGIN_19__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 5 (Local Supplier Volume Query, §2.4.5)
+spark-sql (demo)> -- Validation parameters: REGION = 'ASIA', DATE = '1994-01-01'
+spark-sql (demo)> -- Dialect adaptation: none.
+spark-sql (demo)> select
+                >     n_name,
+                >     sum(l_extendedprice * (1 - l_discount)) as revenue
+                > from
+                >     customer,
+                >     orders,
+                >     lineitem,
+                >     supplier,
+                >     nation,
+                >     region
+                > where
+                >     c_custkey = o_custkey
+                >     and l_orderkey = o_orderkey
+                >     and l_suppkey = s_suppkey
+                >     and c_nationkey = s_nationkey
+                >     and s_nationkey = n_nationkey
+                >     and n_regionkey = r_regionkey
+                >     and r_name = 'ASIA'
+                >     and o_orderdate >= date '1994-01-01'
+                >     and o_orderdate < date '1994-01-01' + interval '1' year
+                > group by
+                >     n_name
+                > order by
+                >     revenue desc;
+[249.607s][warning][gc,alloc] Executor task launch worker for task 0.0 in stage 324.0 (TID 3135): Retried waiting for GCLocker too often allocating 4194306 words
+[256.649s][warning][gc,alloc] Executor task launch worker for task 17.0 in stage 324.0 (TID 3152): Retried waiting for GCLocker too often allocating 131074 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_19__';
+spark-sql (demo)> 
