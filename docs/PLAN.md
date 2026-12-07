@@ -1,6 +1,6 @@
 # rustdatalake 开发规划
 
-整个开发拆成 6 个里程碑、24 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+整个开发拆成 7 个里程碑、26 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
 
 ## 里程碑与任务
 
@@ -30,6 +30,8 @@
 |  | T22 镜像体积口径修复 | 无 | 代理 | 与存储后端无关的镜像体积、离线补算 |
 |  | T23 RustFS 分配器回收延迟 A/B | T20 | 代理测量，**开发者本人发上游评论** | `docs/reports/T23.md`、#10059 跟进评论草稿 |
 |  | T24 RustFS 空闲内存回落与缺页定位 | T23 | 代理测量 | `docs/reports/T24.md`，为上游修复 PR 提供依据 |
+| **M7 v1.0 发布** | T25 发布流水线 | 无 | 代理写工作流，**开发者本人发布** | 四平台预编译包、GHCR compactor 镜像、`docs/RELEASE.md` |
+|  | T26 v1.0 文档与版本号 | 无 | 代理 | 英文 README、`README_ZH.md`、`CHANGELOG.md`、版本 1.0.0 |
 
 ## 依赖与并行
 
@@ -115,6 +117,8 @@ graph LR
 | T22 | 已合并（根因是 Docker 29.8.0 改了 containerd 存储下 `.Size` 的含义；主指标改为压缩下载体积：R 398 / M 326 / J 1606 MiB；新增 `rdl bench backfill-image-sizes`） | [#20](https://github.com/zkidp/rustdatalake/pull/20) | [T22](reports/T22.md) |
 | T23 | 已合并：推测成立。设 `MIMALLOC_PURGE_DELAY=100–1000` 后 RustFS 内核态 CPU 降约 64%、缺页降 98% 以上，总 CPU 略低于 MinIO；首字节延迟仍差 1.46 ms，空闲回收未验证。#10059 跟进评论已发布（2026-12-08） | `task/T23-rustfs-purge-delay` | #23 `80fda7d` |
 | T24 | 已合并：`purge_delay=100/1000` 在读取后空闲 60–90 秒随 `allocator_reclaim` 回到基线（+2–2.5 MiB），关闭回收则不回落；推荐方案 B 回到 mimalloc 默认 `1000 ms`。1.0.7 阶段汇总无缺页字段，方案 A 列出 4 处候选分配点 | `task/T24-rustfs-idle-reclaim` | #24 `bff3281` |
+| T25 | 待派发：发布工作流（Linux x86_64/arm64、Windows、macOS 预编译包）与 GHCR compactor 镜像 | `task/T25-release-pipeline` |  |
+| T26 | 待派发：英文 README、中文 README、CHANGELOG、版本号 1.0.0 | `task/T26-v1-docs` |  |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
