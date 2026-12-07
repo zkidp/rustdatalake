@@ -6,6 +6,92 @@ use tokio_postgres::NoTls;
 
 const DEFAULT_RISINGWAVE_ADDR: &str = "127.0.0.1:4566";
 pub(crate) const DEFAULT_TABLE_PATTERN: &str = "demo.orders_*";
+pub(crate) const LOCAL_COMPACTOR_IMAGE: &str = "rdl-compactor:local";
+pub(crate) const COMPACTOR_BUILD_ENV: &str = "RDL_COMPACTOR_BUILD";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CompactorImageSource {
+    /// Pull a digest-pinned prebuilt image from `versions.lock` (`[images].rdl_compactor`).
+    Prebuilt(String),
+    /// Use or build the local `rdl-compactor:local` image from `compactor/Dockerfile`.
+    LocalBuild,
+}
+
+impl CompactorImageSource {
+    pub(crate) fn image(&self) -> &str {
+        match self {
+            Self::Prebuilt(image) => image,
+            Self::LocalBuild => LOCAL_COMPACTOR_IMAGE,
+        }
+    }
+
+    pub(crate) fn is_prebuilt(&self) -> bool {
+        matches!(self, Self::Prebuilt(_))
+    }
+}
+
+pub(crate) fn resolve_compactor_image(versions: &VersionsLock) -> Result<CompactorImageSource> {
+    let build_override = match env::var(COMPACTOR_BUILD_ENV) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            bail!("{COMPACTOR_BUILD_ENV} must be valid Unicode")
+        }
+    };
+    resolve_compactor_image_with_override(versions, build_override.as_deref())
+}
+
+pub(crate) fn resolve_compactor_image_with_override(
+    versions: &VersionsLock,
+    build_override: Option<&str>,
+) -> Result<CompactorImageSource> {
+    if let Some(raw) = build_override {
+        let mode = raw.trim();
+        if mode.eq_ignore_ascii_case("local") {
+            return Ok(CompactorImageSource::LocalBuild);
+        }
+        if !mode.is_empty() {
+            bail!("unsupported {COMPACTOR_BUILD_ENV} value '{mode}'; expected 'local' or unset");
+        }
+    }
+    match versions.optional_image("rdl_compactor")? {
+        Some(image) => Ok(CompactorImageSource::Prebuilt(image.to_owned())),
+        None => Ok(CompactorImageSource::LocalBuild),
+    }
+}
+
+/// Ensure a digest-pinned prebuilt compactor image is cached locally, pulling by digest if absent.
+pub(crate) fn ensure_prebuilt_image_pulled(image: &str) -> Result<()> {
+    let inspect = Process::new("docker")
+        .args(["image", "inspect", image])
+        .output()
+        .context("cannot execute docker image inspect for compactor image")?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+
+    let pull = Process::new("docker")
+        .args(["pull", image])
+        .output()
+        .with_context(|| format!("cannot execute docker pull for compactor image '{image}'"))?;
+    if !pull.status.success() {
+        let stderr = String::from_utf8_lossy(&pull.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "failed to pull prebuilt compactor image '{image}' ({}); \
+                 set {COMPACTOR_BUILD_ENV}=local to build from source instead",
+                pull.status
+            );
+        }
+        bail!(
+            "failed to pull prebuilt compactor image '{image}' ({}): {detail}; \
+             set {COMPACTOR_BUILD_ENV}=local to build from source instead",
+            pull.status
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RisingWaveIcebergSink {
@@ -431,17 +517,21 @@ pub(crate) fn inject_compactor_env(
     command: &mut Process,
     root: &Path,
     versions: &VersionsLock,
+    source: &CompactorImageSource,
 ) -> Result<()> {
-    command.env(
-        "COMPACTOR_BUILDER_IMAGE",
-        versions.image("compactor_builder")?,
-    );
-    command.env(
-        "COMPACTOR_RUNTIME_IMAGE",
-        versions.image("compactor_runtime")?,
-    );
-    if env::var_os("RDL_COMPACTOR_CONTEXT").is_none() {
-        command.env("RDL_COMPACTOR_CONTEXT", root.join("compactor"));
+    command.env("RDL_COMPACTOR_IMAGE", source.image());
+    if !source.is_prebuilt() {
+        command.env(
+            "COMPACTOR_BUILDER_IMAGE",
+            versions.image("compactor_builder")?,
+        );
+        command.env(
+            "COMPACTOR_RUNTIME_IMAGE",
+            versions.image("compactor_runtime")?,
+        );
+        if env::var_os("RDL_COMPACTOR_CONTEXT").is_none() {
+            command.env("RDL_COMPACTOR_CONTEXT", root.join("compactor"));
+        }
     }
     Ok(())
 }
@@ -463,6 +553,10 @@ pub(crate) fn run_compact(
 
     let versions = VersionsLock::read(root)?;
     let _ = ensure_env(&root.join("deploy/.env"), &versions)?;
+    let compactor_source = resolve_compactor_image(&versions)?;
+    if let CompactorImageSource::Prebuilt(image) = &compactor_source {
+        ensure_prebuilt_image_pulled(image)?;
+    }
 
     let compose_files: Vec<_> = [
         "compose.yaml",
@@ -485,12 +579,12 @@ pub(crate) fn run_compact(
     for file in &compose_files {
         command.arg("-f").arg(file);
     }
+    command.args(["--profile", "compaction", "run", "--rm", "--no-deps"]);
+    if compactor_source.is_prebuilt() {
+        // Image was verified/pulled above; never fall back to building from compactor/Dockerfile.
+        command.args(["--pull", "never"]);
+    }
     command.args([
-        "--profile",
-        "compaction",
-        "run",
-        "--rm",
-        "--no-deps",
         "compactor",
         "run-once",
         "--table",
@@ -501,7 +595,7 @@ pub(crate) fn run_compact(
     if let Some(min_files) = min_files {
         command.args(["--min-files", &min_files.to_string()]);
     }
-    inject_compactor_env(&mut command, root, &versions)?;
+    inject_compactor_env(&mut command, root, &versions, &compactor_source)?;
 
     let output = command
         .output()
@@ -575,5 +669,127 @@ mod tests {
     fn ignores_non_iceberg_sinks() {
         let kafka_sql = "CREATE SINK s FROM src WITH (connector = 'kafka', topic = 'orders')";
         assert!(parse_risingwave_iceberg_sink("s", kafka_sql).is_none());
+    }
+
+    #[test]
+    fn resolves_compactor_image_from_versions_lock_and_env_override() {
+        let digest = "a".repeat(64);
+        let prebuilt = format!("ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:{digest}");
+        let builder = format!("rust:1-slim-bookworm@sha256:{}", "b".repeat(64));
+        let runtime = format!("debian:bookworm-slim@sha256:{}", "c".repeat(64));
+
+        // 1. Entry present in versions.lock -> use prebuilt GHCR image by digest.
+        let with_entry = VersionsLock::parse(&format!(
+            "[images]\ncompactor_builder = '{builder}'\ncompactor_runtime = '{runtime}'\nrdl_compactor = '{prebuilt}'\n"
+        ))
+        .unwrap();
+        let resolved = resolve_compactor_image_with_override(&with_entry, None).unwrap();
+        assert_eq!(resolved, CompactorImageSource::Prebuilt(prebuilt.clone()));
+        assert_eq!(resolved.image(), prebuilt);
+        assert!(resolved.is_prebuilt());
+
+        // Empty override behaves the same as unset.
+        assert_eq!(
+            resolve_compactor_image_with_override(&with_entry, Some("  ")).unwrap(),
+            CompactorImageSource::Prebuilt(prebuilt.clone())
+        );
+
+        // 2. Entry absent in versions.lock -> fall back to local build.
+        let without_entry = VersionsLock::parse(&format!(
+            "[images]\ncompactor_builder = '{builder}'\ncompactor_runtime = '{runtime}'\n"
+        ))
+        .unwrap();
+        let resolved = resolve_compactor_image_with_override(&without_entry, None).unwrap();
+        assert_eq!(resolved, CompactorImageSource::LocalBuild);
+        assert_eq!(resolved.image(), LOCAL_COMPACTOR_IMAGE);
+        assert!(!resolved.is_prebuilt());
+
+        // 3. RDL_COMPACTOR_BUILD=local overrides even when versions.lock has rdl_compactor.
+        for override_val in ["local", "LOCAL", " local "] {
+            let resolved =
+                resolve_compactor_image_with_override(&with_entry, Some(override_val)).unwrap();
+            assert_eq!(resolved, CompactorImageSource::LocalBuild);
+            assert_eq!(resolved.image(), LOCAL_COMPACTOR_IMAGE);
+        }
+
+        // Unsupported override values fail explicitly.
+        assert!(resolve_compactor_image_with_override(&with_entry, Some("remote")).is_err());
+
+        // Unpinned rdl_compactor entry fails when prebuilt mode is active.
+        let unpinned =
+            VersionsLock::parse("[images]\nrdl_compactor = 'ghcr.io/zkidp/rdl-compactor:1.0.0'\n")
+                .unwrap();
+        assert!(resolve_compactor_image_with_override(&unpinned, None).is_err());
+        assert_eq!(
+            resolve_compactor_image_with_override(&unpinned, Some("local")).unwrap(),
+            CompactorImageSource::LocalBuild
+        );
+
+        // Current repository versions.lock has rdl_compactor commented out -> LocalBuild.
+        let repo_lock = VersionsLock::parse(include_str!("../../../versions.lock")).unwrap();
+        assert_eq!(
+            resolve_compactor_image_with_override(&repo_lock, None).unwrap(),
+            CompactorImageSource::LocalBuild
+        );
+    }
+
+    #[test]
+    fn inject_compactor_env_sets_expected_variables() {
+        let digest = "d".repeat(64);
+        let prebuilt = format!("ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:{digest}");
+        let builder = format!("rust:1-slim-bookworm@sha256:{}", "e".repeat(64));
+        let runtime = format!("debian:bookworm-slim@sha256:{}", "f".repeat(64));
+        let lock = VersionsLock::parse(&format!(
+            "[images]\ncompactor_builder = '{builder}'\ncompactor_runtime = '{runtime}'\nrdl_compactor = '{prebuilt}'\n"
+        ))
+        .unwrap();
+
+        let mut prebuilt_cmd = Process::new("docker");
+        inject_compactor_env(
+            &mut prebuilt_cmd,
+            Path::new("/tmp/project"),
+            &lock,
+            &CompactorImageSource::Prebuilt(prebuilt.clone()),
+        )
+        .unwrap();
+        let prebuilt_envs: std::collections::HashMap<_, _> = prebuilt_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            prebuilt_envs.get("RDL_COMPACTOR_IMAGE").map(String::as_str),
+            Some(prebuilt.as_str())
+        );
+        assert!(!prebuilt_envs.contains_key("COMPACTOR_BUILDER_IMAGE"));
+        assert!(!prebuilt_envs.contains_key("COMPACTOR_RUNTIME_IMAGE"));
+
+        let mut local_cmd = Process::new("docker");
+        inject_compactor_env(
+            &mut local_cmd,
+            Path::new("/tmp/project"),
+            &lock,
+            &CompactorImageSource::LocalBuild,
+        )
+        .unwrap();
+        let local_envs: std::collections::HashMap<_, _> = local_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            local_envs.get("RDL_COMPACTOR_IMAGE").map(String::as_str),
+            Some(LOCAL_COMPACTOR_IMAGE)
+        );
+        assert_eq!(
+            local_envs
+                .get("COMPACTOR_BUILDER_IMAGE")
+                .map(String::as_str),
+            Some(builder.as_str())
+        );
+        assert_eq!(
+            local_envs
+                .get("COMPACTOR_RUNTIME_IMAGE")
+                .map(String::as_str),
+            Some(runtime.as_str())
+        );
     }
 }

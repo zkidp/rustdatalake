@@ -63,6 +63,18 @@ impl VersionsLock {
             .map(String::as_str)
             .ok_or_else(|| ProjectError::Image(name.into()))
     }
+
+    /// Look up an optional digest-pinned image reference.
+    ///
+    /// Returns `Ok(None)` when the key is absent, `Ok(Some(image))` when present and validly
+    /// pinned to a 64-hex-character sha256 digest, or `Err(ProjectError::Image)` when present
+    /// with an unpinned or malformed value.
+    pub fn optional_image(&self, name: &str) -> Result<Option<&str>, ProjectError> {
+        if !self.images.contains_key(name) {
+            return Ok(None);
+        }
+        self.image(name).map(Some)
+    }
 }
 
 /// A CSPRNG seeded directly from the operating system; returned values must not be logged.
@@ -196,7 +208,19 @@ mod tests {
         let lock = VersionsLock::parse("[images]\nrustfs = 'unpinned'\n").unwrap();
         assert!(lock.image("rustfs").is_err());
         assert!(lock.image("absent").is_err());
+        assert!(lock.optional_image("rustfs").is_err());
+        assert_eq!(lock.optional_image("absent").unwrap(), None);
         assert!(VersionsLock::parse("invalid = [").is_err());
+
+        let pinned = format!(
+            "ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:{}",
+            "a".repeat(64)
+        );
+        let lock = VersionsLock::parse(&format!("[images]\nrdl_compactor = '{pinned}'\n")).unwrap();
+        assert_eq!(
+            lock.optional_image("rdl_compactor").unwrap(),
+            Some(pinned.as_str())
+        );
     }
 
     #[test]

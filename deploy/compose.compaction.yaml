@@ -1,10 +1,12 @@
 # 仅限开发环境，鉴权已关闭。
 # 与 deploy/compose.yaml 一起加载：--profile compaction。
-# 本地构建镜像，不推送到任何镜像仓库。
+# 当 versions.lock 配置了 rdl_compactor 且未设置 RDL_COMPACTOR_BUILD=local 时，
+# rdl 通过 RDL_COMPACTOR_IMAGE 注入预构建 GHCR 镜像并按 digest 拉取；
+# 否则回退到本机构建 rdl-compactor:local。
 services:
   compactor:
     profiles: [compaction]
-    image: rdl-compactor:local
+    image: ${RDL_COMPACTOR_IMAGE:-rdl-compactor:local}
     build:
       context: ${RDL_COMPACTOR_CONTEXT:-../compactor}
       dockerfile: Dockerfile
