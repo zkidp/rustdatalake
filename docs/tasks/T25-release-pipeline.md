@@ -6,6 +6,7 @@
   - `.github/workflows/release.yml`（新增）；
   - `deploy/compose.compaction.yaml`、`crates/rdl-cli/src/compaction.rs`、`crates/rdl-cli/src/lifecycle.rs` 中选择 compactor 镜像的部分；
   - `crates/rdl-common/src/project.rs` 中读取镜像清单的部分（如需要）；
+  - `crates/rdl-cli/src/main.rs` 的 `Cli` 结构体：补上 `#[command(version)]`。T26 发现 `rdl --version` 目前报错 `unexpected argument '--version'`，而本卡的冒烟步骤要用它；
   - 相关单元测试；
   - `docs/RELEASE.md`（新增）、`docs/reports/T25.md`。
 - **性质：** 新增发布工作流，修改 compactor 镜像的来源。不改动任何查询、写入、基准测量代码，不改动 `versions.lock` 中已有的条目。
