@@ -1,0 +1,20 @@
+Time taken: 0.019 seconds, Fetched 1 row(s)
+26/12/06 21:37:26 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/06 21:37:26 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/06 21:37:26 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/06 21:37:26 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/06 21:37:28 ERROR Executor: Exception in task 1.0 in stage 71.0 (TID 879)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:37:28 ERROR Executor: Exception in task 0.0 in stage 71.0 (TID 878)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:37:28 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#374,Executor task launch worker for task 0.0 in stage 71.0 (TID 878),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:37:28 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#118,Executor task launch worker for task 1.0 in stage 71.0 (TID 879),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:37:28 WARN TaskSetManager: Lost task 1.0 in stage 71.0 (TID 879) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+26/12/06 21:37:28 ERROR TaskSetManager: Task 1 in stage 71.0 failed 1 times; aborting job
+Job aborted due to stage failure: Task 1 in stage 71.0 failed 1 times, most recent failure: Lost task 1.0 in stage 71.0 (TID 879) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:
+[INTERNAL_ERROR] No active or default Spark session found SQLSTATE: XX000

@@ -1,0 +1,73 @@
+Time taken: 0.015 seconds, Fetched 1 row(s)
+26/12/06 21:46:56 WARN TaskMemoryManager: Failed to allocate a page (33554432 bytes), try again.
+26/12/06 21:46:57 WARN TaskMemoryManager: Failed to allocate a page (67108864 bytes), try again.
+Exception in thread "Spark Context Cleaner" java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 2.0 in stage 268.0 (TID 2501)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 4.0 in stage 268.0 (TID 2503)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 1.0 in stage 268.0 (TID 2500)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 0.0 in stage 268.0 (TID 2499)
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 3.0 in stage 268.0 (TID 2502)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR Executor: Exception in task 5.0 in stage 268.0 (TID 2504)
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#124,Executor task launch worker for task 5.0 in stage 268.0 (TID 2504),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#125,Executor task launch worker for task 2.0 in stage 268.0 (TID 2501),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#123,Executor task launch worker for task 4.0 in stage 268.0 (TID 2503),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#121,Executor task launch worker for task 3.0 in stage 268.0 (TID 2502),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#126,Executor task launch worker for task 0.0 in stage 268.0 (TID 2499),5,main]
+java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096) ~[?:?]
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.scheduler.Task.run(Task.scala:147) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83) ~[spark-common-utils_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876) ~[spark-core_2.13-4.1.4.jar:4.1.4]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642) ~[?:?]
+	at java.base/java.lang.Thread.run(Thread.java:1583) [?:?]
+Caused by: java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 ERROR SparkUncaughtExceptionHandler: Uncaught exception in thread Thread[#122,Executor task launch worker for task 1.0 in stage 268.0 (TID 2500),5,main]
+java.lang.OutOfMemoryError: Java heap space
+26/12/06 21:47:00 WARN TaskSetManager: Lost task 1.0 in stage 268.0 (TID 2500) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+26/12/06 21:47:00 ERROR TaskSetManager: Task 1 in stage 268.0 failed 1 times; aborting job
+26/12/06 21:47:00 WARN TaskSetManager: Lost task 0.0 in stage 268.0 (TID 2499) (920a382e2802 executor driver): java.lang.IllegalArgumentException: Self-suppression not permitted
+	at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1096)
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:188)
+	at org.apache.spark.scheduler.Task.run(Task.scala:147)
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83)
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97)
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876)
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144)
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642)
+	at java.base/java.lang.Thread.run(Thread.java:1583)
+Caused by: java.lang.OutOfMemoryError: Java heap space
+
+Job aborted due to stage failure: Task 1 in stage 268.0 failed 1 times, most recent failure: Lost task 1.0 in stage 268.0 (TID 2500) (920a382e2802 executor driver): java.lang.OutOfMemoryError: Java heap space
+
+Driver stacktrace:
+[INTERNAL_ERROR] No active or default Spark session found SQLSTATE: XX000

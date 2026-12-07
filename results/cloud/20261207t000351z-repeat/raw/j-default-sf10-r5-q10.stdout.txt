@@ -1,0 +1,41 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_8__';
+__RDL_BEGIN_8__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 10 (Returned Item Reporting Query, §2.4.10)
+spark-sql (demo)> -- Validation parameters: DATE = '1993-10-01'
+spark-sql (demo)> -- Dialect adaptation: applied `limit 20` corresponding to specification row limit (`:n 20`).
+spark-sql (demo)> select
+                >     c_custkey,
+                >     c_name,
+                >     sum(l_extendedprice * (1 - l_discount)) as revenue,
+                >     c_acctbal,
+                >     n_name,
+                >     c_address,
+                >     c_phone,
+                >     c_comment
+                > from
+                >     customer,
+                >     orders,
+                >     lineitem,
+                >     nation
+                > where
+                >     c_custkey = o_custkey
+                >     and l_orderkey = o_orderkey
+                >     and o_orderdate >= date '1993-10-01'
+                >     and o_orderdate < date '1993-10-01' + interval '3' month
+                >     and l_returnflag = 'R'
+                >     and c_nationkey = n_nationkey
+                > group by
+                >     c_custkey,
+                >     c_name,
+                >     c_acctbal,
+                >     c_phone,
+                >     n_name,
+                >     c_address,
+                >     c_comment
+                > order by
+                >     revenue desc
+                > limit 20;
+[85.600s][warning][gc,alloc] Executor task launch worker for task 4.0 in stage 124.0 (TID 889): Retried waiting for GCLocker too often allocating 4194306 words
+[85.621s][warning][gc,alloc] Executor task launch worker for task 4.0 in stage 124.0 (TID 889): Retried waiting for GCLocker too often allocating 4194306 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_8__';
+spark-sql (demo)> 

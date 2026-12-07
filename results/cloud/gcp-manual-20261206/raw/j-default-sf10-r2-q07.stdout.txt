@@ -1,0 +1,51 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_7__';
+__RDL_BEGIN_7__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 7 (Volume Shipping Query, §2.4.7)
+spark-sql (demo)> -- Validation parameters: NATION1 = 'FRANCE', NATION2 = 'GERMANY'
+spark-sql (demo)> -- Dialect adaptation: none.
+spark-sql (demo)> select
+                >     supp_nation,
+                >     cust_nation,
+                >     l_year,
+                >     sum(volume) as revenue
+                > from
+                >     (
+                >         select
+                >             n1.n_name as supp_nation,
+                >             n2.n_name as cust_nation,
+                >             extract(year from l_shipdate) as l_year,
+                >             l_extendedprice * (1 - l_discount) as volume
+                >         from
+                >             supplier,
+                >             lineitem,
+                >             orders,
+                >             customer,
+                >             nation n1,
+                >             nation n2
+                >         where
+                >             s_suppkey = l_suppkey
+                >             and o_orderkey = l_orderkey
+                >             and c_custkey = o_custkey
+                >             and s_nationkey = n1.n_nationkey
+                >             and c_nationkey = n2.n_nationkey
+                >             and (
+                >                 (n1.n_name = 'FRANCE' and n2.n_name = 'GERMANY')
+                >                 or (n1.n_name = 'GERMANY' and n2.n_name = 'FRANCE')
+                >             )
+                >             and l_shipdate between date '1995-01-01' and date '1996-12-31'
+                >     ) as shipping
+                > group by
+                >     supp_nation,
+                >     cust_nation,
+                >     l_year
+                > order by
+                >     supp_nation,
+                >     cust_nation,
+                >     l_year;
+[51.290s][warning][gc,alloc] Executor task launch worker for task 5.0 in stage 93.0 (TID 848): Retried waiting for GCLocker too often allocating 4194306 words
+[51.379s][warning][gc,alloc] Executor task launch worker for task 2.0 in stage 93.0 (TID 845): Retried waiting for GCLocker too often allocating 4194306 words
+[51.383s][warning][gc,alloc] Executor task launch worker for task 1.0 in stage 93.0 (TID 844): Retried waiting for GCLocker too often allocating 4194306 words
+[51.394s][warning][gc,alloc] Executor task launch worker for task 4.0 in stage 93.0 (TID 847): Retried waiting for GCLocker too often allocating 4194306 words
+[51.402s][warning][gc,alloc] Executor task launch worker for task 2.0 in stage 93.0 (TID 845): Retried waiting for GCLocker too often allocating 4194306 words
+[51.675s][warning][gc,alloc] Executor task launch worker for task 0.0 in stage 93.0 (TID 843): Retried waiting for GCLocker too often allocating 8388610 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_7__';

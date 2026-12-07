@@ -1,0 +1,30 @@
+spark-sql (demo)> SELECT '__RDL_BEGIN_6__';
+__RDL_BEGIN_6__
+spark-sql (demo)> -- Source: TPC-H Specification v3.0.1, Query 4 (Order Priority Checking Query, §2.4.4)
+spark-sql (demo)> -- Validation parameters: DATE = '1993-07-01'
+spark-sql (demo)> -- Dialect adaptation: none.
+spark-sql (demo)> select
+                >     o_orderpriority,
+                >     count(*) as order_count
+                > from
+                >     orders
+                > where
+                >     o_orderdate >= date '1993-07-01'
+                >     and o_orderdate < date '1993-07-01' + interval '3' month
+                >     and exists (
+                >         select
+                >             *
+                >         from
+                >             lineitem
+                >         where
+                >             l_orderkey = o_orderkey
+                >             and l_commitdate < l_receiptdate
+                >     )
+                > group by
+                >     o_orderpriority
+                > order by
+                >     o_orderpriority;
+[52.021s][warning][gc,alloc] Executor task launch worker for task 5.0 in stage 80.0 (TID 698): Retried waiting for GCLocker too often allocating 8388610 words
+[52.021s][warning][gc,alloc] Executor task launch worker for task 3.0 in stage 80.0 (TID 696): Retried waiting for GCLocker too often allocating 8388610 words
+spark-sql (demo)> SELECT '__RDL_QUERY_DONE_6__';
+__RDL_QUERY_DONE_6__
