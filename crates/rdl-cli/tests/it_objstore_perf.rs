@@ -45,6 +45,7 @@ const RELAXED_CPUS: f64 = 2.0;
 const BASELINE_CPUS: f64 = 0.75;
 const TARGET_PARTITIONS: usize = 2;
 const IDLE_PROBE_SECS: u64 = 10;
+const AB_POST_WARM_IDLE_SECS: u64 = 60;
 
 const OVERRIDDEN_ENV_KEYS: [&str; 17] = [
     "RDL_ENV_FILE",
@@ -410,6 +411,92 @@ fn it_objstore_perf() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcFaultStat {
+    minflt: u64,
+    majflt: u64,
+}
+
+impl ProcFaultStat {
+    fn delta(&self, before: &Self) -> Self {
+        Self {
+            minflt: self.minflt.saturating_sub(before.minflt),
+            majflt: self.majflt.saturating_sub(before.majflt),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MemSnapshot {
+    cgroup_current_bytes: Option<u64>,
+    cgroup_anon_bytes: Option<u64>,
+    cgroup_file_bytes: Option<u64>,
+    rss_anon_bytes: Option<u64>,
+    vm_rss_bytes: Option<u64>,
+}
+
+fn container_host_pid(container_id: &str) -> Option<u32> {
+    let out = Command::new("docker")
+        .args(["inspect", "--format", "{{.State.Pid}}", container_id])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn parse_proc_stat_faults(content: &str) -> Option<ProcFaultStat> {
+    // `/proc/<pid>/stat` field 2 is `(comm)` which may contain spaces or parens,
+    // so split after the last `')'`. Field 10 (`minflt`) is index 7 after `')'`,
+    // and field 12 (`majflt`) is index 9.
+    let (_, rest) = content.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let minflt = fields.nth(7)?.parse::<u64>().ok()?;
+    let majflt = fields.nth(1)?.parse::<u64>().ok()?;
+    Some(ProcFaultStat { minflt, majflt })
+}
+
+fn read_proc_faults(host_pid: u32) -> Option<ProcFaultStat> {
+    let content = fs::read_to_string(format!("/proc/{host_pid}/stat")).ok()?;
+    parse_proc_stat_faults(&content)
+}
+
+fn parse_proc_status_kib(content: &str, key: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix(key) else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return Some(kib.saturating_mul(1024));
+    }
+    None
+}
+
+fn read_mem_snapshot(cgroup: Option<&CgroupPaths>, host_pid: Option<u32>) -> MemSnapshot {
+    let cg_mem = cgroup.and_then(CgroupPaths::read_mem_stat);
+    let status_text =
+        host_pid.and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok());
+    let rss_anon_bytes = status_text
+        .as_deref()
+        .and_then(|s| parse_proc_status_kib(s, "RssAnon:"));
+    let vm_rss_bytes = status_text
+        .as_deref()
+        .and_then(|s| parse_proc_status_kib(s, "VmRSS:"));
+    MemSnapshot {
+        cgroup_current_bytes: cg_mem.map(|m| m.current_bytes),
+        cgroup_anon_bytes: cg_mem.map(|m| m.anon_bytes),
+        cgroup_file_bytes: cg_mem.map(|m| m.file_bytes),
+        rss_anon_bytes,
+        vm_rss_bytes,
+    }
+}
+
+fn format_mib_opt(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "-".into(), |b| format!("{:.1}", b as f64 / 1048576.0))
+}
+
 #[derive(Clone, Debug)]
 struct ProcIoDelta {
     rchar: u64,
@@ -497,10 +584,165 @@ struct AbCellSummary {
     sum_throttled_ms: f64,
     proxy_ttfb_p50_ms: f64,
     proxy_total_p50_ms: f64,
+    q8_direct_minflt: Option<u64>,
+    q8_warm1_minflt: Option<u64>,
+    q8_warm1_reqs: usize,
+    q8_warm1_range_reqs: usize,
     sweep_4m_wall_ms: f64,
+    sweep_4m_user_ms: f64,
     sweep_4m_sys_ms: f64,
+    sweep_4m_minflt: Option<u64>,
     sweep_4m_proc_io: Option<ProcIoDelta>,
+    mem_after_seed: MemSnapshot,
+    mem_after_warm: MemSnapshot,
+    mem_after_idle_60s: MemSnapshot,
+    mem_after_sweep: MemSnapshot,
 }
+
+const T20_AB_CELLS: [AbCellSpec; 10] = [
+    AbCellSpec {
+        name: "R_baseline_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_direct_read_copy",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_OBJECT_MMAP_READ_METHOD", "direct_read_copy")],
+    },
+    AbCellSpec {
+        name: "R_mmap_disabled",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_OBJECT_MMAP_READ_ENABLE", "false")],
+    },
+    AbCellSpec {
+        name: "R_buffer_analytics",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_BUFFER_PROFILE", "DataAnalytics")],
+    },
+    AbCellSpec {
+        name: "R_console_off",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_CONSOLE_ENABLE", "false")],
+    },
+    AbCellSpec {
+        name: "R_codec_streaming",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", "on"),
+            ("RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE", "true"),
+        ],
+    },
+    AbCellSpec {
+        name: "R_skip_bitrot_diag",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("RUSTFS_OBJECT_GET_SKIP_BITROT_VERIFY", "true")],
+    },
+    AbCellSpec {
+        name: "R_fresh_2.00_cpu",
+        kind: StackKind::R,
+        cpus: RELAXED_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "M_baseline_0.75",
+        kind: StackKind::M,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "M_fresh_2.00_cpu",
+        kind: StackKind::M,
+        cpus: RELAXED_CPUS,
+        extra_env: &[],
+    },
+];
+
+// T23: RustFS mimalloc purge_delay A/B matrix (10 primary cells + 2 noise-estimate repeats).
+const T23_AB_CELLS: [AbCellSpec; 12] = [
+    AbCellSpec {
+        name: "R_baseline_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_purge_10_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "10")],
+    },
+    AbCellSpec {
+        name: "R_purge_100_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "100")],
+    },
+    AbCellSpec {
+        name: "R_purge_1000_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "1000")],
+    },
+    AbCellSpec {
+        name: "R_purge_never_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "-1")],
+    },
+    AbCellSpec {
+        name: "R_purge_never_drc_0.75",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[
+            ("MIMALLOC_PURGE_DELAY", "-1"),
+            ("RUSTFS_OBJECT_MMAP_READ_METHOD", "direct_read_copy"),
+        ],
+    },
+    AbCellSpec {
+        name: "M_baseline_0.75",
+        kind: StackKind::M,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_fresh_2.00",
+        kind: StackKind::R,
+        cpus: RELAXED_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_fresh_purge_never_2.00",
+        kind: StackKind::R,
+        cpus: RELAXED_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "-1")],
+    },
+    AbCellSpec {
+        name: "M_fresh_2.00",
+        kind: StackKind::M,
+        cpus: RELAXED_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_baseline_0.75_rep2",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[],
+    },
+    AbCellSpec {
+        name: "R_purge_never_0.75_rep2",
+        kind: StackKind::R,
+        cpus: BASELINE_CPUS,
+        extra_env: &[("MIMALLOC_PURGE_DELAY", "-1")],
+    },
+];
 
 #[test]
 #[ignore = "requires Docker Compose, cgroup v2 (rdl-dev), and SF1 TPC-H reference answers"]
@@ -510,71 +752,13 @@ fn it_objstore_perf_ab() -> Result<()> {
         .context("load bench/profiles/local.toml")?;
     let locked = LockedImages::load_from_project(&repo).context("load versions.lock")?;
 
-    let cells = [
-        AbCellSpec {
-            name: "R_baseline_0.75",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[],
-        },
-        AbCellSpec {
-            name: "R_direct_read_copy",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[("RUSTFS_OBJECT_MMAP_READ_METHOD", "direct_read_copy")],
-        },
-        AbCellSpec {
-            name: "R_mmap_disabled",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[("RUSTFS_OBJECT_MMAP_READ_ENABLE", "false")],
-        },
-        AbCellSpec {
-            name: "R_buffer_analytics",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[("RUSTFS_BUFFER_PROFILE", "DataAnalytics")],
-        },
-        AbCellSpec {
-            name: "R_console_off",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[("RUSTFS_CONSOLE_ENABLE", "false")],
-        },
-        AbCellSpec {
-            name: "R_codec_streaming",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[
-                ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", "on"),
-                ("RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE", "true"),
-            ],
-        },
-        AbCellSpec {
-            name: "R_skip_bitrot_diag",
-            kind: StackKind::R,
-            cpus: BASELINE_CPUS,
-            extra_env: &[("RUSTFS_OBJECT_GET_SKIP_BITROT_VERIFY", "true")],
-        },
-        AbCellSpec {
-            name: "R_fresh_2.00_cpu",
-            kind: StackKind::R,
-            cpus: RELAXED_CPUS,
-            extra_env: &[],
-        },
-        AbCellSpec {
-            name: "M_baseline_0.75",
-            kind: StackKind::M,
-            cpus: BASELINE_CPUS,
-            extra_env: &[],
-        },
-        AbCellSpec {
-            name: "M_fresh_2.00_cpu",
-            kind: StackKind::M,
-            cpus: RELAXED_CPUS,
-            extra_env: &[],
-        },
-    ];
+    let suite = std::env::var("RDL_AB_SUITE").unwrap_or_else(|_| "all".to_owned());
+    let cells: Vec<&'static AbCellSpec> = match suite.as_str() {
+        "t20" => T20_AB_CELLS.iter().collect(),
+        "t23" => T23_AB_CELLS.iter().collect(),
+        "all" => T20_AB_CELLS.iter().chain(T23_AB_CELLS.iter()).collect(),
+        other => anyhow::bail!("unknown RDL_AB_SUITE={other:?} (expected t20, t23, or all)"),
+    };
 
     // Prepare all stack configs on the single main thread before creating the Tokio runtime.
     let mut prepared = Vec::with_capacity(cells.len());
@@ -592,7 +776,7 @@ fn it_objstore_perf_ab() -> Result<()> {
         let proxy_url = format!("http://{}", proxy_listener.local_addr()?);
         let cfg_direct = stack.load_config(&[])?;
         let cfg_proxy = stack.load_config(&[("RDL_S3_ENDPOINT", &proxy_url)])?;
-        prepared.push((cell, stack, proxy_listener, cfg_direct, cfg_proxy));
+        prepared.push((*cell, stack, proxy_listener, cfg_direct, cfg_proxy));
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -601,7 +785,10 @@ fn it_objstore_perf_ab() -> Result<()> {
     let target_queries = runtime.block_on(load_target_queries(&repo))?;
 
     println!("================================================================");
-    println!("T20 A/B Matrix: Single-Variable RustFS Knobs & True Fresh-Start 2.00 CPU H1");
+    println!(
+        "Object-Store A/B Matrix (suite={suite}, cells={})",
+        prepared.len()
+    );
     println!("================================================================\n");
 
     let mut summaries = Vec::with_capacity(prepared.len());
@@ -621,13 +808,15 @@ fn it_objstore_perf_ab() -> Result<()> {
             stack.up()?;
             let cid = stack.objstore_container_id()?;
             let cgroup = CgroupPaths::for_container(&cid);
+            let host_pid = container_host_pid(&cid);
             runtime.block_on(async {
                 println!(
-                    "--- Cell: {} (cpus={:.2}, env={:?}, cpu.max={:?}) ---",
+                    "--- Cell: {} (cpus={:.2}, env={:?}, cpu.max={:?}, pid={:?}) ---",
                     cell.name,
                     cell.cpus,
                     cell.extra_env,
-                    cgroup.as_ref().and_then(CgroupPaths::read_cpu_max)
+                    cgroup.as_ref().and_then(CgroupPaths::read_cpu_max),
+                    host_pid
                 );
                 rdl_init::step_buckets_with_health(&cfg_direct, &health).await?;
                 rdl_init::step_bootstrap(&cfg_direct).await?;
@@ -641,9 +830,17 @@ fn it_objstore_perf_ab() -> Result<()> {
                 )
                 .await?;
                 let inventory = collect_table_inventory(&cfg_direct).await?;
+                let mem_after_seed = read_mem_snapshot(cgroup.as_ref(), host_pid);
 
-                // 1. Direct 8-query measurement (1 cold + 3 warm).
-                let rows = run_direct_queries(&cfg_direct, cgroup.as_ref(), &target_queries).await?;
+                // 1. Direct 8-query measurement (1 cold + 3 warm) + minflt delta.
+                let faults_q8_before = host_pid.and_then(read_proc_faults);
+                let rows =
+                    run_direct_queries(&cfg_direct, cgroup.as_ref(), &target_queries).await?;
+                let faults_q8_after = host_pid.and_then(read_proc_faults);
+                let q8_direct_minflt = match (faults_q8_before, faults_q8_after) {
+                    (Some(a), Some(b)) => Some(b.delta(&a).minflt),
+                    _ => None,
+                };
                 print_query_table(cell.name, &rows);
                 let sum_exec_ms: f64 = rows.iter().map(|r| r.warm_exec_median_ms).sum();
                 let sum_cpu_ms: f64 = rows.iter().filter_map(|r| r.warm_cpu_median_ms).sum();
@@ -652,12 +849,42 @@ fn it_objstore_perf_ab() -> Result<()> {
                 let sum_throttled_ms: f64 =
                     rows.iter().filter_map(|r| r.warm_throttled_median_ms).sum();
 
-                // 2. Proxy warm-round TTFB & Total latency.
+                let mem_after_warm = read_mem_snapshot(cgroup.as_ref(), host_pid);
+                println!(
+                    "  Memory after seed: cgroup_anon={} MiB, RssAnon={} MiB, cgroup_total={} MiB, file={} MiB",
+                    format_mib_opt(mem_after_seed.cgroup_anon_bytes),
+                    format_mib_opt(mem_after_seed.rss_anon_bytes),
+                    format_mib_opt(mem_after_seed.cgroup_current_bytes),
+                    format_mib_opt(mem_after_seed.cgroup_file_bytes),
+                );
+                println!(
+                    "  Memory after warm: cgroup_anon={} MiB, RssAnon={} MiB, cgroup_total={} MiB, file={} MiB",
+                    format_mib_opt(mem_after_warm.cgroup_anon_bytes),
+                    format_mib_opt(mem_after_warm.rss_anon_bytes),
+                    format_mib_opt(mem_after_warm.cgroup_current_bytes),
+                    format_mib_opt(mem_after_warm.cgroup_file_bytes),
+                );
+
+                // Wait 60s idle after warm queries to measure memory retention / reclaim.
+                for elapsed in [20u64, 40, AB_POST_WARM_IDLE_SECS] {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let snap = read_mem_snapshot(cgroup.as_ref(), host_pid);
+                    println!(
+                        "  Memory idle +{elapsed}s: cgroup_anon={} MiB, RssAnon={} MiB, VmRSS={} MiB",
+                        format_mib_opt(snap.cgroup_anon_bytes),
+                        format_mib_opt(snap.rss_anon_bytes),
+                        format_mib_opt(snap.vm_rss_bytes),
+                    );
+                }
+                let mem_after_idle_60s = read_mem_snapshot(cgroup.as_ref(), host_pid);
+
+                // 2. Proxy warm-round TTFB & Total latency + exact 1-warm-pass minflt delta.
                 let proxy = start_keepalive_timing_proxy(proxy_listener, upstream)?;
                 let ctx_proxy = connect_with_partitions(&cfg_proxy, TARGET_PARTITIONS).await?;
                 for (q, sql, expected) in &target_queries {
-                    let res = tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
-                        .await??;
+                    let res =
+                        tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
+                            .await??;
                     let actual = from_arrow_batches(&res.batches)?;
                     ensure!(matches!(
                         compare_results(expected, &actual, q.order),
@@ -665,22 +892,31 @@ fn it_objstore_perf_ab() -> Result<()> {
                     ));
                 }
                 proxy.clear();
+                let faults_warm1_before = host_pid.and_then(read_proc_faults);
                 for (q, sql, expected) in &target_queries {
                     proxy.set_tag(q.name);
-                    let res = tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
-                        .await??;
+                    let res =
+                        tokio::time::timeout(QUERY_TIMEOUT, rdl_sql::run_query(&ctx_proxy, sql))
+                            .await??;
                     let actual = from_arrow_batches(&res.batches)?;
                     ensure!(matches!(
                         compare_results(expected, &actual, q.order),
                         QueryStatus::Match
                     ));
                 }
+                let faults_warm1_after = host_pid.and_then(read_proc_faults);
+                let q8_warm1_minflt = match (faults_warm1_before, faults_warm1_after) {
+                    (Some(a), Some(b)) => Some(b.delta(&a).minflt),
+                    _ => None,
+                };
                 let recs = proxy.take();
+                let q8_warm1_reqs = recs.len();
                 let mut ttfbs: Vec<f64> = recs
                     .iter()
                     .filter(|r| r.method == "GET" && r.range.is_some())
                     .map(|r| r.ttfb_us as f64 / 1000.0)
                     .collect();
+                let q8_warm1_range_reqs = ttfbs.len();
                 let mut totals: Vec<f64> = recs
                     .iter()
                     .filter(|r| r.method == "GET" && r.range.is_some())
@@ -690,8 +926,17 @@ fn it_objstore_perf_ab() -> Result<()> {
                 totals.sort_by(f64::total_cmp);
                 let proxy_ttfb_p50_ms = percentile_sorted(&ttfbs, 0.50);
                 let proxy_total_p50_ms = percentile_sorted(&totals, 0.50);
+                println!(
+                    "  8q minflt: direct(1c+3w)={:?}, warm1={:?} (reqs={}, range_reqs={}, per_req={:.1}, per_range={:.1})",
+                    q8_direct_minflt,
+                    q8_warm1_minflt,
+                    q8_warm1_reqs,
+                    q8_warm1_range_reqs,
+                    q8_warm1_minflt.unwrap_or(0) as f64 / q8_warm1_reqs.max(1) as f64,
+                    q8_warm1_minflt.unwrap_or(0) as f64 / q8_warm1_range_reqs.max(1) as f64,
+                );
 
-                // 3. 30x 4 MiB single-stream sweep with /proc/1/io syscall & ctxt-switch delta.
+                // 3. 30x 4 MiB single-stream sweep with minflt + /proc/1/io delta.
                 let fio = inventory
                     .file_ios
                     .get("lineitem")
@@ -712,6 +957,7 @@ fn it_objstore_perf_ab() -> Result<()> {
                     })
                     .collect();
                 let proc_before = read_container_proc_io(&cid);
+                let faults_sweep_before = host_pid.and_then(read_proc_faults);
                 let sweep = run_range_tasks(
                     &format!("{} 4MiB", cell.name),
                     tasks,
@@ -720,7 +966,13 @@ fn it_objstore_perf_ab() -> Result<()> {
                     1,
                 )
                 .await?;
+                let faults_sweep_after = host_pid.and_then(read_proc_faults);
                 let proc_after = read_container_proc_io(&cid);
+                let mem_after_sweep = read_mem_snapshot(cgroup.as_ref(), host_pid);
+                let sweep_4m_minflt = match (faults_sweep_before, faults_sweep_after) {
+                    (Some(a), Some(b)) => Some(b.delta(&a).minflt),
+                    _ => None,
+                };
                 let sweep_4m_proc_io = match (proc_before, proc_after) {
                     (Some(a), Some(b)) => Some(b.delta(&a)),
                     _ => None,
@@ -737,7 +989,18 @@ fn it_objstore_perf_ab() -> Result<()> {
                         pio.nonvoluntary_cs,
                     );
                 }
+                let sweep_4m_user_ms = sweep.cpu.map_or(0.0, |c| c.user_usec as f64 / 1000.0);
                 let sweep_4m_sys_ms = sweep.cpu.map_or(0.0, |c| c.system_usec as f64 / 1000.0);
+                println!(
+                    "  4MiB x30 wall={:.1}ms, user={:.1}ms, sys={:.1}ms, minflt={:?} ({:.1}/req), post_sweep_anon={} MiB, RssAnon={} MiB",
+                    sweep.wall_ms,
+                    sweep_4m_user_ms,
+                    sweep_4m_sys_ms,
+                    sweep_4m_minflt,
+                    sweep_4m_minflt.unwrap_or(0) as f64 / 30.0,
+                    format_mib_opt(mem_after_sweep.cgroup_anon_bytes),
+                    format_mib_opt(mem_after_sweep.rss_anon_bytes),
+                );
 
                 Ok(AbCellSummary {
                     name: cell.name,
@@ -749,9 +1012,19 @@ fn it_objstore_perf_ab() -> Result<()> {
                     sum_throttled_ms,
                     proxy_ttfb_p50_ms,
                     proxy_total_p50_ms,
+                    q8_direct_minflt,
+                    q8_warm1_minflt,
+                    q8_warm1_reqs,
+                    q8_warm1_range_reqs,
                     sweep_4m_wall_ms: sweep.wall_ms,
+                    sweep_4m_user_ms,
                     sweep_4m_sys_ms,
+                    sweep_4m_minflt,
                     sweep_4m_proc_io,
+                    mem_after_seed,
+                    mem_after_warm,
+                    mem_after_idle_60s,
+                    mem_after_sweep,
                 })
             })
         })();
@@ -762,25 +1035,22 @@ fn it_objstore_perf_ab() -> Result<()> {
     }
 
     println!("\n================================================================");
-    println!("T20 A/B MATRIX SUMMARY (8 Queries Warm Exec Median Sum)");
+    println!("A/B MATRIX SUMMARY — PERFORMANCE & CPU (suite={suite})");
     println!("================================================================");
     println!(
-        "| Cell | CPUs | 8q Exec Sum (ms) | Obj CPU (ms) | User/Sys (ms) | Throttled (ms) | GET TTFB p50 (ms) | GET Total p50 (ms) | 4MiB x30 Wall (ms) | 4MiB Sys (ms) | 4MiB rchar (MiB) | 4MiB syscr/syscw | 4MiB vol_cs |"
+        "| Cell | CPUs | 8q Exec Sum (ms) | Obj CPU (ms) | User/Sys (ms) | Throttled (ms) | GET TTFB p50 (ms) | GET Total p50 (ms) | 4MiB x30 Wall (ms) | 4MiB User/Sys (ms) | 4MiB syscr/syscw | 4MiB vol_cs |"
     );
-    println!(
-        "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |"
-    );
+    println!("| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |");
     for s in &summaries {
-        let (rchar_s, sys_io_s, vcs_s) = match &s.sweep_4m_proc_io {
+        let (sys_io_s, vcs_s) = match &s.sweep_4m_proc_io {
             Some(p) => (
-                format!("{:.1}", p.rchar as f64 / 1048576.0),
                 format!("{}/{}", p.syscr, p.syscw),
                 format!("{}", p.voluntary_cs),
             ),
-            None => ("-".into(), "-".into(), "-".into()),
+            None => ("-".into(), "-".into()),
         };
         println!(
-            "| {} | {:.2} | {:.1} | {:.1} | {:.1}/{:.1} | {:.1} | {:.2} | {:.2} | {:.1} | {:.1} | {} | {} | {} |",
+            "| {} | {:.2} | {:.1} | {:.1} | {:.1}/{:.1} | {:.1} | {:.2} | {:.2} | {:.1} | {:.1}/{:.1} | {} | {} |",
             s.name,
             s.cpus,
             s.sum_exec_ms,
@@ -791,13 +1061,70 @@ fn it_objstore_perf_ab() -> Result<()> {
             s.proxy_ttfb_p50_ms,
             s.proxy_total_p50_ms,
             s.sweep_4m_wall_ms,
+            s.sweep_4m_user_ms,
             s.sweep_4m_sys_ms,
-            rchar_s,
             sys_io_s,
             vcs_s,
         );
     }
+
+    println!("\n================================================================");
+    println!("A/B MATRIX SUMMARY — MINOR PAGE FAULTS & MEMORY (suite={suite})");
+    println!("================================================================");
+    println!(
+        "| Cell | 8q Direct minflt (1c+3w) | 8q Warm1 minflt (per req / per range) | 4MiB x30 minflt (/req) | Seed anon/RssAnon (MiB) | Warm anon/RssAnon (MiB) | Idle+60s anon/RssAnon (MiB) | PostSweep anon/RssAnon (MiB) |"
+    );
+    println!("| --- | ---: | --- | --- | --- | --- | --- | --- |");
+    for s in &summaries {
+        let q8_dir_s = s
+            .q8_direct_minflt
+            .map_or_else(|| "-".into(), |v| v.to_string());
+        let q8_w1_s = s.q8_warm1_minflt.map_or_else(
+            || "-".into(),
+            |v| {
+                format!(
+                    "{v} ({:.1} / {:.1})",
+                    v as f64 / s.q8_warm1_reqs.max(1) as f64,
+                    v as f64 / s.q8_warm1_range_reqs.max(1) as f64,
+                )
+            },
+        );
+        let sw_mf_s = s
+            .sweep_4m_minflt
+            .map_or_else(|| "-".into(), |v| format!("{v} ({:.1})", v as f64 / 30.0));
+        println!(
+            "| {} | {} | {} | {} | {}/{} | {}/{} | {}/{} | {}/{} |",
+            s.name,
+            q8_dir_s,
+            q8_w1_s,
+            sw_mf_s,
+            format_mib_opt(s.mem_after_seed.cgroup_anon_bytes),
+            format_mib_opt(s.mem_after_seed.rss_anon_bytes),
+            format_mib_opt(s.mem_after_warm.cgroup_anon_bytes),
+            format_mib_opt(s.mem_after_warm.rss_anon_bytes),
+            format_mib_opt(s.mem_after_idle_60s.cgroup_anon_bytes),
+            format_mib_opt(s.mem_after_idle_60s.rss_anon_bytes),
+            format_mib_opt(s.mem_after_sweep.cgroup_anon_bytes),
+            format_mib_opt(s.mem_after_sweep.rss_anon_bytes),
+        );
+    }
     Ok(())
+}
+
+#[test]
+fn parse_proc_parsers_handle_linux_stat_and_status() {
+    let stat = "12345 (rustfs worker) S 1 1 1 0 -1 4194560 8890 0 3 0 12 8 0 0 20 0 13 0";
+    let faults = parse_proc_stat_faults(stat).expect("parse stat");
+    assert_eq!(faults.minflt, 8890);
+    assert_eq!(faults.majflt, 3);
+
+    let status =
+        "Name:\trustfs\nVmRSS:\t   41200 kB\nRssAnon:\t   22420 kB\nRssFile:\t   18780 kB\n";
+    assert_eq!(
+        parse_proc_status_kib(status, "RssAnon:"),
+        Some(22420 * 1024)
+    );
+    assert_eq!(parse_proc_status_kib(status, "VmRSS:"), Some(41200 * 1024));
 }
 
 async fn load_target_queries(repo: &Path) -> Result<Vec<(&'static TpchQuery, String, ResultSet)>> {
