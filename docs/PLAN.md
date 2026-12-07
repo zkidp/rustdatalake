@@ -1,6 +1,6 @@
 # rustdatalake 开发规划
 
-整个开发拆成 6 个里程碑、22 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+整个开发拆成 6 个里程碑、23 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
 
 ## 里程碑与任务
 
@@ -28,6 +28,7 @@
 | **M6 基准（云上）与发布** | T16 Google Cloud 运行脚本 | T14 | 代理写脚本，**开发者本人执行** | `deploy/gcp/` |
 |  | T17 报告生成与发布 | T15、T16 | 代理 | 图表、`results/README.md` |
 |  | T22 镜像体积口径修复 | 无 | 代理 | 与存储后端无关的镜像体积、离线补算 |
+|  | T23 RustFS 分配器回收延迟 A/B | T20 | 代理测量，**开发者本人发上游评论** | `docs/reports/T23.md`、#10059 跟进评论草稿 |
 
 ## 依赖与并行
 
@@ -111,6 +112,7 @@ graph LR
 | T21 | 已合并（3 个新 issue 已提交：iceberg-rust#3847、rustfs#10059、arroyo#1244；#3784、#166 下已发支持评论） | [#19](https://github.com/zkidp/rustdatalake/pull/19) | [T21](reports/T21.md) |
 | T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
 | T22 | 已合并（根因是 Docker 29.8.0 改了 containerd 存储下 `.Size` 的含义；主指标改为压缩下载体积：R 398 / M 326 / J 1606 MiB；新增 `rdl bench backfill-image-sizes`） | [#20](https://github.com/zkidp/rustdatalake/pull/20) | [T22](reports/T22.md) |
+| T23 | 待派发：验证 RustFS `purge_delay=0`（rustfs/rustfs#9211）是范围读内核态 CPU 偏高的主因 | `task/T23-rustfs-purge-delay` |  |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
