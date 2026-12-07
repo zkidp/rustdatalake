@@ -131,7 +131,7 @@ Warm rounds are very stable (SF1 RustFS: 6.05–6.12 s across 5 rounds), so the 
 ## 跟进评论草稿（#10059）
 
 > 供开发者审阅后自行发布至 [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)（代理未发布）。
-> 注意：末尾的最小复现脚本是审查时补写的，尚未实际运行过，发布前应先在 Linux 机器上跑一遍。
+> 末尾的最小复现已在 `rdl-dev` 的 Docker 锁内实跑验证（2026-12-08，默认与 `MIMALLOC_PURGE_DELAY=1000` 各 2 轮，结果与 T23 一致）。原先基于 aws CLI 的版本因桶名 `b` 不合法（S3 要求至少 3 个字符）无法运行；rdl-dev 自带的 curl 7.81 的 `--aws-sigv4` 签名会被 RustFS 拒绝（`SignatureDoesNotMatch`），所以改用 Python 标准库签名。
 
 ````markdown
 Follow-up A/B confirms that `mi_option_purge_delay = 0` (introduced in #9211) is the primary root cause of the 2.4x–3.25x kernel CPU gap above.
@@ -157,19 +157,69 @@ Key takeaways:
 3. With `purge_delay=-1`, `mmap_copy` and `direct_read_copy` perform the same (within noise). A `+1.46 ms` TTFB p50 gap vs MinIO remains at 2.00 CPU (4.12 vs 2.66 ms), while Total p50 is close (5.02 vs 4.71 ms). My guess is that this comes from materializing and verifying the full range before the first byte is sent, but I have not profiled it.
 4. Suggestion: stop forcing `purge_delay` to `0` in `rustfs/src/main.rs`. The simplest change is to drop the override and fall back to mimalloc's own default (`1000` ms), or pick a value in `100`–`1000` ms. Longer term, pooling GET buffers (e.g. `BytesPool`) would remove the per-request allocation regardless of allocator settings.
 
-Minimal repro (single-disk `rustfs/rustfs:1.0.7`, Linux host, run as root to read `/proc`):
+Minimal repro (single-disk `rustfs/rustfs:1.0.7`, Linux host; only `docker`, `python3` and `awk` needed). Each case seeds a 128 MiB object, warms it once, then reads it as 30 sequential `4 MiB` range-GETs while sampling `/proc/<pid>/stat`:
+
 ```sh
-# Run once as-is, then again with: -e MIMALLOC_PURGE_DELAY=1000
-docker run -d --name rfs --cpus 2.0 --memory 2g -p 127.0.0.1:9000:9000   -e RUSTFS_ACCESS_KEY=testkey -e RUSTFS_SECRET_KEY=testsecret -e RUSTFS_VOLUMES=/data   rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
-export AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret AWS_DEFAULT_REGION=us-east-1
-S3="aws --endpoint-url http://127.0.0.1:9000 s3api"
-$S3 create-bucket --bucket b
-head -c 128M /dev/urandom > obj && $S3 put-object --bucket b --key obj --body obj > /dev/null
-get() { for i in $(seq 0 29); do s=$((i*4194304)); $S3 get-object --bucket b --key obj --range "bytes=$s-$((s+4194303))" /dev/null > /dev/null; done; }
-get  # warm the page cache
-PID=$(docker inspect --format '{{.State.Pid}}' rfs)
-read_stat() { awk '{print "minflt="$10, "utime_ticks="$14, "stime_ticks="$15}' /proc/$PID/stat; }
-read_stat; get; read_stat   # compare the deltas between the two runs
-docker rm -f rfs
+IMG=rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+run_case() {
+  name=$1; shift
+  docker run -d --name rfs --cpus 2.0 --memory 2g -p 127.0.0.1:9000:9000 \
+    -e RUSTFS_ACCESS_KEY=testkey -e RUSTFS_SECRET_KEY=testsecret -e RUSTFS_VOLUMES=/data "$@" "$IMG" >/dev/null
+  until curl -fsS http://127.0.0.1:9000/health/ready >/dev/null 2>&1; do sleep 1; done
+  python3 s3probe.py seed; python3 s3probe.py get
+  PID=$(docker inspect --format '{{.State.Pid}}' rfs)
+  read -r mf0 st0 < <(awk '{print $10, $15}' /proc/$PID/stat)
+  python3 s3probe.py get
+  read -r mf1 st1 < <(awk '{print $10, $15}' /proc/$PID/stat)
+  echo "$name minflt/req=$(( (mf1-mf0)/30 )) stime_ticks=$((st1-st0))"
+  docker rm -f rfs >/dev/null
+}
+run_case default
+run_case purge_delay_1000 -e MIMALLOC_PURGE_DELAY=1000
 ```
+
+Output (2 runs each, 4-core N100):
+
+```
+default            minflt/req=4362  stime_ticks=29 / 26
+purge_delay_1000   minflt/req=0     stime_ticks=13 / 15
+```
+
+<details><summary><code>s3probe.py</code> (stdlib-only SigV4 client, ~35 lines)</summary>
+
+```python
+# Minimal SigV4 S3 client (stdlib only) for the T23 #10059 repro validation.
+import datetime, hashlib, hmac, http.client, os, sys
+HOST, AK, SK, REGION = "127.0.0.1:9000", "testkey", "testsecret", "us-east-1"
+conn = http.client.HTTPConnection(HOST, timeout=120)
+def req(method, path, body=None, headers=None):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    h = {"host": HOST, "x-amz-date": amz, "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}
+    h.update(headers or {})
+    names = sorted(h)
+    creq = "\n".join([method, path, "", "".join(f"{k}:{h[k]}\n" for k in names), ";".join(names), "UNSIGNED-PAYLOAD"])
+    scope = f"{day}/{REGION}/s3/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(creq.encode()).hexdigest()])
+    k = ("AWS4" + SK).encode()
+    for part in (day, REGION, "s3", "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    h["Authorization"] = f"AWS4-HMAC-SHA256 Credential={AK}/{scope}, SignedHeaders={';'.join(names)}, Signature={sig}"
+    conn.request(method, path, body=body, headers=h)
+    r = conn.getresponse(); data = r.read()
+    if r.status >= 300:
+        sys.exit(f"{method} {path} -> {r.status} {data[:300]!r}")
+    return data
+cmd = sys.argv[1]
+if cmd == "seed":
+    req("PUT", "/repro")
+    req("PUT", "/repro/obj", body=os.urandom(128 << 20))
+elif cmd == "get":
+    for i in range(30):
+        s = i * 4194304
+        assert len(req("GET", "/repro/obj", headers={"range": f"bytes={s}-{s + 4194303}"})) == 4194304
+```
+
+</details>
 ````
