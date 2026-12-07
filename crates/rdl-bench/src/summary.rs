@@ -61,12 +61,15 @@ pub struct SummaryRow {
     pub run_status: String,
     pub cold_start_ms: Option<f64>,
     pub seed_ms: Option<f64>,
-    /// Total container image size (includes `rdl_runtime` for R/M stacks).
+    /// Compressed download size of `linux/amd64` container images in bytes (OCI/Docker manifest
+    /// config + layers, deduplicated by blob digest across images within each stack; includes
+    /// `rdl_runtime` for R/M stacks and the 3 pinned Maven JARs baked into Stack J's HMS/Spark
+    /// images).
     pub container_images_bytes: Option<u64>,
     /// Size of the `rdl` binary mounted into the DataFusion worker container (R/M stacks only).
     pub rdl_binary_bytes: Option<u64>,
-    /// Combined runtime artifact size: `container_images_bytes + rdl_binary_bytes` for R/M,
-    /// `container_images_bytes` for J.
+    /// Combined runtime artifact download size: `container_images_bytes + rdl_binary_bytes` for
+    /// R/M, `container_images_bytes` for J.
     pub image_total_bytes: Option<u64>,
     pub idle_mem_bytes_median: Option<f64>,
     pub idle_mem_bytes_min: Option<f64>,
@@ -426,7 +429,7 @@ pub fn write_summary_csv(path: &Path, rows: &[SummaryRow]) -> Result<(), BenchEr
 pub fn format_summary_table(rows: &[SummaryRow]) -> String {
     let mut out = String::new();
     out.push_str(
-        "| Stack | Config | SF | Status | Cold Start (s) | Seed (s) | Idle Mem (MiB) | Peak Mem (MiB) | CPU (s) | Warm Round Median (s) | Images (MiB) | rdl Bin (MiB) | Total Artifact (MiB) | MATCH/MISMATCH/FAIL |\n",
+        "| Stack | Config | SF | Status | Cold Start (s) | Seed (s) | Idle Mem (MiB) | Peak Mem (MiB) | CPU (s) | Warm Round Median (s) | Compressed Images (MiB) | rdl Bin (MiB) | Total Artifact (MiB) | MATCH/MISMATCH/FAIL |\n",
     );
     out.push_str(
         "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",

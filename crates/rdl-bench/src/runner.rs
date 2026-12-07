@@ -22,7 +22,7 @@ use crate::{
     manifest::{
         DataFusionObservation, DataFusionRuntimeInfo, DiagnosticEvent, ImageRecord, Manifest,
         RawOutputRecord, SeedingExecutionInfo, StackJTimingInfo, collect_git_info,
-        collect_machine_info, inspect_images,
+        collect_machine_info, inspect_images_compressed, load_maven_coords_from_project,
     },
     plan::{BenchPlan, ScheduledRun, StackConfig, StackKind, StackSelection},
     profile::BenchProfile,
@@ -928,16 +928,26 @@ where
         }
     }
 
-    // Step 2.8: Collect runtime Docker image sizes & IDs (includes rdl_runtime for R/M) + rdl binary size.
+    // Step 2.8: Collect compressed runtime image download sizes (linux/amd64, deduplicated per
+    // stack; plus local Docker inspect .Size for diagnostics) + rdl binary size.
     on_progress("  Step 8/8: Inspecting Docker image sizes and tearing down...");
-    let (image_records, container_images_bytes) =
-        match prepared.locked_images.runtime_images_for(stack) {
-            Ok(refs) => {
-                let (recs, total) = inspect_images(&refs);
-                (Some(recs), total)
+    let (image_records, container_images_bytes) = match prepared
+        .locked_images
+        .runtime_images_for(stack)
+    {
+        Ok(refs) => {
+            let locked_map = prepared.locked_images.all_images();
+            let maven_coords = load_maven_coords_from_project(&prepared.repo_root);
+            match inspect_images_compressed(&refs, &locked_map, maven_coords.as_ref(), true).await {
+                Ok((recs, total)) => (Some(recs), total),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed inspecting compressed image sizes");
+                    (None, None)
+                }
             }
-            Err(_) => (None, None),
-        };
+        }
+        Err(_) => (None, None),
+    };
     let rdl_binary_bytes = match stack {
         StackKind::R | StackKind::M => prepared.rdl_binary_bytes,
         StackKind::J => None,

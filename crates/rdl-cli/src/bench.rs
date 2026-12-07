@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use rdl_bench::{
-    BenchError, BenchOptions, ReportOptions, StackSelection, WorkerSchedule,
+    BenchError, BenchOptions, ReportOptions, StackSelection, WorkerSchedule, backfill_image_sizes,
     format_comparison_markdown, format_summary_table, generate_report, prepare_bench,
     run_prepared_bench, run_worker_probe, run_worker_schedule,
 };
@@ -31,6 +31,9 @@ enum BenchCommand {
     All(BenchRunArgs),
     /// Generate SVG charts and Markdown report from a benchmark results directory.
     Report(BenchReportArgs),
+    /// Recompute compressed image download sizes from manifest.json and rewrite summary.csv.
+    #[command(name = "backfill-image-sizes")]
+    BackfillImageSizes(BackfillImageSizesArgs),
 }
 
 #[derive(Args)]
@@ -62,6 +65,12 @@ struct BenchReportArgs {
     /// Optional rerun results directory for reproducibility deviation comparison (> 15% flagged).
     #[arg(long)]
     compare: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct BackfillImageSizesArgs {
+    /// Benchmark results directory containing manifest.json and summary.csv.
+    results_dir: PathBuf,
 }
 
 #[derive(Args)]
@@ -102,7 +111,38 @@ pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
         BenchCommand::M(run_args) => run_bench(root, StackSelection::M, run_args),
         BenchCommand::All(run_args) => run_bench(root, StackSelection::All, run_args),
         BenchCommand::Report(report_args) => run_report(report_args),
+        BenchCommand::BackfillImageSizes(backfill_args) => {
+            run_backfill_image_sizes(root, backfill_args)
+        }
     }
+}
+
+fn run_backfill_image_sizes(root: &Path, args: BackfillImageSizesArgs) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build Tokio runtime for image-size backfill")?;
+
+    let outcome = runtime
+        .block_on(backfill_image_sizes(&args.results_dir, Some(root)))
+        .context("backfill compressed image sizes")?;
+
+    println!(
+        "Original summary backed up to: {}",
+        outcome.backup_path.display()
+    );
+    println!(
+        "Updated summary written to:    {}",
+        outcome.summary_path.display()
+    );
+    println!("Rows updated: {}", outcome.rows_updated);
+    for (stack, bytes) in &outcome.stack_compressed_bytes {
+        println!(
+            "  stack {stack}: {bytes} bytes ({:.1} MiB)",
+            *bytes as f64 / 1_048_576.0
+        );
+    }
+    Ok(())
 }
 
 fn run_report(args: BenchReportArgs) -> Result<()> {

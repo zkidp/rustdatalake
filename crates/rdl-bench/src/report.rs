@@ -11,7 +11,7 @@ use plotters::{
 };
 use serde::Deserialize;
 
-use crate::{BenchError, Stats};
+use crate::{BenchError, Stats, manifest::ArtifactSizeRecord};
 
 /// Relative deviation threshold (percent) above which reproducibility deviations are flagged.
 pub const DEVIATION_THRESHOLD_PCT: f64 = 15.0;
@@ -148,6 +148,8 @@ pub struct ReportMachineInfo {
     pub kernel: String,
     pub arch: String,
     pub docker_version: String,
+    pub docker_storage_driver: String,
+    pub docker_driver_type: Option<String>,
     pub compose_version: String,
 }
 
@@ -156,7 +158,11 @@ pub struct ReportMachineInfo {
 pub struct ReportImageRecord {
     pub reference: String,
     pub id: Option<String>,
-    pub size_bytes: Option<u64>,
+    pub compressed_size_bytes: Option<u64>,
+    #[serde(alias = "size_bytes")]
+    pub local_store_size_bytes: Option<u64>,
+    pub base_reference: Option<String>,
+    pub extra_artifacts: Vec<ArtifactSizeRecord>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1364,6 +1370,13 @@ fn render_report_markdown(
     let _ = writeln!(out, "| Kernel | {} |", m.machine.kernel);
     let _ = writeln!(out, "| Architecture | {} |", m.machine.arch);
     let _ = writeln!(out, "| Docker | {} |", m.machine.docker_version);
+    if !m.machine.docker_storage_driver.is_empty() {
+        let driver_desc = match m.machine.docker_driver_type.as_deref() {
+            Some(dt) if !dt.is_empty() => format!("{} ({dt})", m.machine.docker_storage_driver),
+            _ => m.machine.docker_storage_driver.clone(),
+        };
+        let _ = writeln!(out, "| Docker storage driver | {driver_desc} |");
+    }
     let _ = writeln!(out, "| Docker Compose | {} |\n", m.machine.compose_version);
 
     // 2. Methodology Summary
@@ -1393,6 +1406,10 @@ fn render_report_markdown(
     if !m.network_comparison.is_empty() {
         let _ = writeln!(out, "- **Network note:** {}", m.network_comparison);
     }
+    let _ = writeln!(
+        out,
+        "- **Artifact volume metric:** compressed download size from `linux/amd64` OCI/Docker image manifests (config + layers, deduplicated by blob digest across images within each stack; independent of Docker version and storage driver). Stacks R and M also add the host `rdl` binary (`rdl_binary_bytes`); Stack J adds the 3 pinned Maven JARs baked into its HMS/Spark images."
+    );
     let _ = writeln!(
         out,
         "- **Per-stack cgroup budget:** {:.2} CPUs, {} GiB RAM total per stack:\n",
@@ -1471,7 +1488,7 @@ fn render_report_markdown(
     // 5. Image Volume and CPU Seconds Table (Requirement 1: table only, no chart)
     out.push_str("\n## Artifact Volume and CPU Seconds\n\n");
     out.push_str(
-        "| Scale | Stack | Config | Container Images (MiB) | `rdl` Binary (MiB) | Total Artifact (MiB) | CPU Total (s) | CPU / Round Med [min–max] (s) |\n",
+        "| Scale | Stack | Config | Compressed Images (MiB) | `rdl` Binary (MiB) | Total Artifact (MiB) | CPU Total (s) | CPU / Round Med [min–max] (s) |\n",
     );
     out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n");
     for r in &sorted_rows {
@@ -1488,6 +1505,7 @@ fn render_report_markdown(
             fmt_plain_range_2(r.cpu_secs_median, r.cpu_secs_min, r.cpu_secs_max),
         );
     }
+    out.push_str("\n> **Artifact volume accounting (`summary.csv`):** `container_images_bytes` is the `linux/amd64` compressed download size (OCI/Docker manifest config + layers, **deduplicated by blob digest** across images within each stack; for Stack J, includes the 3 pinned Maven JARs baked into HMS/Spark). `rdl_binary_bytes` is the host `rdl` binary mounted into R/M workers. `image_total_bytes = container_images_bytes + rdl_binary_bytes`.\n");
 
     // 6. Optional Reproducibility Comparison (--compare)
     if let Some(cmp) = comparison {
