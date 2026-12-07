@@ -11,6 +11,7 @@ use rdl_init::{TPCH_SF01_LINEITEM_ROWS, TPCH_SF1_LINEITEM_ROWS};
 use serde::Deserialize;
 
 const README_MD: &str = include_str!("../../../README.md");
+const README_ZH_MD: &str = include_str!("../../../README_ZH.md");
 
 const TPCH_TABLES: [&str; 8] = [
     "region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem",
@@ -72,7 +73,7 @@ fn readme_covers_quickstart_security_and_arroyo_deferral() -> Result<()> {
         "rdl down",
         "PowerShell",
         "bash",
-        "鉴权已关闭",
+        "authentication is disabled",
         "Arroyo",
         "v1.1",
         "docs/reports/T10.md",
@@ -80,6 +81,24 @@ fn readme_covers_quickstart_security_and_arroyo_deferral() -> Result<()> {
         ensure!(
             README_MD.contains(required),
             "README.md missing required section/text: {required}"
+        );
+    }
+    for required in [
+        "16 GB",
+        "cargo install --path crates/rdl-cli",
+        "rdl up",
+        "rdl sql",
+        "rdl down",
+        "PowerShell",
+        "bash",
+        "鉴权已关闭",
+        "Arroyo",
+        "v1.1",
+        "docs/reports/T10.md",
+    ] {
+        ensure!(
+            README_ZH_MD.contains(required),
+            "README_ZH.md missing required section/text: {required}"
         );
     }
     Ok(())

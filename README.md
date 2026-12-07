@@ -1,38 +1,92 @@
 # RustDataLake
 
-零 JVM 的湖仓一键脚手架：一条命令（`rdl up`）拉起 RustFS + Lakekeeper + DataFusion + RisingWave + iceberg-compaction，自动完成初始化、流写入、小文件合并与 TPC-H 灌数，并提供可复现的基准框架（对照 MinIO + Hive Metastore + Spark）。
+English | [中文](README_ZH.md)
 
-A zero-JVM lakehouse in a box: one command brings up RustFS, Lakekeeper, DataFusion, RisingWave, and iceberg-compaction, initializes the warehouse, seeds TPC-H sample data, and runs SQL queries.
+A zero-JVM lakehouse in a box: a single Rust CLI (`rustdatalake` / `rdl`) brings up RustFS (object store), Lakekeeper (Iceberg REST catalog), DataFusion (batch SQL), RisingWave (streaming ingestion), and `iceberg-compaction` (small-file compaction), automates warehouse bootstrap and TPC-H seeding, and includes a reproducible benchmark suite against MinIO + Hive Metastore + Spark.
 
-> **安全提示：** 本栈默认**鉴权已关闭，仅限开发环境使用**。所有宿主机暴露端口均绑定 `127.0.0.1`，首次启动时自动生成随机凭据写入 `deploy/.env`（已加入 `.gitignore`），请勿暴露到公网或用于生产环境。
+> **Security notice:** By default, **authentication is disabled — development only**. All host ports bind to `127.0.0.1`, and random credentials are generated on first run into `deploy/.env` (gitignored). Do not expose this stack to public networks or use it in production.
 
-## 组件列表
+## Benchmark Summary
 
-| 组件 | 角色 | 宿主机端口（仅 `127.0.0.1`） | 状态 |
+Figures below come from the primary Google Cloud `c3-standard-8` (8 vCPU, 32 GiB RAM; 8.00 CPUs / 28 GiB per-stack cgroup budget) run (`gcp-manual-20261206`, commit `87c04d5`, 1 cold + 5 warm rounds, 22 TPC-H queries). Reproducibility was checked against a second independent VM (`20261207t000351z-repeat`): 7/7 comparable warm-round medians are within ±15%. Full tables, SVG charts, raw CSVs, and methodology are published in [results/README.md](results/README.md).
+
+| Metric | Stack R (RustFS + Lakekeeper + DataFusion) | Stack M (MinIO + Lakekeeper + DataFusion) | Stack J `tuned` (MinIO + HMS + Spark) | Stack J `default` (MinIO + HMS + Spark) |
+| --- | --- | --- | --- | --- |
+| SF1 warm-round median (22 queries) | `6.06 s` (**`4.78×`** faster than `j/tuned`) | `4.59 s` | `28.95 s` | `34.97 s` |
+| SF10 warm-round median (22 queries) | `68.65 s` (**`2.77×`** faster than `j/tuned`) | `50.23 s` | `190.30 s` | `—` (`14` OOM `FAIL`) |
+| SF10 full-stack CPU time (1 cold + 5 warm) | `1,466.82 s` | `1,298.90 s` | `6,224.45 s` (`4.24×` Stack R) | `10,809.15 s` |
+| Cold start time (SF1 / SF10) | `18.15 s` / `13.10 s` | `13.07 s` / `13.08 s` | `55.23 s` / `49.82 s` | `49.62 s` / `47.69 s` |
+| Compressed container images (`linux/amd64`) | `398.1 MiB` (`601.9 MiB` with `203.8 MiB` `rdl` binary) | `326.4 MiB` (`530.2 MiB` with `203.8 MiB` `rdl` binary) | `1,605.5 MiB` | `1,605.5 MiB` |
+| SF10 peak memory median | `14,093.4 MiB` (`13.76 GiB`) | `14,451.7 MiB` (`14.11 GiB`) | `13,999.5 MiB` (`13.67 GiB`) | `8,268.9 MiB` (`14` OOM `FAIL`) |
+| SF1 peak memory median | `1,083.8 MiB` | `1,345.6 MiB` | `9,443.6 MiB` | `3,457.8 MiB` |
+| Correctness SF1 / SF10 (`MATCH/MISMATCH/FAIL`) | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `118/0/14` |
+
+Key caveats from [results/README.md](results/README.md):
+
+- **Stack R is `1.22×–1.38×` slower than Stack M:** On warm-round medians, Stack R (RustFS `1.0.7`) is `1.32×` (primary) / `1.22×` (repeat) slower than Stack M (MinIO) at SF1 (`6.06 s` vs `4.59 s`; `6.08 s` vs `4.97 s`) and `1.37×` (primary) / `1.38×` (repeat) slower at SF10 (`68.65 s` vs `50.23 s`; `68.30 s` vs `49.39 s`). Investigation ([docs/reports/T20.md](docs/reports/T20.md), [docs/reports/T23.md](docs/reports/T23.md), [docs/reports/T24.md](docs/reports/T24.md)) traced the extra `2.4×–3.25×` kernel CPU on cached 1–4 MiB range GETs to RustFS forcing mimalloc `purge_delay = 0` on Linux, reported in [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059). Upstream fixed this in [rustfs/rustfs#10124](https://github.com/rustfs/rustfs/pull/10124); re-benchmarking awaits a new RustFS release.
+- **SF10 peak memory is similar across completed stacks (`~13.7–14.1 GiB`):** At SF10, median peak memory for Stack R (`13.76 GiB`), Stack M (`14.11 GiB`), and `j/tuned` (`13.67 GiB`) is close; Stack R's lower memory footprint shows primarily at SF1 (`1,083.8 MiB` vs `9,443.6 MiB` for `j/tuned`) and at idle (`487.3 MiB` vs `1,082.0 MiB` at SF1; `3,117.0 MiB` vs `3,738.0 MiB` at SF10).
+- **Artifact volume accounting:** Container image volumes use `linux/amd64` compressed download sizes from OCI/Docker manifests (deduplicated by blob digest per stack; Stack J sums 4 pinned base images plus 3 pinned Maven JARs). Total artifact size for Stacks R and M additionally counts the uncompressed `203.8 MiB` host `rdl` release binary, which is conservative against R and M ([docs/reports/T22.md](docs/reports/T22.md)).
+
+## Components
+
+| Component | Role | Host ports (`127.0.0.1` only) | Status |
 | --- | --- | --- | --- |
-| RustFS | S3 兼容对象存储（`lake`、`stream-state` 桶） | `9000` API、`9001` 控制台 | 常驻 |
-| Postgres 16 | Lakekeeper 与 RisingWave meta 元数据库 | `5432` | 常驻 |
-| Lakekeeper | Iceberg REST Catalog（启用 STS 临时凭据） | `8181` | 常驻 |
-| `rdl sql`（DataFusion） | 内嵌在 CLI 的批查询引擎与 SQL 终端 | 无 | 内置 |
-| RisingWave | 流处理写入 `demo.orders_rw` | `4566` | `--stream risingwave` |
-| `iceberg-compaction` | 独立小文件合并守护进程与 `rdl compact` | 无 | `--compaction` |
-| Arroyo | 流处理写入 `demo.orders_arroyo` | `5115` | **推迟到 v1.1**，见 [docs/reports/T10.md](docs/reports/T10.md) |
+| RustFS | S3-compatible object store (`lake`, `stream-state` buckets) | `9000` API, `9001` console | Always on |
+| Postgres 16 | Metadata database for Lakekeeper and RisingWave meta | `5432` | Always on |
+| Lakekeeper | Iceberg REST catalog (STS temporary credentials enabled) | `8181` | Always on |
+| `rdl sql` (DataFusion) | Batch query engine and interactive SQL shell embedded in the CLI | None | Built in |
+| RisingWave | Streaming ingestion into `demo.orders_rw` | `4566` | `--stream risingwave` |
+| `iceberg-compaction` | Standalone small-file compaction daemon and `rdl compact` | None | `--compaction` |
+| Arroyo | Streaming ingestion into `demo.orders_arroyo` | `5115` | **Deferred to v1.1**, see [docs/reports/T10.md](docs/reports/T10.md) |
 
-说明：执行 `rdl up --stream arroyo` 或 `rdl up --stream both` 会立即以退出码 `2` 失败并提示 Arroyo 推迟到 v1.1，不会启动任何容器。
+Note: Running `rdl up --stream arroyo` or `rdl up --stream both` exits immediately with code `2` explaining that Arroyo is deferred to v1.1, without starting any containers.
 
-## 前置条件
+## Prerequisites
 
-- **Docker**（含 Compose v2 插件，支持 `docker compose version`）
-- **16 GB 内存**（建议预留足够磁盘空间用于容器镜像与 TPC-H 数据）
-- **Rust 工具链**（由根目录 [`rust-toolchain.toml`](rust-toolchain.toml) 自动锁定版本）
+- **Docker** (with the Compose v2 plugin; `docker compose version` must work)
+- **16 GB RAM** (with enough disk space for container images and TPC-H data)
+- **Rust toolchain** (only required if installing from source; version pinned in [`rust-toolchain.toml`](rust-toolchain.toml))
 
-> 提示：首次启用 `--compaction` 时会本地构建 `rdl-compactor:local` 镜像（冷构建时间较长，约 15–46 分钟，取决于 CPU 核数）；构建完成后镜像保留在本机，后续启动秒级复用。
+## Quick Start
 
-## 快速开始
+### 1. Install the CLI
 
-### 1. 安装 CLI
+#### Option 1: Download a prebuilt archive (Recommended)
 
-同时安装 `rustdatalake` 与短别名 `rdl`：
+Download `rustdatalake-<version>-<target>.tar.gz` (`.zip` on Windows) and `SHA256SUMS` from [GitHub Releases](https://github.com/zkidp/rustdatalake/releases). Prebuilt archives are provided for:
+
+- `x86_64-unknown-linux-gnu`
+- `aarch64-unknown-linux-gnu`
+- `x86_64-pc-windows-msvc`
+- `aarch64-apple-darwin`
+- `x86_64-apple-darwin`
+
+Verify the SHA-256 checksum, extract the archive, and enter `rustdatalake-<version>/` (the archive includes both `rustdatalake` and `rdl` binaries along with `deploy/`, `versions.lock`, and `bench/`, so no git clone is required):
+
+**bash** (Linux; on macOS, replace `sha256sum -c SHA256SUMS --ignore-missing` with `shasum -a 256 -c SHA256SUMS --ignore-missing`)
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf rustdatalake-1.0.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustdatalake-1.0.0
+```
+
+**PowerShell**
+
+```powershell
+$archive = "rustdatalake-1.0.0-x86_64-pc-windows-msvc.zip"
+$expected = (Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($archive))).Line.Split()[0]
+$actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+if ($actual -ne $expected.ToLowerInvariant()) { throw "Checksum mismatch: $actual != $expected" }
+Expand-Archive -Path $archive -DestinationPath .
+Set-Location rustdatalake-1.0.0
+```
+
+Run commands below as `./rdl ...` (or `.\rdl.exe ...` on Windows), or add the extracted directory to your `PATH`.
+
+#### Option 2: Install from source
+
+Installs both `rustdatalake` and the short alias `rdl`:
 
 **bash**
 
@@ -50,9 +104,9 @@ Set-Location rustdatalake
 cargo install --path crates/rdl-cli
 ```
 
-### 2. 一键拉起、初始化、流写入与灌数
+### 2. Start, Initialize, Stream, and Seed
 
-在仓库根目录执行完整命令（拉起常驻栈 + RisingWave 流写入 + compaction 守护进程 + 灌入 TPC-H SF1 + 自动执行冒烟检查并在全部通过后打印“就绪”）：
+From the extracted release directory or repository root, run the full command (starts base services + RisingWave streaming + compaction daemon + seeds TPC-H SF1 + runs smoke checks before printing ready):
 
 **bash**
 
@@ -66,7 +120,9 @@ rdl up --stream risingwave --compaction --seed tpch-sf1
 rdl up --stream risingwave --compaction --seed tpch-sf1
 ```
 
-若想先快速体验（跳过 `compactor` 镜像冷构建、使用更小的 SF0.1 数据集），可执行：
+> Note: When `--compaction` is enabled, the compactor image is pulled from `ghcr.io/zkidp/rdl-compactor`. Set `RDL_COMPACTOR_BUILD=local` to build the image locally from `compactor/` instead.
+
+For a smaller quick trial (using the SF0.1 dataset without compaction):
 
 **bash**
 
@@ -80,7 +136,7 @@ rdl up --stream risingwave --seed tpch-sf0.1
 rdl up --stream risingwave --seed tpch-sf0.1
 ```
 
-查看服务健康与表数量：
+Check service health and table counts:
 
 **bash**
 
@@ -94,65 +150,117 @@ rdl status
 rdl status
 ```
 
-### 3. 三条示例查询
+### 3. Example SQL Queries
 
-通过 DataFusion（`rdl sql`）查询刚写入的 TPC-H 批表与 RisingWave 流表（不带 `-e` 时进入交互式 SQL 终端）：
+Query both the batch TPC-H tables and the RisingWave streaming table via DataFusion (`rdl sql`; omit `-e` for an interactive SQL shell):
 
 **bash**
 
 ```bash
-# 1. 验证 TPC-H SF1 demo.lineitem 总行数（应为 6,001,215）
+# 1. Verify TPC-H SF1 demo.lineitem row count (expected: 6,001,215)
 rdl sql -e "SELECT count(*) AS lineitem_rows FROM demo.lineitem"
 
-# 2. 按退货标志与状态汇总营收（TPC-H 批分析）
+# 2. Aggregate revenue by return flag and line status (TPC-H batch analytics)
 rdl sql -e "SELECT l_returnflag, l_linestatus, count(*) AS cnt, round(sum(l_extendedprice * (1 - l_discount)), 2) AS revenue FROM demo.lineitem GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus"
 
-# 3. 查询 RisingWave 持续写入的实时订单表 demo.orders_rw
+# 3. Query the streaming orders table continuously written by RisingWave
 rdl sql -e "SELECT count(*) AS order_cnt, round(sum(amount), 2) AS total_amount FROM demo.orders_rw"
 ```
 
 **PowerShell**
 
 ```powershell
-# 1. 验证 TPC-H SF1 demo.lineitem 总行数（应为 6,001,215）
+# 1. Verify TPC-H SF1 demo.lineitem row count (expected: 6,001,215)
 rdl sql -e "SELECT count(*) AS lineitem_rows FROM demo.lineitem"
 
-# 2. 按退货标志与状态汇总营收（TPC-H 批分析）
+# 2. Aggregate revenue by return flag and line status (TPC-H batch analytics)
 rdl sql -e "SELECT l_returnflag, l_linestatus, count(*) AS cnt, round(sum(l_extendedprice * (1 - l_discount)), 2) AS revenue FROM demo.lineitem GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus"
 
-# 3. 查询 RisingWave 持续写入的实时订单表 demo.orders_rw
+# 3. Query the streaming orders table continuously written by RisingWave
 rdl sql -e "SELECT count(*) AS order_cnt, round(sum(amount), 2) AS total_amount FROM demo.orders_rw"
 ```
 
-需要手动立即合并某张表的小文件时，可运行 `rdl compact demo.orders_rw`。
+To trigger one-off small-file compaction on a table immediately, run `rdl compact demo.orders_rw`.
 
-### 4. 清理
+### 4. Clean Up
 
-停止服务但保留数据卷，或停止并彻底清空所有数据卷：
+Stop containers while keeping volumes, or stop and remove all data volumes:
 
 **bash**
 
 ```bash
-# 仅停止容器，保留数据
+# Stop containers, keep data
 rdl down
 
-# 停止容器并删除全部数据卷
+# Stop containers and remove all data volumes
 rdl down --volumes --yes
 ```
 
 **PowerShell**
 
 ```powershell
-# 仅停止容器，保留数据
+# Stop containers, keep data
 rdl down
 
-# 停止容器并删除全部数据卷
+# Stop containers and remove all data volumes
 rdl down --volumes --yes
 ```
 
-## 文档与许可
+## Known Limitations
 
-- 设计摘要：[docs/DESIGN.md](docs/DESIGN.md)
-- 开发规划与进度：[docs/PLAN.md](docs/PLAN.md)
-- 代理开发须知：[AGENTS.md](AGENTS.md)
-- 许可证：Apache-2.0（见 [LICENSE](LICENSE)）
+- **Development only (authentication disabled):** No service authentication is enabled; host ports bind only to `127.0.0.1` and credentials are written to `deploy/.env`. High availability, multi-tenancy, Kerberos, Hadoop API compatibility, and Helm/Kubernetes are out of scope for v1 ([docs/DESIGN.md](docs/DESIGN.md), [docs/reports/T05.md](docs/reports/T05.md)).
+- **Arroyo deferred to v1.1:** Arroyo `v0.16.0` cannot write to Lakekeeper when STS temporary credentials are enabled because `s3.session-token` is not mapped in its Iceberg sink and static credentials collide with vended STS tokens. `rdl up --stream arroyo` and `--stream both` exit with code `2` ([docs/reports/T10.md](docs/reports/T10.md), [ArroyoSystems/arroyo#1244](https://github.com/ArroyoSystems/arroyo/issues/1244)).
+- **RustFS range GET overhead (fixed upstream, pending release):** RustFS `1.0.7` is `1.22×–1.38×` slower than MinIO in our TPC-H benchmarks due to `purge_delay = 0` causing `2.4×–3.25×` kernel CPU on cached 1–4 MiB range GETs ([results/README.md](results/README.md), [docs/reports/T20.md](docs/reports/T20.md), [docs/reports/T23.md](docs/reports/T23.md), [docs/reports/T24.md](docs/reports/T24.md), [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)). Upstream fixed the default in [rustfs/rustfs#10124](https://github.com/rustfs/rustfs/pull/10124); re-benchmarking waits on a new RustFS release.
+- **Stack J (`default`) OOM at SF10:** With Spark's default 1 GB driver heap, `j/default` fails with `OutOfMemoryError` on SF10 (`14` failures in the primary run, `20` in the repeat run); `j/tuned` passes `132/0/0` in both runs ([results/README.md](results/README.md)).
+- **Session-scoped catalog enumeration in `rdl sql`:** Upstream `IcebergCatalogProvider` (`iceberg-datafusion 0.11.0`) lists tables once at session creation; tables created externally require opening a new `rdl sql` session ([docs/reports/T06.md](docs/reports/T06.md), [apache/datafusion-iceberg#166](https://github.com/apache/datafusion-iceberg/pull/166)).
+- **Parallel scan fallback and disabled page-index row selection:** `ParallelIcebergScanExec` falls back to upstream `IcebergTableScan` for tables with delete files, non-Parquet formats, nested types, or schema evolution requiring field-id mapping, and keeps `with_row_selection_enabled` disabled to avoid a `0`-row bug in `iceberg 0.11.0` ([docs/reports/T18.md](docs/reports/T18.md), [docs/reports/T21.md](docs/reports/T21.md), fixed on upstream `main` in [apache/iceberg-rust#3314](https://github.com/apache/iceberg-rust/pull/3314)).
+- **Benchmark scope and GCP scripts:** Published benchmarks cover single-node, read-only TPC-H queries at SF1 and SF10 only; R/M DataFusion workers use `--network host` while Spark uses a Compose bridge network ([results/README.md](results/README.md)). The GCP provisioning scripts under `deploy/gcp/` were verified with `--dry-run` only; both published cloud runs executed on manually provisioned `c3-standard-8` VMs ([docs/reports/T16.md](docs/reports/T16.md)).
+
+## Reproducing Benchmarks
+
+Running `rdl bench` requires Linux with Docker and cgroup v2 (`rdl bench report` and `rdl bench backfill-image-sizes` also run on Windows/macOS).
+
+**bash**
+
+```bash
+# Run all stacks locally (SF1, 4 CPUs / 12 GiB cgroup profile)
+rdl bench all --profile local
+
+# Run the full cloud profile (SF1 + SF10, 8 CPUs / 28 GiB cgroup profile)
+rdl bench all --profile cloud --seed 20261206
+
+# Generate SVG charts, summary README, and reproducibility comparison
+rdl bench report results/cloud/gcp-manual-20261206 --compare results/cloud/20261207t000351z-repeat --output results
+```
+
+**PowerShell** (offline report regeneration on Windows)
+
+```powershell
+# Regenerate SVG charts, summary README, and reproducibility comparison from archived results
+rdl bench report results/cloud/gcp-manual-20261206 --compare results/cloud/20261207t000351z-repeat --output results
+```
+
+See [results/README.md](results/README.md) for the exact commit, pinned image digests, and full reproducibility steps; see [docs/DESIGN.md](docs/DESIGN.md), [bench/stacks/README.md](bench/stacks/README.md), [deploy/gcp/README.md](deploy/gcp/README.md), [docs/reports/T16.md](docs/reports/T16.md), [docs/reports/T17.md](docs/reports/T17.md), and [docs/reports/T22.md](docs/reports/T22.md) for stack setup, cloud scripts, and metric definitions.
+
+## Upstream Contributions
+
+Public issues and PR comments submitted upstream during v1.0 development (tracked in [docs/upstream/README.md](docs/upstream/README.md) and [docs/PLAN.md](docs/PLAN.md)):
+
+| Upstream repository | Issue / Comment | Summary | Status |
+| --- | --- | --- | --- |
+| `rustfs/rustfs` | [#10059](https://github.com/rustfs/rustfs/issues/10059) | 2.4×–3.25× higher kernel CPU and ~2.3× higher TTFB than MinIO on cached 1–4 MiB range GETs, with follow-up T23 mimalloc `purge_delay` A/B data | Submitted (2026-12-07; follow-up 2026-12-08); fixed upstream in [#10124](https://github.com/rustfs/rustfs/pull/10124), TTFB follow-up in [#10126](https://github.com/rustfs/rustfs/pull/10126) |
+| `apache/iceberg-rust` | [#3847](https://github.com/apache/iceberg-rust/issues/3847) | `ArrowReader` unconditionally enables Parquet `RowFilter` (doubling S3 range GETs per row group) and lacks Parquet footer caching | Submitted (2026-12-07) |
+| `ArroyoSystems/arroyo` | [#1244](https://github.com/ArroyoSystems/arroyo/issues/1244) | Iceberg sink missing `s3.session-token` mapping in `v0.16.0` and `our_config.remove("s3.path-style-access")` / STS credential conflict | Submitted (2026-12-07) |
+| `rustfs/rustfs` | [#10124 comment](https://github.com/rustfs/rustfs/pull/10124#issuecomment-7497476549) | Native x86_64 release-build A/B for the purge-delay fix: minor faults per `4 MiB` range GET 4,105 → 0–1, kernel CPU about −75%, idle memory 3–4 MiB above immediate purging | Commented (2026-12-08); PR merged |
+| `apache/iceberg-rust` | [#3784 comment](https://github.com/apache/iceberg-rust/pull/3784#issuecomment-7467597776) | Supporting report on `RestCatalog::update_table` dropping `s3.endpoint` on the returned `Table` | Commented (2026-12-07) |
+| `apache/datafusion-iceberg` | [#166 comment](https://github.com/apache/datafusion-iceberg/pull/166#issuecomment-7467598208) | Supporting report on `IcebergCatalogProvider` not seeing externally created tables in an open session | Commented (2026-12-07) |
+
+## Documentation and License
+
+- Design summary: [docs/DESIGN.md](docs/DESIGN.md)
+- Development plan and task progress: [docs/PLAN.md](docs/PLAN.md)
+- Cloud benchmark report: [results/README.md](results/README.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- Upstream issue tracker: [docs/upstream/README.md](docs/upstream/README.md)
+- Developer agent guide: [AGENTS.md](AGENTS.md)
+- License: Apache-2.0 (see [LICENSE](LICENSE))
