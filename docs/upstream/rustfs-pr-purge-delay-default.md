@@ -3,7 +3,7 @@
 - **分支：** `zkidp/rustfs` 的 `fix/mimalloc-purge-delay-default`（基于上游 `main` `e92abff3b`）
 - **改动：** `rustfs/src/main.rs` 把 `option_set_default(mi_option_purge_delay, 0)` 改为 `1000`，补注释；同步更新 `docs/operations/multipart-memory.md`。
 - **依据：** T23（性能）、T24（空闲内存）。
-- **状态：** 未开 PR。已在 rdl-dev 上编译该提交（release，81 分钟）并完成 A/B。下面是英文标题和正文，按上游 `.github/pull_request_template.md` 编写。
+- **状态：** 不再提交。维护者已在 2026-12-07 自行提交 [rustfs/rustfs#10124](https://github.com/rustfs/rustfs/pull/10124)（删除覆盖、回到 mimalloc 默认 1000 ms，已获批准），与本草稿方向相同。本草稿和 `zkidp/rustfs` 的 `fix/mimalloc-purge-delay-default` 分支仅作记录。剩余首字节延迟由 [rustfs/rustfs#10126](https://github.com/rustfs/rustfs/pull/10126)（单盘范围读流式直出）和 rustfs/backlog#3487 跟进。
 
 标题：
 
