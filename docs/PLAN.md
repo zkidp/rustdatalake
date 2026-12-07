@@ -114,7 +114,7 @@ graph LR
 | T20 | 已合并（根因在 RustFS 上游读路径，内核态 CPU 为 MinIO 的 2.4–3.25 倍；无可用配置修复，issue 草稿待开发者提交） | [#17](https://github.com/zkidp/rustdatalake/pull/17) | [T20](reports/T20.md) |
 | T22 | 已合并（根因是 Docker 29.8.0 改了 containerd 存储下 `.Size` 的含义；主指标改为压缩下载体积：R 398 / M 326 / J 1606 MiB；新增 `rdl bench backfill-image-sizes`） | [#20](https://github.com/zkidp/rustdatalake/pull/20) | [T22](reports/T22.md) |
 | T23 | 已合并：推测成立。设 `MIMALLOC_PURGE_DELAY=100–1000` 后 RustFS 内核态 CPU 降约 64%、缺页降 98% 以上，总 CPU 略低于 MinIO；首字节延迟仍差 1.46 ms，空闲回收未验证。#10059 跟进评论已发布（2026-12-08） | `task/T23-rustfs-purge-delay` | #23 `80fda7d` |
-| T24 | 待派发：验证 `purge_delay=100–1000` 空闲后内存能否回落，定位每请求约 4,700 次缺页的阶段分布 | `task/T24-rustfs-idle-reclaim` |  |
+| T24 | 已合并：`purge_delay=100/1000` 在读取后空闲 60–90 秒随 `allocator_reclaim` 回到基线（+2–2.5 MiB），关闭回收则不回落；推荐方案 B 回到 mimalloc 默认 `1000 ms`。1.0.7 阶段汇总无缺页字段，方案 A 列出 4 处候选分配点 | `task/T24-rustfs-idle-reclaim` | #24 `bff3281` |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
