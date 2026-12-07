@@ -131,6 +131,7 @@ Warm rounds are very stable (SF1 RustFS: 6.05–6.12 s across 5 rounds), so the 
 ## 跟进评论草稿（#10059）
 
 > 供开发者审阅后自行发布至 [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)（代理未发布）。
+> 注意：末尾的最小复现脚本是审查时补写的，尚未实际运行过，发布前应先在 Linux 机器上跑一遍。
 
 ````markdown
 Follow-up A/B confirms that `mi_option_purge_delay = 0` (introduced in #9211) is the primary root cause of the 2.4x–3.25x kernel CPU gap above.
@@ -151,19 +152,24 @@ Tested on the same `rustfs/rustfs:1.0.7` image (`sha256:69bd3c4d...`), 4-core In
 | MinIO baseline (2.00, 0 throttle) | 4,320 ms | 3,289 (2,115 / 1,119) | 2.66 ms | 3,476 (4.7) | 238 / 138 ms | 1 (0.0) | 253.4 / 253.4 MiB |
 
 Key takeaways:
-1. With `purge_delay=0`, each `4 MiB` range-GET triggers ~4,667–4,835 minor page faults (~18.2–18.9 MiB of freshly zeroed pages across read/bitrot/`tokio::io::duplex` buffers). Setting `MIMALLOC_PURGE_DELAY` to `100`–`1000` ms eliminates 98%–99% of `minflt` and 56%–65% of kernel CPU, bringing RustFS total CPU slightly *below* MinIO at both 0.75 and 2.00 CPU while adding only `+20–25 MiB` `anon` RSS (~5x lower than MinIO's 253–267 MiB).
-2. With `purge_delay=-1`, `mmap_copy` vs `direct_read_copy` performs identically (within ~1.5% noise). The remaining `+1.46 ms` TTFB gap at 2.00 CPU (4.12 vs 2.66 ms; Total p50 is already 5.02 vs 4.71 ms) comes from full-range materialization + `tokio::io::duplex` buffering before emitting the first HTTP byte.
-3. Suggestion: change the default in `rustfs/src/main.rs` from `0` to a small non-zero delay (e.g., `100` ms, relying on `allocator_reclaim` for idle return) as an immediate fix, and later pool/stream GET buffers via `BytesPool` to remove the ~4.5x per-request allocation amplification and remaining TTFB gap.
+1. With `purge_delay=0`, each `4 MiB` range-GET triggers ~4,700 minor page faults (~18 MiB of freshly zeroed pages, ~4.5x the response size). Setting `MIMALLOC_PURGE_DELAY` to `100`–`1000` ms removes 98%–99% of those faults and 56%–65% of kernel CPU. RustFS total CPU then ends up slightly *below* MinIO at both 0.75 and 2.00 CPU, at a cost of `+20–25 MiB` `anon` RSS (still ~5x lower than MinIO's 253–267 MiB).
+2. `100` and `1000` ms are indistinguishable in this test. Neither returned memory to the OS within a 60 s idle window (`10` ms did, within 20–40 s, but was 52% slower than `100` ms on the `4 MiB` sweep). I did not measure past 60 s, so whether `allocator_reclaim` (~90 s idle by default) brings RSS back down is not verified yet.
+3. With `purge_delay=-1`, `mmap_copy` and `direct_read_copy` perform the same (within noise). A `+1.46 ms` TTFB p50 gap vs MinIO remains at 2.00 CPU (4.12 vs 2.66 ms), while Total p50 is close (5.02 vs 4.71 ms). My guess is that this comes from materializing and verifying the full range before the first byte is sent, but I have not profiled it.
+4. Suggestion: stop forcing `purge_delay` to `0` in `rustfs/src/main.rs`. The simplest change is to drop the override and fall back to mimalloc's own default (`1000` ms), or pick a value in `100`–`1000` ms. Longer term, pooling GET buffers (e.g. `BytesPool`) would remove the per-request allocation regardless of allocator settings.
 
-Minimal repro (single-disk `rustfs/rustfs:1.0.7`, `4 MiB` range-GETs):
+Minimal repro (single-disk `rustfs/rustfs:1.0.7`, Linux host, run as root to read `/proc`):
 ```sh
-# Run twice: once without MIMALLOC_PURGE_DELAY, once with -e MIMALLOC_PURGE_DELAY=1000
-docker run -d --name rfs --cpus 2.0 --memory 2g -p 127.0.0.1:9000:9000 \
-  -e RUSTFS_ACCESS_KEY=test -e RUSTFS_SECRET_KEY=test1234 \
-  rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c /data
-# Upload a ~128 MiB object, warm it once, then issue 30x 4 MiB keep-alive Range-GETs while reading:
+# Run once as-is, then again with: -e MIMALLOC_PURGE_DELAY=1000
+docker run -d --name rfs --cpus 2.0 --memory 2g -p 127.0.0.1:9000:9000   -e RUSTFS_ACCESS_KEY=testkey -e RUSTFS_SECRET_KEY=testsecret -e RUSTFS_VOLUMES=/data   rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+export AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret AWS_DEFAULT_REGION=us-east-1
+S3="aws --endpoint-url http://127.0.0.1:9000 s3api"
+$S3 create-bucket --bucket b
+head -c 128M /dev/urandom > obj && $S3 put-object --bucket b --key obj --body obj > /dev/null
+get() { for i in $(seq 0 29); do s=$((i*4194304)); $S3 get-object --bucket b --key obj --range "bytes=$s-$((s+4194303))" /dev/null > /dev/null; done; }
+get  # warm the page cache
 PID=$(docker inspect --format '{{.State.Pid}}' rfs)
-awk '{print "minflt="$10}' /proc/$PID/stat
-grep system_usec /sys/fs/cgroup/system.slice/docker-$(docker inspect --format '{{.Id}}' rfs).scope/cpu.stat
+read_stat() { awk '{print "minflt="$10, "utime_ticks="$14, "stime_ticks="$15}' /proc/$PID/stat; }
+read_stat; get; read_stat   # compare the deltas between the two runs
+docker rm -f rfs
 ```
 ````
