@@ -4432,7 +4432,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-bench"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -4461,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-common"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aws-sdk-s3",
  "dotenvy",
@@ -4507,7 +4507,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-init"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rdl-common",
  "reqwest 0.13.5",
@@ -4522,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-loader"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "rdl-sql"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "datafusion",
