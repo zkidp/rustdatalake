@@ -251,6 +251,7 @@ v1.0 开发期间已公开提交的上游 issue 与评论（跟踪记录见 [doc
 | `rustfs/rustfs` | [#10059](https://github.com/rustfs/rustfs/issues/10059) | 页缓存命中的 1–4 MiB range GET 内核态 CPU 为 MinIO 的 2.4×–3.25×、TTFB 约 2.3×，并附 T23 mimalloc `purge_delay` A/B 数据 | 已提交（2026-12-07；跟进评论 2026-12-08）；上游已在 [#10124](https://github.com/rustfs/rustfs/pull/10124) 修复，TTFB 跟进见 [#10126](https://github.com/rustfs/rustfs/pull/10126) |
 | `apache/iceberg-rust` | [#3847](https://github.com/apache/iceberg-rust/issues/3847) | `ArrowReader` 无条件启用 Parquet `RowFilter`（每个行组 S3 range GET 翻倍）且缺少 Parquet footer 缓存 | 已提交（2026-12-07） |
 | `ArroyoSystems/arroyo` | [#1244](https://github.com/ArroyoSystems/arroyo/issues/1244) | `v0.16.0` Iceberg sink 缺少 `s3.session-token` 映射，以及 `our_config.remove("s3.path-style-access")` 与 STS 凭据冲突 | 已提交（2026-12-07） |
+| `rustfs/rustfs` | [#10124 评论](https://github.com/rustfs/rustfs/pull/10124#issuecomment-7497476549) | 为 purge_delay 修复补充 x86_64 原生 release 构建的 A/B：每次 `4 MiB` range GET 缺页 4,105 → 0–1，内核态 CPU 约降 75%，空闲内存比立即回收高 3–4 MiB | 已评论（2026-12-08）；PR 已合并 |
 | `apache/iceberg-rust` | [#3784 评论](https://github.com/apache/iceberg-rust/pull/3784#issuecomment-7467597776) | 补充复现支持：`RestCatalog::update_table` 返回的 `Table` 丢失 `s3.endpoint` | 已评论（2026-12-07） |
 | `apache/datafusion-iceberg` | [#166 评论](https://github.com/apache/datafusion-iceberg/pull/166#issuecomment-7467598208) | 补充复现支持：`IcebergCatalogProvider` 在已打开会话中看不到外部新建的表 | 已评论（2026-12-07） |
 
