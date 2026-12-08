@@ -345,3 +345,74 @@
 ### 对设计的影响
 
 - **G0 闸门通过**：项目定位依然具备独特价值——面向 16 GB 单机与可复现云基准的零 JVM 端到端 Iceberg 湖仓脚手架及三栈消融实测，可按 `docs/PLAN.md` 正常进入 M1（T03）开发。
+
+---
+
+# v1.1 迁移工具调研（T27/T28 设计依据）
+
+调研日期：2026-12-08。目的是核实 `docs/MIGRATION.md` 的方案与实际 API 相符。版本沿用 `versions.lock`：Lakekeeper `v0.15.1`、`iceberg` / `iceberg-catalog-rest` `0.11.0`、HMS `3.1.3`。源码链接固定到 tag。
+
+| # | 问题 | 结论 |
+| --- | --- | --- |
+| M1 | Lakekeeper 的 register 接口做哪些检查 | 要求 metadata 文件和表 location 都在 warehouse 基础位置之下；用 warehouse 的存储配置读 metadata；拒绝数据路径属性和大部分 `write.metadata.*`；检查格式版本和 UUID 占用；支持 `overwrite` |
+| M2 | Lakekeeper 是否接受 `s3a://` 路径 | 默认不接受；warehouse 存储配置设 `allow-alternative-protocols: true` 后接受 |
+| M3 | iceberg-rust 能否带 `overwrite` 注册 | 否：`RestCatalog::register_table` 写死 `overwrite: Some(false)`（`v0.11.0` 与 `main` 相同），需要直接调用 REST |
+| M4 | iceberg-rust 能否枚举一张表引用的全部文件 | 是，公开 API 足够，上游 purge 逻辑可作模板 |
+| M5 | iceberg-rust 能否不经 catalog 打开源表 | 是：`StaticTable::from_metadata_file`；OpenDAL S3 接受 `s3`/`s3a`/`s3n` |
+| M6 | 如何从 HMS 发现 Iceberg 表 | 表参数 `table_type=ICEBERG`、`metadata_location`；`iceberg-catalog-hms 0.11` 基于 `hive_metastore` crate（volo-thrift），其 `list_tables` 不过滤非 Iceberg 表；iceberg-rust 用 `apache/hive:3.1.3` 测试 |
+| M7 | Iceberg 路径是否含 endpoint | 否。路径为 `scheme://bucket/key`，endpoint 属于 FileIO 配置，所以按同桶名同 key 复制无需改写元数据 |
+
+## M1：Lakekeeper `registerTable`（v0.15.1）
+
+处理函数 [`crates/lakekeeper/src/server/tables.rs` L316–L640](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L316-L640)，关键行：
+
+- [L410](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L410)：`storage_profile.require_allowed_location(&metadata_location)`；
+- [L416](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L416)：`read_metadata_file(&file_io, ...)`，`file_io` 来自 warehouse 的存储配置，所以要先把文件复制到目标存储再注册；
+- [L447–L448](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L447-L448)：`validate_table_properties` 与表 location 检查。属性规则见 [L2445–L2490](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L2445-L2490)：拒绝 `write.data.path`、`write.object-storage.path`、`write.folder-storage.path`，以及白名单（`previous-versions-max`、`delete-after-commit.enabled`、`compression-codec`、`metrics.*`）之外的 `write.metadata.*`；
+- [L453](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L453)：`ensure_format_version_allowed`；
+- [L467](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L467)、[L1106–L1140](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L1106-L1140)：UUID 被另一张表（含已删除的表）占用时返回 409；
+- [L475](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L475)、[L1152–L1185](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L1152-L1185)：`overwrite` 时替换旧表，同 UUID 保留表 id，“Files of the replaced table are kept”。
+
+**对设计的影响：** 先复制后注册；计划阶段预先检查属性、格式版本、UUID 和名字冲突，生成对应的 `blocked` 原因码；增量同步用 `overwrite: true`。
+
+## M2：`s3a://` 与 warehouse 重叠规则
+
+- [`service/storage/s3.rs` L139–L145、L302–L304](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/s3.rs#L139-L145)：`allow_alternative_protocols` 打开后才接受 `s3a`、`s3n`；
+- [`service/storage/mod.rs` L1305](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/mod.rs#L1305)：`is_allowed_location` 在 scheme 不同时会替换基础位置的 scheme 后再比较；
+- [`s3.rs` L309–L331](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/s3.rs#L309-L331)：两个 warehouse 只有在桶、region、endpoint 都相同时才可能重叠。所以按源桶名在 RustFS 上建新桶、新 warehouse，不会和 `lake` 冲突。
+
+**对设计的影响：** v1.1 的 T27 把 s3a 表标为 `blocked: alt-scheme`；T28 加 `--allow-alternative-schemes`，在目标 warehouse 上打开该开关。
+
+## M3：iceberg-rust 的 register_table
+
+- `Catalog::register_table(&TableIdent, metadata_location)`：[`iceberg-0.11.0/src/catalog/mod.rs` L121](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/catalog/mod.rs#L121)；
+- REST 实现写死 `overwrite: Some(false)`：[`catalog/rest/src/catalog.rs` L1341–L1362](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/catalog/rest/src/catalog.rs#L1341-L1362)；`RegisterTableRequest` 本身有 `overwrite` 字段：[`types.rs` L314–L321](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/catalog/rest/src/types.rs#L314-L321)。2026-12-08 查 `main` 分支仍为 `Some(false)`；用 `gh search issues/prs` 查过，没有相关 issue 或 PR。
+
+**对设计的影响：** 注册改用 `reqwest` 直接调用 `POST /catalog/v1/{warehouse-id}/namespaces/{ns}/register`。上游 issue 草稿：[`docs/upstream/iceberg-rust-rest-register-overwrite.md`](upstream/iceberg-rust-rest-register-overwrite.md)。
+
+## M4：枚举表引用的文件
+
+- `Table::manifest_list_reader(&SnapshotRef)`、`Table::manifest_reader()`：[`table.rs` L307–L320](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/table.rs#L307-L320)；
+- `ManifestList::entries`、`Manifest::entries`、`DataFile::file_path`；
+- `TableMetadata::metadata_log`、`statistics_iter`、`partition_statistics_iter`：[`spec/table_metadata.rs` L320、L412–L420](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/table_metadata.rs#L320)；
+- 上游 purge 的枚举顺序可作模板：[`catalog/utils.rs` `drop_table_data`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/catalog/utils.rs#L40)。
+
+## M5：不经 catalog 读源表
+
+- `StaticTable::from_metadata_file`：[`table.rs` L351–L380](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/table.rs#L351-L380)；
+- OpenDAL S3 的 scheme 别名：`iceberg-storage-opendal-0.11.0/src/resolving.rs` L43–L60（`s3`、`s3a`、`s3n` 都解析为 `s3`）。
+
+## M6：HMS 发现
+
+- `iceberg-catalog-hms 0.11.0`（crates.io）依赖 `hive_metastore ^0.2.0`、`volo-thrift ^0.10.8`、`pilota ^0.11.10`；
+- `list_tables` 直接返回 `get_all_tables` 的结果，不过滤（`src/catalog.rs` L478–L495）；`load_table` 用 `get_table` 后读参数 `metadata_location`（L580–L593，`src/utils.rs` L251–L267）；`register_table` 未实现（L718）；
+- iceberg-rust 的 HMS 测试镜像：[`dev/hms/Dockerfile`](https://github.com/apache/iceberg-rust/blob/v0.11.0/dev/hms/Dockerfile)，`FROM apache/hive:3.1.3`，与 J 栈相同；
+- `hive_metastore` crate 最新版为 `0.4.0`（[Xuanwo/hive_metastore_rs](https://github.com/Xuanwo/hive_metastore_rs)，2026-12-04 发布）。T27 在 `0.2.x` 与最新版之间选择，以能连上 HMS 3.1.3 并能在发布平台上编译为准，结果记入报告和 `versions.lock`。
+
+**对设计的影响：** 直接用 `hive_metastore` 读表参数，自行区分 Iceberg 表、非 Iceberg 表和视图；不依赖 `iceberg-catalog-hms`，它不暴露原始参数。
+
+## M7：路径与 endpoint
+
+J 栈中 Spark 用 `S3FileIO` 写出的路径形如 `s3://lake/<...>`（见 `bench/stacks/README.md` 中注册 TPC-H 表时提取的 `metadata-location`），endpoint 只出现在 Spark 配置 `spark.sql.catalog.hms.s3.endpoint` 中，不写进元数据。iceberg-rust 的 `FileIO` 同样从属性 `s3.endpoint` 取 endpoint。
+
+**对设计的影响：** 选定方案 A（同名复制），见 `docs/MIGRATION.md` D1。

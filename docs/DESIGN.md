@@ -58,6 +58,7 @@
 | `rdl status` | 服务健康、端点、warehouse、表数量 |
 | `rdl down [--volumes]` | 停止服务；`--volumes` 同时清空数据 |
 | `rdl bench <stack\|all> [--profile local\|cloud]` | 跑基准 |
+| `rdl migrate plan\|run\|validate\|status`（v1.1） | 把 HMS 中的 Iceberg 表迁到 Lakekeeper + RustFS，设计见 `docs/MIGRATION.md` |
 
 **初始化步骤（全部幂等）**
 
@@ -98,3 +99,12 @@
 - 本机阶段：只跑 SF1，结果仅内部使用。
 - 云上阶段：等本机阶段全部成功后才开始。使用 Google Cloud us-central1 的 c3-standard-8（8 vCPU、32 GB，按需实例，不用 Spot），跑 SF1 和 SF10。每次新开虚拟机，记录机器规格，跑完立即删除。预算在 15 美元时提醒，20 美元为上限（按不扣除赠金的实际消耗计）。原计划用 AWS m7i.2xlarge，2026-12-07 因开发者有 Google Cloud 赠金改用规格相同的 c3-standard-8；基准不依赖云厂商的托管服务，换云不影响可比性。
 - 只发布云上阶段结果：原始 CSV、镜像 digest、全部配置，以及复现命令 `rdl bench all --profile cloud`。
+
+## v1.1 迁移工具
+
+从 J 风格的栈（MinIO + Hive Metastore + Spark）迁到 rustdatalake 的工具 `rdl migrate`，完整设计见 [`MIGRATION.md`](MIGRATION.md)。要点：
+
+- 发现 HMS 中的 Iceberg 表，按同桶名、同 key 把可达文件逐字节复制到 RustFS，再用 Lakekeeper 的 register 接口注册原 metadata 路径；快照历史不变，不改写元数据。
+- 对源只读；`plan` 即 dry-run；执行可重复、可续跑，并支持源冻结后的最后一次增量同步。
+- 非 Iceberg 的 Hive 表和视图不迁移，在计划中逐表列出。
+- 路径重写（换桶名或前缀）推迟到 v1.2；不做原地注册。
