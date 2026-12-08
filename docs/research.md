@@ -345,3 +345,172 @@
 ### 对设计的影响
 
 - **G0 闸门通过**：项目定位依然具备独特价值——面向 16 GB 单机与可复现云基准的零 JVM 端到端 Iceberg 湖仓脚手架及三栈消融实测，可按 `docs/PLAN.md` 正常进入 M1（T03）开发。
+
+---
+
+# v1.1 迁移工具调研（T27/T28/T31/T32 设计依据）
+
+调研日期：2026-12-08。目的是核实 `docs/MIGRATION.md` 的方案与实际 API 相符。版本沿用 `versions.lock`：Lakekeeper `v0.15.1`、`iceberg` / `iceberg-catalog-rest` `0.11.0`、HMS `3.1.3`、Iceberg Java `1.12.0`。源码链接固定到 tag 或 commit。M8–M12 是开发者决定 v1.1 支持 HDFS 源和路径改写后补充的。
+
+| # | 问题 | 结论 |
+| --- | --- | --- |
+| M1 | Lakekeeper 的 register 接口做哪些检查 | 要求 metadata 文件和表 location 都在 warehouse 基础位置之下；用 warehouse 的存储配置读 metadata；拒绝数据路径属性和大部分 `write.metadata.*`；检查格式版本和 UUID 占用；支持 `overwrite` |
+| M2 | Lakekeeper 是否接受 `s3a://` 路径 | 默认不接受；warehouse 存储配置设 `allow-alternative-protocols: true` 后接受 |
+| M3 | iceberg-rust 能否带 `overwrite` 注册 | 否：`RestCatalog::register_table` 写死 `overwrite: Some(false)`（`v0.11.0` 与 `main` 相同），需要直接调用 REST |
+| M4 | iceberg-rust 能否枚举一张表引用的全部文件 | 是，公开 API 足够，上游 purge 逻辑可作模板 |
+| M5 | iceberg-rust 能否不经 catalog 打开源表 | 是：`StaticTable::from_metadata_file`；OpenDAL S3 接受 `s3`/`s3a`/`s3n` |
+| M6 | 如何从 HMS 发现 Iceberg 表 | 表参数 `table_type=ICEBERG`、`metadata_location`；`iceberg-catalog-hms 0.11` 基于 `hive_metastore` crate（volo-thrift），其 `list_tables` 不过滤非 Iceberg 表；iceberg-rust 用 `apache/hive:3.1.3` 测试 |
+| M7 | Iceberg 路径是否含 endpoint | 否。路径为 `scheme://bucket/key`，endpoint 属于 FileIO 配置，所以按同桶名同 key 复制无需改写元数据 |
+| M8 | Iceberg Java `RewriteTablePath` 改写什么、保留什么 | 前缀替换；改 metadata.json 的路径和 4 个路径属性、manifest list 的路径和长度、manifest 条目路径（按原状态和序列号写回）、position delete 的 `file_path` 列；统计文件原样复制；DV 改 `referenced-data-file`；快照、序列号、schema、规格、refs 不变 |
+| M9 | iceberg-rust 0.11 能否写出“保持原条目”的 manifest 和 manifest list | 能：`ManifestWriter::add_file`/`add_existing_file`/`add_delete_file`、`ManifestListWriter` 都公开，带序列号的 manifest 不会被重新分配。例外：EXISTING/DELETED 条目必须带文件序列号（v1 表没有）；v3 会分配 `first_row_id` |
+| M10 | iceberg-rust 0.11 的 FileIO 能否读 `hdfs://` | 不能直接读：`iceberg-storage-opendal 0.11` 没有 HDFS；但 `iceberg::io::Storage`/`StorageFactory` 可插拔，可以自己实现 |
+| M11 | 不用 JVM 的 HDFS 客户端：编译平台、HA、Kerberos | `hdfs-native`：纯 Rust，CI 覆盖三平台，支持 HA/observer/ViewFS/RBF、GSSAPI（运行时加载）、delegation token 和 `HADOOP_TOKEN_FILE_LOCATION`。OpenDAL webhdfs：单 endpoint、无 SPNEGO、只有 `user.name` 和 delegation token |
+| M12 | HMS 客户端能否用 SASL/Kerberos | `hive_metastore` 0.4.0：纯 Rust，三平台 Tier 1，测过 HMS 2.3.7/3.1.3/4.0.0，支持多 URI HA、SASL PLAIN；Kerberos 在 `hive_metastore_kerberos` 中，只支持 Linux |
+
+## M1：Lakekeeper `registerTable`（v0.15.1）
+
+处理函数 [`crates/lakekeeper/src/server/tables.rs` L316–L640](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L316-L640)，关键行：
+
+- [L410](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L410)：`storage_profile.require_allowed_location(&metadata_location)`；
+- [L416](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L416)：`read_metadata_file(&file_io, ...)`，`file_io` 来自 warehouse 的存储配置，所以要先把文件复制到目标存储再注册；
+- [L447–L448](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L447-L448)：`validate_table_properties` 与表 location 检查。属性规则见 [L2445–L2490](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L2445-L2490)：拒绝 `write.data.path`、`write.object-storage.path`、`write.folder-storage.path`，以及白名单（`previous-versions-max`、`delete-after-commit.enabled`、`compression-codec`、`metrics.*`）之外的 `write.metadata.*`；
+- [L453](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L453)：`ensure_format_version_allowed`；
+- [L467](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L467)、[L1106–L1140](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L1106-L1140)：UUID 被另一张表（含已删除的表）占用时返回 409；
+- [L475](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L475)、[L1152–L1185](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/server/tables.rs#L1152-L1185)：`overwrite` 时替换旧表，同 UUID 保留表 id，“Files of the replaced table are kept”。
+
+**对设计的影响：** 先复制后注册；计划阶段预先检查属性、格式版本、UUID 和名字冲突，生成对应的 `blocked` 原因码；增量同步用 `overwrite: true`。
+
+## M2：`s3a://` 与 warehouse 重叠规则
+
+- [`service/storage/s3.rs` L139–L145、L302–L304](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/s3.rs#L139-L145)：`allow_alternative_protocols` 打开后才接受 `s3a`、`s3n`；
+- [`service/storage/mod.rs` L1305](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/mod.rs#L1305)：`is_allowed_location` 在 scheme 不同时会替换基础位置的 scheme 后再比较；
+- [`s3.rs` L309–L331](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/s3.rs#L309-L331)：两个 warehouse 只有在桶、region、endpoint 都相同时才可能重叠。所以按源桶名在 RustFS 上建新桶、新 warehouse，不会和 `lake` 冲突。
+
+**对设计的影响：** v1.1 的 T27 把 s3a 表标为 `blocked: alt-scheme`；T28 加 `--allow-alternative-schemes`，在目标 warehouse 上打开该开关。
+
+## M3：iceberg-rust 的 register_table
+
+- `Catalog::register_table(&TableIdent, metadata_location)`：[`iceberg-0.11.0/src/catalog/mod.rs` L121](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/catalog/mod.rs#L121)；
+- REST 实现写死 `overwrite: Some(false)`：[`catalog/rest/src/catalog.rs` L1341–L1362](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/catalog/rest/src/catalog.rs#L1341-L1362)；`RegisterTableRequest` 本身有 `overwrite` 字段：[`types.rs` L314–L321](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/catalog/rest/src/types.rs#L314-L321)。2026-12-08 查 `main` 分支仍为 `Some(false)`；用 `gh search issues/prs` 查过，没有相关 issue 或 PR。
+
+**对设计的影响：** 注册改用 `reqwest` 直接调用 `POST /catalog/v1/{warehouse-id}/namespaces/{ns}/register`。上游 issue 草稿：[`docs/upstream/iceberg-rust-rest-register-overwrite.md`](upstream/iceberg-rust-rest-register-overwrite.md)。
+
+## M4：枚举表引用的文件
+
+- `Table::manifest_list_reader(&SnapshotRef)`、`Table::manifest_reader()`：[`table.rs` L307–L320](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/table.rs#L307-L320)；
+- `ManifestList::entries`、`Manifest::entries`、`DataFile::file_path`；
+- `TableMetadata::metadata_log`、`statistics_iter`、`partition_statistics_iter`：[`spec/table_metadata.rs` L320、L412–L420](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/table_metadata.rs#L320)；
+- 上游 purge 的枚举顺序可作模板：[`catalog/utils.rs` `drop_table_data`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/catalog/utils.rs#L40)。
+
+## M5：不经 catalog 读源表
+
+- `StaticTable::from_metadata_file`：[`table.rs` L351–L380](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/table.rs#L351-L380)；
+- OpenDAL S3 的 scheme 别名：`iceberg-storage-opendal-0.11.0/src/resolving.rs` L43–L60（`s3`、`s3a`、`s3n` 都解析为 `s3`）。
+
+## M6：HMS 发现
+
+- `iceberg-catalog-hms 0.11.0`（crates.io）依赖 `hive_metastore ^0.2.0`、`volo-thrift ^0.10.8`、`pilota ^0.11.10`；
+- `list_tables` 直接返回 `get_all_tables` 的结果，不过滤（`src/catalog.rs` L478–L495）；`load_table` 用 `get_table` 后读参数 `metadata_location`（L580–L593，`src/utils.rs` L251–L267）；`register_table` 未实现（L718）；
+- iceberg-rust 的 HMS 测试镜像：[`dev/hms/Dockerfile`](https://github.com/apache/iceberg-rust/blob/v0.11.0/dev/hms/Dockerfile)，`FROM apache/hive:3.1.3`，与 J 栈相同；
+- `hive_metastore` crate 最新版为 `0.4.0`（[Xuanwo/hive_metastore_rs](https://github.com/Xuanwo/hive_metastore_rs)，2026-12-04 发布），已改为纯 Rust 实现，详见 M12。T27 直接使用 0.4，不经 `iceberg-catalog-hms`。
+
+**对设计的影响：** 直接用 `hive_metastore` 读表参数，自行区分 Iceberg 表、非 Iceberg 表和视图；不依赖 `iceberg-catalog-hms`，它不暴露原始参数。
+
+## M7：路径与 endpoint
+
+J 栈中 Spark 用 `S3FileIO` 写出的路径形如 `s3://lake/<...>`（见 `bench/stacks/README.md` 中注册 TPC-H 表时提取的 `metadata-location`），endpoint 只出现在 Spark 配置 `spark.sql.catalog.hms.s3.endpoint` 中，不写进元数据。iceberg-rust 的 `FileIO` 同样从属性 `s3.endpoint` 取 endpoint。
+
+**对设计的影响：** 选定方案 A（同名复制），见 `docs/MIGRATION.md` D1。
+
+**补充（M8 之后）：** 这一结论只适用于 S3 源且桶名、前缀不变的情况。HDFS 路径的 authority 是 namenode 或 nameservice，Lakekeeper 也没有 HDFS 存储配置（`StorageProfile` 只有 adls、onelake、s3、stackit、gcs，见 [`service/storage/mod.rs` L77–L102](https://github.com/lakekeeper/lakekeeper/blob/v0.15.1/crates/lakekeeper/src/service/storage/mod.rs#L77-L102)），所以 HDFS 源必须改写路径，见 M8–M11 和 `docs/MIGRATION.md` D1、D8。
+
+## M8：Iceberg Java `RewriteTablePath`（1.12.0）
+
+接口：[`api/.../actions/RewriteTablePath.java` L24–L58](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/api/src/main/java/org/apache/iceberg/actions/RewriteTablePath.java#L24-L58)。它有完整复制和增量复制两种模式（`startVersion`/`endVersion`），返回 staging 位置和 copy plan（源路径 → 目标路径）。
+
+实现：[`core/.../RewriteTablePathUtil.java`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java)：
+
+- [L122–L161 `replacePaths`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L122-L161)：
+  - 改写 `location`、快照（manifest list 路径）、`metadata-log`、统计文件、分区统计文件；
+  - `uuid`、`lastSequenceNumber`、schemas、specs、sort orders、`snapshotLog`、`refs`、`nextRowId` 原样传入；
+- [L163–L176 `updateProperties`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L163-L176)：改写 `write.object-storage.path`、`write.folder-storage.path`、`write.data.path`、`write.metadata.path`；
+- [L281–L345 `rewriteManifestList`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L281-L345)：
+  - 复制每个 `ManifestFile`，只改路径（字段 0）和长度（字段 1）；
+  - 本次没有改写的 manifest 沿用源长度（日志“keep their source length”）——见 `docs/MIGRATION.md` D8 第 3 点；
+- [L509–L535 `writeDataFileEntry`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L509-L535)、[L537–L587 `writeDeleteFileEntry`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L537-L587)：
+  - position delete 用改写后的大小；
+  - equality delete 不含路径，只改 manifest 中的路径；
+- [L589–L604 `appendEntryWithFile`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L589-L604)：ADDED/EXISTING/DELETED 分别用 `add`/`existing(file, snapshotId, dataSeq, fileSeq)`/`delete(file, dataSeq, fileSeq)`，保留快照 id 和序列号；
+- [L627–L655 `newPositionDeleteEntry`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L627-L655)、[L668–L680](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L668-L680)：`referencedDataFile` 只对 DV 改写，v2 position delete 的该字段原样保留——见 D8 第 2 点；
+- [L737–L792 `rewritePositionDelete`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L737-L792)：逐行改写 `file_path`；
+- [L848–L853 `checkNoRowData`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L848-L853)：遇到 `row` 列有数据就报错；
+- [L804 起 `rewriteDVFile`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L804)：DV 改写 blob 属性 `referenced-data-file`；
+- [L886–L939 `newPath`/`relativize`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/RewriteTablePathUtil.java#L886-L939)：按 `/` 分段匹配前缀，不在前缀下就抛异常。
+
+其他相关代码：
+
+- `file_path` 列的上下界：[`util/ContentFileUtil.java` L100–L131 `replacePathBounds`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/ContentFileUtil.java#L100-L131)。上下界相等时改写，否则置空。
+- 统计文件：[`spark/v4.1/.../RewriteTablePathSparkAction.java` L453–L498](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/RewriteTablePathSparkAction.java#L453-L498)。只进 copy plan，原样复制，并检查改写前后的数量和大小一致。
+
+2026-12-08 用 `gh search issues/prs` 查过 “rewrite_table_path referenced_data_file”，没有结果。T31 用 Spark 写的 MoR 表确认 v2 `referenced_data_file` 是否真的被写出；确认后再起草上游 issue。
+
+**对设计的影响：** rdl 的改写器照这套语义实现，不同之处见 `docs/MIGRATION.md` D8。
+
+## M9：iceberg-rust 0.11 的 manifest 与 manifest list 写入
+
+- [`spec/manifest/writer.rs`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs)：
+  - `ManifestWriterBuilder::new` 和 `build_v1`/`build_v2_data`/`build_v2_deletes`/`build_v3_*`（L72–L186）都是公开的；
+  - [L309 `add_file(data_file, sequence_number)`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs#L309)：状态 ADDED，快照 id 取 writer 的，文件序列号留空，读取时继承；
+  - [L340 `add_delete_file`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs#L340)、[L373 `add_existing_file(data_file, snapshot_id, seq, file_seq)`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs#L373)：保留原快照 id 和序列号；
+  - [L395–L401](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs#L395-L401)：EXISTING/DELETED 条目没有两个序列号时报错。v1 表的条目没有序列号，这是 T31 要实测的风险；
+  - [L428 `write_manifest_file`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/writer.rs#L428)：返回的 `ManifestFile` 带实际 `manifest_length`。它的 `sequence_number` 是 UNASSIGNED，`added_snapshot_id` 取 writer 的，写 manifest list 前要换回源值；
+  - `add_entry`、`add_existing_entry` 等 `pub(crate)` 方法不可用，公开方法已足够。
+- [`spec/manifest/data_file.rs` L35–L185](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest/data_file.rs#L35-L185)：`DataFile` 派生 `Builder`，setter 公开，字段可以逐个从 getter 复制。
+- [`spec/manifest_list/writer.rs`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest_list/writer.rs)：
+  - `v1`/`v2`/`v3`（L58–L130）、[L173 `add_manifests`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest_list/writer.rs#L173)都是公开的；
+  - [L207–L234 `assign_sequence_numbers`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest_list/writer.rs#L207-L234)：只在序列号为 UNASSIGNED 时才分配，所以传入源序列号就会原样保留；
+  - [L238 `assign_first_row_id`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest_list/writer.rs#L238)：v3 会给 data manifest 分配行 id。这是 D8 在改写时把 v3 标为 blocked 的原因之一。
+- `ManifestFile` 的字段全是 `pub`：[`spec/manifest_list/manifest_file.rs` L28–L106](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/spec/manifest_list/manifest_file.rs#L28-L106)。
+- Puffin：[`puffin/mod.rs` L24–L54](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/puffin/mod.rs#L24-L54) 导出 `PuffinReader`、`PuffinWriter`。v1.1 不改写 Puffin 内容，用不到它。
+
+**对设计的影响：** 不需要自己写 Avro 编码器。读回检查（D8）兜底序列号继承之类的细节。
+
+## M10：iceberg-rust 0.11 的可插拔存储
+
+- [`io/storage/mod.rs` L72–L141](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/iceberg/src/io/storage/mod.rs#L72-L141)：`Storage` trait（exists/metadata/read/reader/write/writer/delete…）和 `StorageFactory` trait 都是公开的；
+- `iceberg-storage-opendal 0.11.0` 的 features 只有 memory、fs、s3、gcs、oss、azdls（[`crates/storage/opendal/Cargo.toml`](https://github.com/apache/iceberg-rust/blob/v0.11.0/crates/storage/opendal/Cargo.toml)），没有 HDFS；它依赖 `opendal ^0.58`。
+
+**对设计的影响：** T32 为 HDFS 自己实现 `Storage`，按 scheme 与 OpenDAL S3 存储组合，见 D9。
+
+## M11：不用 JVM 的 HDFS 客户端
+
+`hdfs-native`（[Kimahriman/hdfs-native](https://github.com/Kimahriman/hdfs-native)，crates.io 最新 0.15.1，2026-11-17；以下引用 commit `e420666`）：
+
+- [README](https://github.com/Kimahriman/hdfs-native/blob/e42066648be115dd05fc90570af24309e606c86f/README.md)：
+  - L29–L46：支持 Name Services、observer 读、ViewFS、RBF、GSSAPI 和 DIGEST-MD5 SASL、delegation token 与 Hadoop 凭据文件、datanode SASL 和传输加密；KMS 加密区要开 `kms` feature；
+  - L48–L101：GSSAPI 在运行时动态链接 `libgssapi_krb5`，Windows 上用 MIT Kerberos 的 `gssapi64.dll`；
+  - L120–L145：读取 `HADOOP_CONF_DIR`，支持 `dfs.ha.namenodes.*`、failover proxy provider、`dfs.client.use.datanode.hostname`；
+- [`.github/workflows/rust-test.yml` L26–L30](https://github.com/Kimahriman/hdfs-native/blob/e42066648be115dd05fc90570af24309e606c86f/.github/workflows/rust-test.yml#L26-L30)：测试矩阵为 ubuntu、macos、windows；
+- [`rust/hadoop-native/src/security/user.rs` L18–L20、L138–L150](https://github.com/Kimahriman/hdfs-native/blob/e42066648be115dd05fc90570af24309e606c86f/rust/hadoop-native/src/security/user.rs#L138-L150)：读取 `HADOOP_USER_NAME` 和 `HADOOP_TOKEN_FILE_LOCATION`；
+- [`rust/hdfs-native/build.rs`](https://github.com/Kimahriman/hdfs-native/blob/e42066648be115dd05fc90570af24309e606c86f/rust/hdfs-native/build.rs) 与 [`Cargo.toml` `[features]`](https://github.com/Kimahriman/hdfs-native/blob/e42066648be115dd05fc90570af24309e606c86f/rust/hdfs-native/Cargo.toml)：只有打开 `generate-protobuf` feature 才会调用 `prost-build` 和 `protobuf-src`；默认构建使用预生成代码，不需要 protoc 和 C++ 编译器。`kms` feature 默认关闭。
+
+OpenDAL 0.58 的两个 HDFS 服务：
+
+- `opendal-service-hdfs-native 0.58.0` 依赖 `hdfs-native ^0.13`，配置只有 `root`、`name_node` 和透传 `options`（[`core/services/hdfs-native/src/config.rs`](https://github.com/apache/opendal/blob/v0.58.0/core/services/hdfs-native/src/config.rs)）；
+- `services-webhdfs` 的配置只有一个 `endpoint`，另有 `user_name`、`delegation`（[`core/services/webhdfs/src/config.rs` L25–L41](https://github.com/apache/opendal/blob/v0.58.0/core/services/webhdfs/src/config.rs#L25-L41)）；请求只附加 `user.name` 或 delegation token，没有 SPNEGO（[`core.rs`](https://github.com/apache/opendal/blob/v0.58.0/core/services/webhdfs/src/core.rs)）。
+
+**对设计的影响：** 选 `hdfs-native` 直接用，见 D9。Kerberos 只走 token（D10，开发者 2026-12-08 确定）。
+
+## M12：`hive_metastore` 0.4 与 Kerberos
+
+- [README](https://github.com/Xuanwo/hive_metastore_rs/blob/v0.4.0/README.md)：
+  - 纯 Rust 实现，“does not depend on a Thrift framework, a C compiler, or a system Kerberos library”；
+  - 0.4 移除了 volo/pilota；
+  - 认证方式有无认证、`set_ugi`、SASL PLAIN，以及通过伴随 crate 实现的 Kerberos GSSAPI；
+- [PLATFORM.md](https://github.com/Xuanwo/hive_metastore_rs/blob/v0.4.0/PLATFORM.md)：
+  - 核心 crate 在 Linux x86_64、macOS、Windows 上为 Tier 1；
+  - `hive_metastore_kerberos` 只在 Linux 上实现，macOS 和 Windows 上返回 `UnsupportedMechanism`，不支持静态链接 MIT Kerberos；
+  - 测过 HMS 2.3.7、3.1.3、4.0.0；MSRV 1.85；
+- 多 URI 故障切换：上游 [issue #40](https://github.com/Xuanwo/hive_metastore_rs/issues/40)（已关闭，0.4 实现）。
+
+**对设计的影响：** T27 用 `hive_metastore` 0.4 核心 crate，不引入 Kerberos 伴随 crate。开启 GSSAPI 的 HMS 用 `--tables-file`（D2、D10）。

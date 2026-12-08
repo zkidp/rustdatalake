@@ -1,6 +1,6 @@
 # rustdatalake 开发规划
 
-整个开发拆成 7 个里程碑、26 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
+整个开发拆成 9 个里程碑、31 张任务卡（T18 为 T08 之后追加的性能调查，T19 为 T15 首次试跑后追加的修复；M8 为 v1.1 迁移工具，含 T27、T28、T31、T32，设计见 `docs/MIGRATION.md`；M9 为行业场景基准）。每张卡的规模控制在编码代理一次会话能完成的量，并且都有明确的验收命令和停止规则。卡片在 `docs/tasks/` 下。
 
 ## 里程碑与任务
 
@@ -32,6 +32,10 @@
 |  | T24 RustFS 空闲内存回落与缺页定位 | T23 | 代理测量 | `docs/reports/T24.md`，为上游修复 PR 提供依据 |
 | **M7 v1.0 发布** | T25 发布流水线 | 无 | 代理写工作流，**开发者本人发布** | 四平台预编译包、GHCR compactor 镜像、`docs/RELEASE.md` |
 |  | T26 v1.0 文档与版本号 | 无 | 代理 | 英文 README、`README_ZH.md`、`CHANGELOG.md`、版本 1.0.0 |
+| **M8 v1.1 迁移工具** | T27 迁移核心（S3 源）：发现、计划、复制、注册 | 无 | 代理 | `rdl-migrate` crate、`rdl migrate plan/run`、`it_migrate`（以 J 栈为源） |
+|  | T28 迁移校验、状态与切换文档 | T27 | 代理 | `rdl migrate validate/status`（按映射比较）、s3a 支持、README 迁移章节、`it_migrate_validate` |
+|  | T31 路径改写 | T27、T28 | 代理 | `--map-prefix`、改写 metadata/manifest list/manifest/position delete、增量改写、`it_migrate_rewrite`（S3 换桶名和前缀） |
+|  | T32 HDFS 源 | T31 | 代理 | `hdfs-native` 源存储、HA、token 文件、测试用 HDFS 栈、README HDFS 部分、`it_migrate_hdfs` |
 | **M9 行业场景基准** | T29 分行每日损益批量基准 | 无（复用 T13、T14） | 代理，本机 SF1 必做 | 模拟银行总账数据 `rdl seed bank-sf1`、P1–P8 每日损益作业、`--workload bank`、`docs/reports/T29.md` |
 |  | T30 实时反欺诈（同步判定后放行）设计 | 无 | 协调者写设计 | 待写：Flink 对比 RisingWave 的流式特征、在线打分、端到端判定延迟 |
 
@@ -65,6 +69,9 @@ graph LR
   T14 --> T16
   T15 --> T17
   T16 --> T17
+  T27 --> T28
+  T28 --> T31
+  T31 --> T32
 ```
 
 可以同时分给不同代理的几组（每组内的任务互不修改对方的文件）：
@@ -125,6 +132,10 @@ graph LR
 | T30 | 待写设计：交易同步等待判定结果再放行（开发者 2026-12-08 确定） | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
+| T27 | 已写卡（设计见 `docs/MIGRATION.md`；开发者 2026-12-08 确定：不做原地注册；v1.1 支持 HDFS 源和路径改写，分在 T31、T32；Kerberos 只走 token） | `task/T27-migrate-core` |  |
+| T28 | 已写卡（前置 T27） | `task/T28-migrate-validate` |  |
+| T31 | 已写卡（前置 T27、T28） | `task/T31-migrate-rewrite` |  |
+| T32 | 已写卡（前置 T31） | `task/T32-migrate-hdfs` |  |
 
 ## 目标仓库结构
 
@@ -140,6 +151,7 @@ rustdatalake/
 │   ├── rdl-init/             # 幂等初始化
 │   ├── rdl-sql/              # DataFusion + iceberg-rust
 │   ├── rdl-loader/           # 数据生成与 Iceberg 写入
+│   ├── rdl-migrate/          # v1.1 迁移工具（T27、T28、T31、T32）
 │   └── rdl-bench/            # 基准框架
 ├── deploy/
 │   ├── compose.yaml          # 常驻服务
@@ -152,7 +164,7 @@ rustdatalake/
 │   └── queries/tpch/         # 22 条查询与参考答案
 ├── results/                  # 基准结果（T15、T17）
 └── docs/
-    ├── DESIGN.md  PLAN.md  research.md
+    ├── DESIGN.md  PLAN.md  research.md  MIGRATION.md
     ├── tasks/                # 任务卡
     └── reports/              # 每张卡完成后的报告
 ```
