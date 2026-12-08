@@ -64,6 +64,20 @@ fn spark_plans_and_event_logs_are_summarized() {
         "BroadcastHashJoin[Inner]×1; BroadcastHashJoin[LeftAnti]×1; SortMergeJoin[FullOuter]×1"
     );
 
+    // Spark 4 formatted plan text (as written to event logs).
+    let formatted = "== Physical Plan ==
+AdaptiveSparkPlan (9)
++- == Final Plan ==
+   +- * BroadcastHashJoin LeftOuter BuildRight (7)
+      :- * SortMergeJoin Inner (4)
++- == Initial Plan ==
+   SortMergeJoin Inner (8)
+";
+    assert_eq!(
+        spark_join_summary(formatted),
+        "BroadcastHashJoin[LeftOuter]×1; SortMergeJoin[Inner]×1"
+    );
+
     let log = [
         r#"{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart","executionId":3,"description":"SELECT '__RDL_BEGIN_4__'","physicalPlanDescription":"== Physical Plan ==\nLocalTableScan","time":1000}"#,
         r#"{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart","executionId":4,"description":"SELECT ...","physicalPlanDescription":"== Physical Plan ==\nAdaptiveSparkPlan isFinalPlan=false\n+- SortMergeJoin [a#1], [b#2], Inner\n","time":1100}"#,

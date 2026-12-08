@@ -1712,8 +1712,13 @@ fn render_report_markdown(
     out.push_str("cargo build --release -p rdl-cli\n");
     let _ = writeln!(
         out,
-        "./target/release/rdl bench all --profile {profile_label} --seed {}",
-        m.seed
+        "./target/release/rdl bench all --profile {profile_label} --seed {}{}",
+        m.seed,
+        if workload == Workload::Bank {
+            " --workload bank"
+        } else {
+            ""
+        }
     );
     out.push_str("./target/release/rdl bench report <results-dir> [--compare <rerun-dir>]\n");
     out.push_str("```\n\n");

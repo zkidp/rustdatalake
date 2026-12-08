@@ -476,13 +476,16 @@ pub fn spark_join_summary(plan_description: &str) -> String {
         }) else {
             continue;
         };
-        // `SortMergeJoin [a#1], [b#2], Inner` / `BroadcastHashJoin [..], [..], LeftAnti, BuildRight, false`
-        let join_type = node
-            .split("], ")
-            .nth(2)
-            .or_else(|| node.rsplit("], ").next())
-            .and_then(|rest| rest.split([',', ' ', '(']).next())
-            .filter(|t| t.chars().all(|c| c.is_ascii_alphabetic()) && !t.is_empty());
+        // Formatted plans (Spark 4 event logs): `BroadcastHashJoin LeftOuter BuildRight (70)`.
+        // Simple plans: `SortMergeJoin [a#1], [b#2], Inner` / `BroadcastHashJoin [..], [..], LeftAnti, ..`.
+        let rest = node[op.len()..].trim_start();
+        let join_type = if rest.starts_with('[') {
+            rest.split("], ").nth(2)
+        } else {
+            rest.split_whitespace().next()
+        }
+        .and_then(|t| t.split([',', ' ', '(']).next())
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphabetic()));
         let key = match join_type {
             Some(t) => format!("{op}[{t}]"),
             None => (*op).to_owned(),
