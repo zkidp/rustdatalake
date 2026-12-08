@@ -32,6 +32,8 @@
 |  | T24 RustFS 空闲内存回落与缺页定位 | T23 | 代理测量 | `docs/reports/T24.md`，为上游修复 PR 提供依据 |
 | **M7 v1.0 发布** | T25 发布流水线 | 无 | 代理写工作流，**开发者本人发布** | 四平台预编译包、GHCR compactor 镜像、`docs/RELEASE.md` |
 |  | T26 v1.0 文档与版本号 | 无 | 代理 | 英文 README、`README_ZH.md`、`CHANGELOG.md`、版本 1.0.0 |
+| **M9 行业场景基准** | T29 分行每日损益批量基准 | 无（复用 T13、T14） | 代理，本机 SF1 必做 | 模拟银行总账数据 `rdl seed bank-sf1`、P1–P8 每日损益作业、`--workload bank`、`docs/reports/T29.md` |
+|  | T30 实时反欺诈（同步判定后放行）设计 | 无 | 协调者写设计 | 待写：Flink 对比 RisingWave 的流式特征、在线打分、端到端判定延迟 |
 
 ## 依赖与并行
 
@@ -119,6 +121,8 @@ graph LR
 | T24 | 已合并：`purge_delay=100/1000` 在读取后空闲 60–90 秒随 `allocator_reclaim` 回到基线（+2–2.5 MiB），关闭回收则不回落；推荐方案 B 回到 mimalloc 默认 `1000 ms`。1.0.7 阶段汇总无缺页字段，方案 A 列出 4 处候选分配点 | `task/T24-rustfs-idle-reclaim` | #24 `bff3281` |
 | T25 | 已合并：`release.yml` 构建 5 个平台预编译包（Linux/macOS 约 49–57 MiB，Windows 101 MiB）与原生双架构 compactor 镜像；打标签只创建草稿 Release，复用并校验已固定的镜像；`rdl --version` 可用。发布第 1–4 步已完成（2026-12-08）：compactor 镜像 `1.0.0` 已发布并公开，digest 固定于 #27 `dd38c14`；rdl-dev 上用 1.0.0 Linux 包从空目录 `rdl up --stream risingwave --compaction --seed tpch-sf1` 92.9 s 就绪（G2 复核通过，compactor 从 GHCR 拉取）。全新 Ubuntu 26.04 x86_64 云主机（4 核 16 GB，仅装 Ubuntu 源 `docker.io` 29.1.3 + `docker-compose-v2`）用同一 1.0.0 包冷启动：349.9 s 就绪，超出 5 分钟，其中 `stream-compose` 255.5 s（首次拉取 RisingWave 镜像，解压后 11.1 GB）；镜像已缓存后再次 `rdl up` 94.0 s 就绪；SF1 Q1 聚合结果正确（2026-12-08）。待开发者打 `v1.0.0` 标签并发布 | [#25](https://github.com/zkidp/rustdatalake/pull/25) `1546e8d` | [T25](reports/T25.md) |
 | T26 | 已合并：README 改为英文为主（附基准结论表、已知限制、上游贡献），新增 `README_ZH.md`、`CHANGELOG.md`，版本 1.0.0。发现 `rdl --version` 不可用，已转入 T25 | [#26](https://github.com/zkidp/rustdatalake/pull/26) `9349ae6` | [T26](reports/T26.md) |
+| T29 | 卡已写（[T29](tasks/T29-bank-pnl-batch-bench.md)），待派发 | — | — |
+| T30 | 待写设计：交易同步等待判定结果再放行（开发者 2026-12-08 确定） | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 
