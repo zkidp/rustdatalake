@@ -119,3 +119,31 @@ P8 的写法：
 - 不要删除 rdl-dev 上别人的镜像，`rdl-compactor:local` 必须保留。
 - 不改 TPC-H 查询、答案和现有基准结果。
 - 不对外发布任何结果。结论是否进 README，由开发者审阅报告后决定。
+
+## 第 2 阶段：本机 SF10（2026-12-09 补充）
+
+SF1 结果已合并（#32）。SF1 下 DataFusion 在 P9 内存上涨约 3 GiB，没有触及 `r/spill` 的内存池上限；DataFusion 54 的 hash join 又不能落盘（apache/datafusion#24768）。所以关联多的负载能否扛住，要看 SF10。本阶段只跑数、写报告，不改代码。
+
+### 准备情况（协调者已完成）
+
+- `rdl-dev` 已删除 T23、T24、T27 的 `target`，剩余约 31 GB。
+- `~/work/rustdatalake-T29` 的 release 构建（提交 `6f26068`）与合并后的 main 代码相同，只差报告，直接使用，不重新编译。报告中写明所用提交。
+
+### 运行
+
+1. 开工前 `df -h ~`，剩余不足 25 GB 就停下汇报。运行中如果剩余低于 10 GB，中止并汇报。
+2. 全部在 `flock /tmp/rdl-docker.lock` 内执行：`rdl bench all --workload bank --profile local --scale 10`，结果目录放在 `results/local/t29-sf10`。预计占锁 5 小时以上，报告中写明占锁时长。
+3. 不改 profile：`query_timeout_secs = 600`、DataFusion 8 GiB、`r/spill` 内存池占比 0.6，全部保持不变。超时或 OOM 一律如实记为 FAIL，不加内存，不改查询，也不改 `prefer_hash_join` 一类计划选项。
+4. 出现 FAIL 时，分清并记录失败方式：
+   - DataFusion 内存池报错（`ResourcesExhausted`）：附完整错误文本；
+   - 容器被 cgroup 杀掉：附 `docker inspect` 的 `OOMKilled` 和退出码；
+   - 查询超时；
+   - Spark 的 `OutOfMemoryError`。
+   `r/spill` 和 `r/default` 的失败方式不同，本身就是结论，要分别写清。
+5. 跑完后照常清理：各栈 `down -v`，确认没有残留的容器和数据卷。
+
+### 报告
+
+- 新开分支 `task/T29-sf10`，开一个 PR，只改 `docs/reports/T29.md`：新增“本机 SF10”一节，格式与 SF1 相同，包括数据规模、作业表、逐条资源表、关联算法和落盘字节。另加一张 SF1 对比 SF10 的放大倍数表（耗时、峰值内存、CPU）。
+- 如果 R 在 P9 因 hash join 不能落盘而失败，按 AGENTS.md 的规则，在 `docs/upstream/` 起草一条给 apache/datafusion#24768 的评论，附复现数据（行数、内存预算、错误文本）。只起草，不发布。
+- PR 合并后删除 `~/work/rustdatalake-T29/target`。原始结果留在 `rdl-dev`，不提交。
