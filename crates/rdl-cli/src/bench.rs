@@ -35,6 +35,9 @@ enum BenchCommand {
     /// Recompute compressed image download sizes from manifest.json and rewrite summary.csv.
     #[command(name = "backfill-image-sizes")]
     BackfillImageSizes(BackfillImageSizesArgs),
+    /// Re-derive Stack J spill bytes and join operators in bank_queries.csv from the saved Spark event logs.
+    #[command(name = "bank-spark-attribution")]
+    BankSparkAttribution(BackfillImageSizesArgs),
 }
 
 #[derive(Args)]
@@ -133,6 +136,14 @@ pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
         BenchCommand::M(run_args) => run_bench(root, StackSelection::M, run_args),
         BenchCommand::All(run_args) => run_bench(root, StackSelection::All, run_args),
         BenchCommand::Report(report_args) => run_report(report_args),
+        BenchCommand::BankSparkAttribution(attr_args) => {
+            let queries_dir = root.join("bench").join("queries").join("bank");
+            let n =
+                rdl_bench::bank::reattribute_spark_event_logs(&attr_args.results_dir, &queries_dir)
+                    .context("re-attribute Spark event logs")?;
+            println!("Attributed {n} Stack J query rows; original kept as bank_queries.csv.orig");
+            Ok(())
+        }
         BenchCommand::BackfillImageSizes(backfill_args) => {
             run_backfill_image_sizes(root, backfill_args)
         }

@@ -400,3 +400,63 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn spark_executions_are_attributed_by_sql_text_in_order() -> Result<(), BenchError> {
+    let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+        path: PathBuf::from("<tempdir>"),
+        source,
+    })?;
+    let p1 = load_bank_sql(&queries_dir(), bank_query(1)?, BANK_BASE_DAYS)?;
+    let p1_incr = load_bank_sql(&queries_dir(), bank_query(1)?, BANK_INCREMENTAL_DAY)?;
+    let event = |id: i64, time: i64, desc: &str, plan: &str| {
+        serde_json::json!({
+            "Event": "org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart",
+            "executionId": id,
+            "time": time,
+            "description": desc,
+            "physicalPlanDescription": plan,
+        })
+        .to_string()
+    };
+    let plan = "== Physical Plan ==\nBroadcastHashJoin [a#1], [b#2], Inner, BuildRight, false\n";
+    let lines = [
+        event(0, 10, "SELECT '__RDL_BEGIN_1__'", ""),
+        event(1, 20, &format!("{p1};"), plan),
+        event(
+            2,
+            30,
+            &p1_incr,
+            "== Physical Plan ==\nSortMergeJoin [a#1], [b#2], Inner\n",
+        ),
+    ];
+    // Spark 4 rolling layout: eventlog_v2_<app>/events_1_<app>.
+    let rolling = dir.path().join("eventlog_v2_local-1");
+    fs::create_dir_all(&rolling).map_err(|source| BenchError::Io {
+        path: rolling.clone(),
+        source,
+    })?;
+    fs::write(rolling.join("events_1_local-1"), lines.join("\n")).map_err(|source| {
+        BenchError::Io {
+            path: rolling.clone(),
+            source,
+        }
+    })?;
+    let executions = parse_spark_event_log(&read_spark_event_dir(dir.path()));
+    assert_eq!(executions.len(), 3);
+    let mut base = BankQueryRecord {
+        day: "base".into(),
+        query: "p01".into(),
+        ..BankQueryRecord::default()
+    };
+    let mut incr = BankQueryRecord {
+        day: "incremental".into(),
+        query: "p01".into(),
+        ..BankQueryRecord::default()
+    };
+    let n = attribute_spark_by_sql(&executions, &mut [&mut base, &mut incr], &queries_dir());
+    assert_eq!(n, 2);
+    assert_eq!(base.joins, "BroadcastHashJoin[Inner]×1");
+    assert_eq!(incr.joins, "SortMergeJoin[Inner]×1");
+    Ok(())
+}

@@ -691,7 +691,8 @@ pub fn window_metrics(
 // Extra outputs: bank_queries.csv and bank_jobs.csv.
 
 /// One row of `bank_queries.csv` (per stack, config, day, round and query).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BankQueryRecord {
     pub stack: String,
     pub config: String,
@@ -884,6 +885,143 @@ pub fn write_bank_jobs_csv(path: &Path, rows: &[BankJobRecord]) -> Result<(), Be
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Read every Spark event-log file under `dir`, including Spark 4 rolling logs
+/// (`eventlog_v2_<app>/events_<n>_<app>`), concatenated in path order.
+pub fn read_spark_event_dir(dir: &Path) -> String {
+    fn visit(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.') && !n.starts_with("appstatus"))
+            {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(dir, &mut files);
+    files.sort();
+    let mut text = String::new();
+    for file in files {
+        if let Ok(content) = fs::read_to_string(&file) {
+            text.push_str(&content);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn normalize_sql(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(';')
+        .trim_end()
+        .to_owned()
+}
+
+/// Attribute Spark executions to Stack J bank records by SQL text. `records` must be in
+/// execution order (as written); each record takes the next unused execution, in start-time
+/// order, whose description equals the query text sent for that record's day. The framed
+/// session's sentinel `SELECT`s and the P8 row counts never match a query text. Returns the
+/// number of records attributed.
+pub fn attribute_spark_by_sql(
+    executions: &[SparkExecution],
+    records: &mut [&mut BankQueryRecord],
+    queries_dir: &Path,
+) -> usize {
+    let mut ordered: Vec<&SparkExecution> = executions.iter().collect();
+    ordered.sort_by_key(|e| (e.start_ms, e.execution_id));
+    let normalized: Vec<String> = ordered
+        .iter()
+        .map(|e| normalize_sql(&e.description))
+        .collect();
+    let mut cursor = 0usize;
+    let mut attributed = 0usize;
+    for rec in records.iter_mut() {
+        let day = if rec.day == "incremental" {
+            BANK_INCREMENTAL_DAY
+        } else {
+            BANK_BASE_DAYS
+        };
+        let Some(qid) = rec
+            .query
+            .strip_prefix('p')
+            .and_then(|q| q.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let Ok(query) = bank_query(qid) else { continue };
+        let Ok(sql) = load_bank_sql(queries_dir, query, day) else {
+            continue;
+        };
+        let expected = normalize_sql(&sql);
+        let Some(offset) = normalized[cursor..].iter().position(|d| *d == expected) else {
+            continue;
+        };
+        let exec = ordered[cursor + offset];
+        cursor += offset + 1;
+        rec.spilled_bytes = Some(exec.disk_bytes_spilled);
+        rec.memory_spilled_bytes = Some(exec.memory_bytes_spilled);
+        rec.joins = exec.joins.clone();
+        attributed += 1;
+    }
+    attributed
+}
+
+/// Re-derive Stack J spill bytes and join operators in `bank_queries.csv` from the Spark event
+/// logs saved under `<results>/spark-events/<stack>-<config>-sf<scale>/`. The original CSV is
+/// kept as `bank_queries.csv.orig`. Returns the number of rows attributed.
+pub fn reattribute_spark_event_logs(
+    results_dir: &Path,
+    queries_dir: &Path,
+) -> Result<usize, BenchError> {
+    let csv_path = results_dir.join("bank_queries.csv");
+    let mut rows: Vec<BankQueryRecord> = csv::Reader::from_path(&csv_path)
+        .map_err(csv_err)?
+        .deserialize()
+        .collect::<Result<_, _>>()
+        .map_err(csv_err)?;
+    let events_root = results_dir.join("spark-events");
+    let mut attributed = 0usize;
+    let groups: Vec<(String, String, String)> = {
+        let mut g: Vec<_> = rows
+            .iter()
+            .filter(|r| r.stack == "j")
+            .map(|r| (r.stack.clone(), r.config.clone(), r.scale.clone()))
+            .collect();
+        g.dedup();
+        g.sort();
+        g.dedup();
+        g
+    };
+    for (stack, config, scale) in groups {
+        let dir = events_root.join(format!("{stack}-{config}-sf{}", scale.replace('.', "_")));
+        let executions = parse_spark_event_log(&read_spark_event_dir(&dir));
+        let mut group: Vec<&mut BankQueryRecord> = rows
+            .iter_mut()
+            .filter(|r| r.stack == stack && r.config == config && r.scale == scale)
+            .collect();
+        attributed += attribute_spark_by_sql(&executions, &mut group, queries_dir);
+    }
+    let backup = results_dir.join("bank_queries.csv.orig");
+    if !backup.exists() {
+        fs::copy(&csv_path, &backup).map_err(|source| BenchError::Io {
+            path: backup.clone(),
+            source,
+        })?;
+    }
+    write_bank_queries_csv(&csv_path, &rows)?;
+    Ok(attributed)
 }
 
 #[cfg(test)]

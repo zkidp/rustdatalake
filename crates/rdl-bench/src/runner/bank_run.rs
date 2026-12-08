@@ -1297,23 +1297,34 @@ fn attribute_spark_event_log(
             .push(diag(run, 0, "spark_event_log", "NOTE", err.to_string()));
         return;
     }
-    let mut text = String::new();
-    if let Ok(entries) = fs::read_dir(&dest) {
-        for entry in entries.flatten() {
-            if let Ok(content) = fs::read_to_string(entry.path()) {
-                text.push_str(&content);
-                text.push('\n');
-            }
-        }
-    }
-    let executions = bank::parse_spark_event_log(&text);
-    for &(idx, start, end) in windows {
-        let attributed = bank::attribute_spark_executions(&executions, start, end);
-        if let Some(rec) = out.queries.get_mut(idx) {
-            rec.spilled_bytes = Some(attributed.disk_bytes_spilled);
-            rec.memory_spilled_bytes = Some(attributed.memory_bytes_spilled);
-            rec.joins = attributed.joins;
-        }
+    // Spark 4 writes rolling logs (`eventlog_v2_<app>/events_<n>_<app>`).
+    let executions = bank::parse_spark_event_log(&bank::read_spark_event_dir(&dest));
+    let queries_dir = prepared
+        .repo_root
+        .join("bench")
+        .join("queries")
+        .join("bank");
+    let mut idxs: Vec<usize> = windows.iter().map(|&(idx, _, _)| idx).collect();
+    idxs.sort_unstable();
+    let mut records: Vec<&mut BankQueryRecord> = out
+        .queries
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| idxs.binary_search(i).is_ok())
+        .map(|(_, r)| r)
+        .collect();
+    let attributed = bank::attribute_spark_by_sql(&executions, &mut records, &queries_dir);
+    if attributed < records.len() {
+        main.diagnostics.push(diag(
+            run,
+            0,
+            "spark_event_log",
+            "NOTE",
+            format!(
+                "attributed {attributed} of {} timed queries to Spark executions",
+                records.len()
+            ),
+        ));
     }
 }
 
