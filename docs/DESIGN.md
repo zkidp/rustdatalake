@@ -58,7 +58,7 @@
 | `rdl status` | 服务健康、端点、warehouse、表数量 |
 | `rdl down [--volumes]` | 停止服务；`--volumes` 同时清空数据 |
 | `rdl bench <stack\|all> [--profile local\|cloud]` | 跑基准 |
-| `rdl migrate plan\|run\|validate\|status`（v1.1） | 把 HMS 中的 Iceberg 表迁到 Lakekeeper + RustFS，设计见 `docs/MIGRATION.md` |
+| `rdl migrate plan\|run\|validate\|status`（v1.1） | 把 HMS 中的 Iceberg 表（S3 或 HDFS 上）迁到 Lakekeeper + RustFS，设计见 `docs/MIGRATION.md` |
 
 **初始化步骤（全部幂等）**
 
@@ -102,9 +102,11 @@
 
 ## v1.1 迁移工具
 
-从 J 风格的栈（MinIO + Hive Metastore + Spark）迁到 rustdatalake 的工具 `rdl migrate`，完整设计见 [`MIGRATION.md`](MIGRATION.md)。要点：
+从 J 风格的栈（MinIO + Hive Metastore + Spark）或 Hadoop 风格的栈（HDFS + Hive Metastore + Spark）迁到 rustdatalake 的工具 `rdl migrate`，完整设计见 [`MIGRATION.md`](MIGRATION.md)。要点：
 
-- 发现 HMS 中的 Iceberg 表，按同桶名、同 key 把可达文件逐字节复制到 RustFS，再用 Lakekeeper 的 register 接口注册原 metadata 路径；快照历史不变，不改写元数据。
-- 对源只读；`plan` 即 dry-run；执行可重复、可续跑，并支持源冻结后的最后一次增量同步。
-- 非 Iceberg 的 Hive 表和视图不迁移，在计划中逐表列出。
-- 路径重写（换桶名或前缀）推迟到 v1.2；不做原地注册。
+- 发现 HMS 中的 Iceberg 表，把可达文件复制到 RustFS，再用 Lakekeeper 的 register 接口注册；快照历史（快照 id、序列号、schema、分区规格、refs）不变。
+- S3 源桶名和前缀不变时，逐字节复制，不改写元数据。HDFS 源或 S3 换桶名、前缀时，按 `--map-prefix` 改写元数据中的路径（语义参照 Iceberg Java `RewriteTablePath`），数据文件仍逐字节复制。
+- 迁移工具不依赖 JVM 和 libhdfs：HMS 用纯 Rust 的 `hive_metastore`，HDFS 用纯 Rust 的 `hdfs-native`。
+- 开启 Kerberos 的集群只走 token：HDFS 用 delegation token 文件，HMS 用 `--tables-file`。不在 v1.1 中实现 GSSAPI。
+- 对源只读；`plan` 即 dry-run；执行可重复、可续跑，并支持源冻结后的最后一次增量同步。目标上已有同 key 的其他对象时绝不覆盖。
+- 非 Iceberg 的 Hive 表和视图不迁移，在计划中逐表列出。不做原地注册。
