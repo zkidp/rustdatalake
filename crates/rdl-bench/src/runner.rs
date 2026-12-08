@@ -15,6 +15,8 @@ use rdl_loader::{Scale, WriteOptions};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod bank_run;
+
 use crate::{
     BenchError,
     adapter::{from_spark_tsv, from_tpch_answer},
@@ -45,6 +47,7 @@ use crate::{
         WorkerContainerSpec, WorkerEvent, WorkerRoundPlan, WorkerSchedule, remove_worker_container,
         spawn_worker_container, worker_container_name,
     },
+    workload::Workload,
 };
 
 const TPCH_TABLE_NAMES: [&str; 8] = [
@@ -281,6 +284,8 @@ where
     let mut datafusion_observations: Vec<DataFusionObservation> = Vec::new();
     let mut answer_verification: BTreeMap<String, String> = BTreeMap::new();
     let mut cross_stack_baselines: BTreeMap<String, BTreeMap<u8, ResultSet>> = BTreeMap::new();
+    let mut bank_baselines: BTreeMap<(String, u32), BTreeMap<u8, ResultSet>> = BTreeMap::new();
+    let mut bank_state = crate::bank::BankManifest::new(prepared);
     let mut active_sampler = if is_cgroup_v2_available() {
         SamplerKind::CgroupV2
     } else {
@@ -292,7 +297,7 @@ where
 
     // Load SF1 answers up front if any run uses Scale::Sf1.
     let mut sf1_answers: Option<BTreeMap<u8, ResultSet>> = None;
-    if prepared.runs.iter().any(|r| r.scale == Scale::Sf1) {
+    if prepared.workload == Workload::Tpch && prepared.runs.iter().any(|r| r.scale == Scale::Sf1) {
         on_progress("Preparing SHA-256 verified TPC-H SF1 reference answers...");
         let answers = load_sf1_answers(&prepared.repo_root).await?;
         sf1_answers = Some(answers);
@@ -311,7 +316,9 @@ where
             prepared.profile.seed,
         ));
 
-        let scale_answers = if run.scale == Scale::Sf1 {
+        let scale_answers = if prepared.workload == Workload::Bank {
+            None
+        } else if run.scale == Scale::Sf1 {
             sf1_answers.as_ref()
         } else {
             let env_key = format!(
@@ -331,10 +338,20 @@ where
             cross_stack_baselines.get(&run.scheduled.scale)
         };
 
-        let single = execute_single_run(prepared, run, scale_answers, &mut on_progress).await;
+        let single = execute_single_run(
+            prepared,
+            run,
+            scale_answers,
+            &bank_baselines,
+            &mut on_progress,
+        )
+        .await;
 
         if let Some(sampler_used) = single.sampler_used {
             active_sampler = sampler_used;
+        }
+        if let Some(bank_out) = &single.bank {
+            bank_state.absorb(run, bank_out, &single.bank_seed, &mut bank_baselines);
         }
         if !single.captured_baseline.is_empty()
             && run.scale != Scale::Sf1
@@ -363,6 +380,7 @@ where
         raw_outputs.extend(single.raw_outputs);
         summary_rows.push(single.summary);
 
+        bank_state.write_csvs(&prepared.output_dir)?;
         // Persist incrementally after each run so completed stack outputs are never lost.
         persist_outputs(
             prepared,
@@ -378,6 +396,7 @@ where
             &git_commit,
             git_dirty,
             &machine,
+            &bank_state,
         )?;
     }
 
@@ -395,6 +414,7 @@ where
         &git_commit,
         git_dirty,
         &machine,
+        &bank_state,
     )?;
 
     Ok(BenchOutcome {
@@ -420,6 +440,7 @@ fn persist_outputs(
     git_commit: &str,
     git_dirty: Option<bool>,
     machine: &crate::manifest::MachineInfo,
+    bank_state: &crate::bank::BankManifest,
 ) -> Result<(), BenchError> {
     write_queries_csv(&prepared.output_dir.join("queries.csv"), queries)?;
     write_resources_csv(&prepared.output_dir.join("resources.csv"), resources)?;
@@ -450,7 +471,13 @@ fn persist_outputs(
         sampler,
         network_comparison: "DataFusion worker container uses --network host; Spark runs on Compose bridge network (rdl-j).".into(),
         answer_verification: answer_verification.clone(),
-        profile: prepared.profile.clone(),
+        profile: {
+            let mut profile = prepared.profile.clone();
+            if prepared.workload == Workload::Tpch {
+                profile.bank = None;
+            }
+            profile
+        },
         service_limits: prepared.profile.limits.stacks.clone(),
         datafusion_runtime: DataFusionRuntimeInfo {
             enforcement: "docker run --rm --cpus <cpus> --memory <mb>m --memory-swap <mb>m --network host (rdl bench-worker inside rdl_runtime container, sampled via container cgroup v2 as container=rdl-datafusion; bench parent process excluded)".into(),
@@ -482,6 +509,8 @@ fn persist_outputs(
         inspected_images: inspected_images.clone(),
         diagnostics: diagnostics.to_vec(),
         raw_outputs: raw_outputs.to_vec(),
+        workload: prepared.workload,
+        bank: (prepared.workload == Workload::Bank).then(|| bank_state.clone()),
     };
     manifest.write_json(&prepared.output_dir.join("manifest.json"))
 }
@@ -496,12 +525,15 @@ struct SingleRunOutput {
     image_records: Option<Vec<ImageRecord>>,
     datafusion_observation: Option<DataFusionObservation>,
     captured_baseline: BTreeMap<u8, ResultSet>,
+    bank: Option<bank_run::BankRunOutput>,
+    bank_seed: Vec<crate::bank::SeededTable>,
 }
 
 async fn execute_single_run<F>(
     prepared: &PreparedBench,
     run: &PreparedRun,
     expected_answers: Option<&BTreeMap<u8, ResultSet>>,
+    bank_baselines: &BTreeMap<(String, u32), BTreeMap<u8, ResultSet>>,
     on_progress: &mut F,
 ) -> SingleRunOutput
 where
@@ -603,7 +635,22 @@ where
         );
     }
 
-    let extra_spark_confs = spark_confs_for(&prepared.profile, config);
+    let mut extra_spark_confs = spark_confs_for(&prepared.profile, config);
+    if prepared.workload == Workload::Bank && stack == StackKind::J {
+        extra_spark_confs.extend(bank_run::spark_event_log_confs());
+        if let Err(err) = bank_run::prepare_spark_event_dir(&guard) {
+            let _ = guard.down();
+            return failed_startup(
+                stack,
+                config,
+                scale_str,
+                format!("cannot create Spark event-log directory: {err}"),
+                queries,
+                resources,
+                diagnostics,
+            );
+        }
+    }
 
     // Step 2.3: Cold start probe (`SELECT 1` + reading table/catalog metadata).
     on_progress("  Step 3/8: Running cold-start probe (SELECT 1 + metadata)...");
@@ -629,6 +676,7 @@ where
                     limit: df_limit,
                     config: &run.config,
                     query_timeout_secs: prepared.profile.query_timeout_secs,
+                    queries_subdir: prepared.workload.queries_subdir(),
                 };
                 let child = spawn_worker_container(&spec, true, None)?;
                 let output =
@@ -714,11 +762,26 @@ where
     ));
 
     // Step 2.4: Seed TPC-H dataset in the host main process (unconstrained, timed separately).
-    on_progress(&format!("  Step 4/8: Seeding TPC-H SF{scale_str}..."));
+    on_progress(&format!(
+        "  Step 4/8: Seeding {} SF{scale_str}...",
+        prepared.workload.title()
+    ));
     let seed_t0 = Instant::now();
-    let seed_res = match stack {
-        StackKind::R | StackKind::M => seed_lakekeeper_stack_in_process(run).await,
-        StackKind::J => seed_stack_j(&prepared.repo_root, &guard, run, &extra_spark_confs).await,
+    let mut bank_seed = Vec::new();
+    let seed_res = match (prepared.workload, stack) {
+        (Workload::Bank, _) => {
+            match bank_run::seed(prepared, run, &guard, &extra_spark_confs).await {
+                Ok(tables) => {
+                    bank_seed = tables;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+        (_, StackKind::R | StackKind::M) => seed_lakekeeper_stack_in_process(run).await,
+        (_, StackKind::J) => {
+            seed_stack_j(&prepared.repo_root, &guard, run, &extra_spark_confs).await
+        }
     };
     if let Err(err) = seed_res {
         let _ = guard.down();
@@ -788,97 +851,89 @@ where
     let query_timeout = Duration::from_secs(prepared.profile.query_timeout_secs);
     let mut round_samples_list: Vec<Vec<ResourceSample>> = Vec::new();
 
-    match stack {
-        StackKind::R | StackKind::M => {
-            let df_res = run_datafusion_worker_rounds(
-                prepared,
-                run,
-                &container_targets,
-                sample_interval,
-                query_timeout,
-                expected_answers,
-                &mut captured_baseline,
-                &mut queries,
-                &mut resources,
-                &mut round_samples_list,
-                &mut diagnostics,
-                &mut raw_outputs,
-                on_progress,
-            )
-            .await;
-
-            if let Some(used_kind) = df_res.sampler_used {
-                sampler_kind = used_kind;
-            }
-            datafusion_observation = df_res.observation;
+    let mut bank_output: Option<bank_run::BankRunOutput> = None;
+    if prepared.workload == Workload::Bank {
+        let mut sinks = bank_run::MainSinks {
+            queries: &mut queries,
+            resources: &mut resources,
+            round_samples: &mut round_samples_list,
+            diagnostics: &mut diagnostics,
+            raw_outputs: &mut raw_outputs,
+        };
+        let out = bank_run::run_job_days(
+            prepared,
+            run,
+            &guard,
+            &container_targets,
+            sampler_kind,
+            &extra_spark_confs,
+            bank_baselines,
+            &mut sinks,
+            on_progress,
+        )
+        .await;
+        if let Some(kind) = out.sampler_used {
+            sampler_kind = kind;
         }
-        StackKind::J => {
-            let queries_dir = prepared
-                .repo_root
-                .join("bench")
-                .join("queries")
-                .join("tpch");
-            let mut spark_session: Option<SparkSession> = None;
-
-            for (round_idx, query_ids) in run.scheduled.round_queries.iter().enumerate() {
-                let round_u32 = round_idx as u32;
-                let phase_name = if round_u32 == 0 {
-                    phase_label(config, "cold")
-                } else {
-                    phase_label(config, "warm")
-                };
-                on_progress(&format!(
-                    "    Round {round_u32}/{} ({phase_name})...",
-                    prepared.profile.warm_rounds
-                ));
-
-                let round_sampler = ResourceSampler::new(sampler_kind, container_targets.clone());
-                let handle = PhaseSamplingHandle::start(
-                    round_sampler,
-                    stack,
-                    scale_str.to_owned(),
-                    phase_name,
+        datafusion_observation = out.observation.clone();
+        bank_output = Some(out);
+    } else {
+        match stack {
+            StackKind::R | StackKind::M => {
+                let df_res = run_datafusion_worker_rounds(
+                    prepared,
+                    run,
+                    &container_targets,
                     sample_interval,
-                );
+                    query_timeout,
+                    expected_answers,
+                    &mut captured_baseline,
+                    &mut queries,
+                    &mut resources,
+                    &mut round_samples_list,
+                    &mut diagnostics,
+                    &mut raw_outputs,
+                    on_progress,
+                )
+                .await;
 
-                if spark_session.is_none() {
-                    match start_j_query_session(
-                        prepared,
-                        run,
-                        &extra_spark_confs,
-                        round_u32,
-                        &mut queries,
-                        &mut diagnostics,
-                        &mut raw_outputs,
-                    )
-                    .await
-                    {
-                        Some(session) => spark_session = Some(session),
-                        None => {
-                            let round_samples = handle.stop().await;
-                            resources.extend(round_samples.clone());
-                            round_samples_list.push(round_samples);
-                            for &qid in query_ids {
-                                queries.push(QueryRecord {
-                                    stack: stack.as_str().to_owned(),
-                                    config: config.as_str().to_owned(),
-                                    scale: scale_str.to_owned(),
-                                    round: round_u32,
-                                    query: format!("q{qid:02}"),
-                                    status: "FAIL".into(),
-                                    plan_ms: None,
-                                    exec_ms: None,
-                                    wall_ms: None,
-                                });
-                            }
-                            continue;
-                        }
-                    }
+                if let Some(used_kind) = df_res.sampler_used {
+                    sampler_kind = used_kind;
                 }
+                datafusion_observation = df_res.observation;
+            }
+            StackKind::J => {
+                let queries_dir = prepared
+                    .repo_root
+                    .join("bench")
+                    .join("queries")
+                    .join("tpch");
+                let mut spark_session: Option<SparkSession> = None;
 
-                for &qid in query_ids {
+                for (round_idx, query_ids) in run.scheduled.round_queries.iter().enumerate() {
+                    let round_u32 = round_idx as u32;
+                    let phase_name = if round_u32 == 0 {
+                        phase_label(config, "cold")
+                    } else {
+                        phase_label(config, "warm")
+                    };
+                    on_progress(&format!(
+                        "    Round {round_u32}/{} ({phase_name})...",
+                        prepared.profile.warm_rounds
+                    ));
+
+                    let round_sampler =
+                        ResourceSampler::new(sampler_kind, container_targets.clone());
+                    let handle = PhaseSamplingHandle::start(
+                        round_sampler,
+                        stack,
+                        scale_str.to_owned(),
+                        phase_name,
+                        sample_interval,
+                    );
+
                     if spark_session.is_none() {
-                        spark_session = start_j_query_session(
+                        match start_j_query_session(
                             prepared,
                             run,
                             &extra_spark_confs,
@@ -887,53 +942,90 @@ where
                             &mut diagnostics,
                             &mut raw_outputs,
                         )
+                        .await
+                        {
+                            Some(session) => spark_session = Some(session),
+                            None => {
+                                let round_samples = handle.stop().await;
+                                resources.extend(round_samples.clone());
+                                round_samples_list.push(round_samples);
+                                for &qid in query_ids {
+                                    queries.push(QueryRecord {
+                                        stack: stack.as_str().to_owned(),
+                                        config: config.as_str().to_owned(),
+                                        scale: scale_str.to_owned(),
+                                        round: round_u32,
+                                        query: format!("q{qid:02}"),
+                                        status: "FAIL".into(),
+                                        plan_ms: None,
+                                        exec_ms: None,
+                                        wall_ms: None,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    for &qid in query_ids {
+                        if spark_session.is_none() {
+                            spark_session = start_j_query_session(
+                                prepared,
+                                run,
+                                &extra_spark_confs,
+                                round_u32,
+                                &mut queries,
+                                &mut diagnostics,
+                                &mut raw_outputs,
+                            )
+                            .await;
+                        }
+                        let Some(session) = spark_session.as_mut() else {
+                            queries.push(QueryRecord {
+                                stack: stack.as_str().to_owned(),
+                                config: config.as_str().to_owned(),
+                                scale: scale_str.to_owned(),
+                                round: round_u32,
+                                query: format!("q{qid:02}"),
+                                status: "FAIL".into(),
+                                plan_ms: None,
+                                exec_ms: None,
+                                wall_ms: None,
+                            });
+                            continue;
+                        };
+
+                        let (record, session_broken) = run_spark_query(
+                            session,
+                            &queries_dir,
+                            &prepared.output_dir,
+                            stack,
+                            config,
+                            scale_str,
+                            round_u32,
+                            qid,
+                            query_timeout,
+                            expected_answers,
+                            &mut captured_baseline,
+                            &mut diagnostics,
+                            &mut raw_outputs,
+                        )
                         .await;
-                    }
-                    let Some(session) = spark_session.as_mut() else {
-                        queries.push(QueryRecord {
-                            stack: stack.as_str().to_owned(),
-                            config: config.as_str().to_owned(),
-                            scale: scale_str.to_owned(),
-                            round: round_u32,
-                            query: format!("q{qid:02}"),
-                            status: "FAIL".into(),
-                            plan_ms: None,
-                            exec_ms: None,
-                            wall_ms: None,
-                        });
-                        continue;
-                    };
+                        queries.push(record);
 
-                    let (record, session_broken) = run_spark_query(
-                        session,
-                        &queries_dir,
-                        &prepared.output_dir,
-                        stack,
-                        config,
-                        scale_str,
-                        round_u32,
-                        qid,
-                        query_timeout,
-                        expected_answers,
-                        &mut captured_baseline,
-                        &mut diagnostics,
-                        &mut raw_outputs,
-                    )
-                    .await;
-                    queries.push(record);
-
-                    if session_broken && let Some(broken) = spark_session.take() {
-                        broken.close().await;
+                        if session_broken && let Some(broken) = spark_session.take() {
+                            broken.close().await;
+                        }
                     }
+
+                    let round_samples = handle.stop().await;
+                    resources.extend(round_samples.clone());
+                    round_samples_list.push(round_samples);
                 }
 
-                let round_samples = handle.stop().await;
-                resources.extend(round_samples.clone());
-                round_samples_list.push(round_samples);
-            }
-
-            if let Some(session) = spark_session {
-                session.close().await;
+                if let Some(session) = spark_session {
+                    session.close().await;
+                }
             }
         }
     }
@@ -991,6 +1083,8 @@ where
         image_records,
         datafusion_observation,
         captured_baseline,
+        bank: bank_output,
+        bank_seed,
     }
 }
 
@@ -1056,6 +1150,7 @@ where
     while !remaining_rounds.is_empty() {
         let schedule = WorkerSchedule {
             rounds: remaining_rounds.clone(),
+            bank: None,
         };
         let _worker_guard = WorkerContainerGuard::new(&container_name);
         let spec = WorkerContainerSpec {
@@ -1066,6 +1161,7 @@ where
             limit: df_limit,
             config: &run.config,
             query_timeout_secs: prepared.profile.query_timeout_secs,
+            queries_subdir: prepared.workload.queries_subdir(),
         };
 
         let mut child = match spawn_worker_container(&spec, false, Some(&schedule)) {
@@ -1310,6 +1406,8 @@ where
 
                             query_pos += 1;
                         }
+                        // Bank-only events never occur in TPC-H schedules.
+                        WorkerEvent::QueryStart { .. } | WorkerEvent::QueryMetrics { .. } => {}
                         WorkerEvent::RoundEnd { round: _ } => {
                             if let Some(handle) = active_sampler_handle.take() {
                                 let samples = handle.stop().await;
@@ -2106,6 +2204,8 @@ fn failed_startup(
         image_records: None,
         datafusion_observation: None,
         captured_baseline: BTreeMap::new(),
+        bank: None,
+        bank_seed: Vec::new(),
     }
 }
 

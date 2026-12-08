@@ -247,7 +247,13 @@ mod bank_tests {
 
     #[test]
     fn bank_plan_has_five_groups_and_fixed_job_order() {
-        let plan = BenchPlan::generate_for(20261206, &[Scale::Sf1], StackSelection::All, 5, Workload::Bank);
+        let plan = BenchPlan::generate_for(
+            20261206,
+            &[Scale::Sf1],
+            StackSelection::All,
+            5,
+            Workload::Bank,
+        );
         let mut groups: Vec<String> = plan
             .runs
             .iter()

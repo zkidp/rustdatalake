@@ -10,8 +10,7 @@ use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
 use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{
-        BooleanBuilder, Date32Builder, Decimal128Builder, Int32Builder, Int64Builder,
-        StringBuilder,
+        BooleanBuilder, Date32Builder, Decimal128Builder, Int32Builder, Int64Builder, StringBuilder,
     },
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
@@ -282,7 +281,8 @@ fn product_line(product_id: i64) -> Line {
 
 /// Products 26..=30 are time deposits; loans accrue interest income.
 fn interest_bearing(product_id: i64) -> bool {
-    matches!(product_line(product_id), Line::CorpLoan | Line::RetailLoan) || (26..=30).contains(&product_id)
+    matches!(product_line(product_id), Line::CorpLoan | Line::RetailLoan)
+        || (26..=30).contains(&product_id)
 }
 
 /// Contractual annual rate in parts per million.
@@ -469,7 +469,13 @@ impl Universe {
     fn balance_cents(&self, idx: u32, day: u32) -> i64 {
         let acct = &self.accounts[idx as usize];
         let noise = range(
-            h(self.params.seed, T_BALANCE, u64::from(idx), u64::from(day), 0),
+            h(
+                self.params.seed,
+                T_BALANCE,
+                u64::from(idx),
+                u64::from(day),
+                0,
+            ),
             -10_000,
             10_000,
         );
@@ -912,7 +918,14 @@ fn product(include: bool) -> Result<Built, ArrowError> {
 }
 
 fn cost_center(u: &Universe, include: bool) -> Result<Built, ArrowError> {
-    const FUNCTIONS: [&str; 6] = ["TECHNOLOGY", "OPERATIONS", "RISK", "FINANCE", "HR", "MARKETING"];
+    const FUNCTIONS: [&str; 6] = [
+        "TECHNOLOGY",
+        "OPERATIONS",
+        "RISK",
+        "FINANCE",
+        "HR",
+        "MARKETING",
+    ];
     let schema = schema(&[
         ("cost_center_id", DataType::Int64, false),
         ("cost_center_code", DataType::Utf8, false),
@@ -1036,7 +1049,11 @@ fn fx_rate(u: &Universe, first: u32, last: u32) -> Result<Built, ArrowError> {
             } else {
                 // ±0.4% seasonal swing plus ±0.2% daily noise.
                 let swing = triangle_permille(day + c as u32 * 5, 23) * 4;
-                let noise = range(h(u.params.seed, T_FX, u64::from(day), c as u64, 0), -2_000, 2_000);
+                let noise = range(
+                    h(u.params.seed, T_FX, u64::from(day), c as u64, 0),
+                    -2_000,
+                    2_000,
+                );
                 let base = FX_BASE_MICRO[c];
                 rate.append_value(i128::from(base + base * (swing + noise) / 1_000_000));
             }
@@ -1523,10 +1540,8 @@ fn write_day(w: &mut DayWriter<'_>) -> Result<(), ArrowError> {
                 for &idx in list {
                     let acct = &u.accounts[idx as usize];
                     let product = i64::from(acct.product);
-                    let is_loan = matches!(
-                        product_line(product),
-                        Line::CorpLoan | Line::RetailLoan
-                    );
+                    let is_loan =
+                        matches!(product_line(product), Line::CorpLoan | Line::RetailLoan);
                     if is_loan != loans {
                         continue;
                     }
@@ -1573,8 +1588,8 @@ fn write_day(w: &mut DayWriter<'_>) -> Result<(), ArrowError> {
         //    weekends. A small fraction is wrongly posted to closed accounts (P11).
         let rate_ppm = if weekend { 6_000 } else { 15_000 };
         let expected = accounts.active.len() as u64 * rate_ppm;
-        let fees = expected / 1_000_000
-            + u64::from(key(T_FEE, 0) % 1_000_000 < expected % 1_000_000);
+        let fees =
+            expected / 1_000_000 + u64::from(key(T_FEE, 0) % 1_000_000 < expected % 1_000_000);
         let mut by_ccy: [Vec<Posting>; 5] = Default::default();
         for k in 0..fees {
             let x = key(T_FEE, k + 1);

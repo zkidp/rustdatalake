@@ -11,7 +11,7 @@ use plotters::{
 };
 use serde::Deserialize;
 
-use crate::{BenchError, Stats, manifest::ArtifactSizeRecord};
+use crate::{BenchError, Stats, manifest::ArtifactSizeRecord, workload::Workload};
 
 /// Relative deviation threshold (percent) above which reproducibility deviations are flagged.
 pub const DEVIATION_THRESHOLD_PCT: f64 = 15.0;
@@ -78,6 +78,9 @@ pub struct ReportManifest {
     pub locked_images: BTreeMap<String, String>,
     pub inspected_images: BTreeMap<String, Vec<ReportImageRecord>>,
     pub diagnostics: Vec<ReportDiagnostic>,
+    /// `bank` for T29 runs; absent (TPC-H) in older manifests.
+    #[serde(default)]
+    pub workload: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -419,6 +422,7 @@ pub fn generate_report(options: &ReportOptions) -> Result<GeneratedReport, Bench
         source,
     })?;
 
+    let workload = run_workload(&primary);
     let scales = ordered_scales(&primary.summary);
     let series = ordered_series(&primary.summary);
 
@@ -440,9 +444,13 @@ pub fn generate_report(options: &ReportOptions) -> Result<GeneratedReport, Bench
 
     let mut latency_chart_files = Vec::new();
     for scale in &scales {
-        let filename = format!("tpch_latency_sf{}.svg", sanitize_scale_slug(scale));
+        let filename = format!(
+            "{}_latency_sf{}.svg",
+            workload.as_str(),
+            sanitize_scale_slug(scale)
+        );
         let path = charts_dir.join(&filename);
-        render_tpch_latency_chart(&path, scale, &primary.queries, &series)?;
+        render_tpch_latency_chart(&path, scale, &primary.queries, &series, workload)?;
         latency_chart_files.push((scale.clone(), filename));
         chart_paths.push(path);
     }
@@ -471,6 +479,7 @@ pub fn generate_report(options: &ReportOptions) -> Result<GeneratedReport, Bench
 /// Compare warm round total medians and per-query warm medians between two runs,
 /// flagging every item whose relative deviation exceeds [`DEVIATION_THRESHOLD_PCT`] (15%).
 pub fn compare_runs(primary: &LoadedRun, rerun: &LoadedRun) -> ComparisonReport {
+    let primary_workload = run_workload(primary);
     let mut scales_set = BTreeSet::new();
     let mut series_set = BTreeSet::new();
 
@@ -525,8 +534,8 @@ pub fn compare_runs(primary: &LoadedRun, rerun: &LoadedRun) -> ComparisonReport 
     let mut queries = Vec::new();
     for scale in &scales {
         for sk in &series {
-            for qid in 1..=22u8 {
-                let qname = format!("q{qid:02}");
+            for qid in primary_workload.query_ids() {
+                let qname = primary_workload.query_name(qid);
                 let lookup = (scale.clone(), sk.clone(), qname.clone());
                 let p = primary_q_meds.get(&lookup).copied();
                 let r = rerun_q_meds.get(&lookup).copied();
@@ -677,8 +686,174 @@ fn warm_query_medians(rows: &[ReportQueryRow]) -> BTreeMap<(String, SeriesKey, S
         .collect()
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct BankQueryCsvRow {
+    stack: String,
+    config: String,
+    scale: String,
+    day: String,
+    round: u32,
+    query: String,
+    status: String,
+    wall_ms: Option<f64>,
+    peak_mem_delta_bytes: Option<f64>,
+    cpu_secs: Option<f64>,
+    spilled_bytes: Option<u64>,
+    memory_spilled_bytes: Option<u64>,
+    joins: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct BankJobCsvRow {
+    stack: String,
+    config: String,
+    scale: String,
+    day: String,
+    round: u32,
+    job_wall_ms: Option<f64>,
+    match_count: usize,
+    mismatch_count: usize,
+    fail_count: usize,
+    peak_mem_bytes: Option<f64>,
+    cpu_secs: Option<f64>,
+    append_ms: Option<f64>,
+    register_ms: Option<f64>,
+}
+
+fn read_csv_rows<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
+    csv::Reader::from_path(path)
+        .map(|mut rdr| rdr.deserialize().filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let v: Vec<f64> = values.collect();
+    Stats::from_values(&v).map(|s| s.median)
+}
+
+/// Bank-only report tables built from `bank_jobs.csv` and `bank_queries.csv`.
+fn render_bank_tables(out: &mut String, run: &LoadedRun) {
+    let jobs: Vec<BankJobCsvRow> = read_csv_rows(&run.dir.join("bank_jobs.csv"));
+    let queries: Vec<BankQueryCsvRow> = read_csv_rows(&run.dir.join("bank_queries.csv"));
+    if jobs.is_empty() && queries.is_empty() {
+        return;
+    }
+    let mut series: BTreeSet<(String, SeriesKey)> = BTreeSet::new();
+    for j in &jobs {
+        series.insert((j.scale.clone(), SeriesKey::new(&j.stack, &j.config)));
+    }
+    let secs =
+        |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |ms| format!("{:.2}", ms / 1_000.0));
+    let mib = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |b| format!("{:.1}", b / MIB));
+
+    out.push_str("## Bank Daily P&L Job\n\n");
+    out.push_str("Job = P1..P12 in order. Times are sums of per-query wall times; memory is the peak of the summed container memory during the job; CPU is cgroup CPU seconds.\n\n");
+    out.push_str("| SF | Stack/Config | Cold job (s) | Warm job median (s) | Warm peak mem (MiB) | Warm CPU median (s) | Day-91 append (s) | J register (s) | Day-91 job (s) | MATCH/MISMATCH/FAIL (all jobs) |\n");
+    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    for (scale, sk) in &series {
+        let mine: Vec<&BankJobCsvRow> = jobs
+            .iter()
+            .filter(|j| &j.scale == scale && j.stack == sk.stack && j.config == sk.config)
+            .collect();
+        let base = |round_pred: fn(u32) -> bool| {
+            mine.iter()
+                .filter(move |j| j.day == "base" && round_pred(j.round))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let cold = base(|r| r == 0);
+        let warm = base(|r| r > 0);
+        let incr: Vec<&BankJobCsvRow> = mine
+            .iter()
+            .filter(|j| j.day == "incremental")
+            .copied()
+            .collect();
+        let (m, mm, f) = mine.iter().fold((0, 0, 0), |acc, j| {
+            (
+                acc.0 + j.match_count,
+                acc.1 + j.mismatch_count,
+                acc.2 + j.fail_count,
+            )
+        });
+        let _ = writeln!(
+            out,
+            "| {scale} | {} | {} | {} | {} | {} | {} | {} | {} | {m}/{mm}/{f} |",
+            sk.label(),
+            secs(cold.first().and_then(|j| j.job_wall_ms)),
+            secs(median(warm.iter().filter_map(|j| j.job_wall_ms))),
+            mib(warm
+                .iter()
+                .filter_map(|j| j.peak_mem_bytes)
+                .reduce(f64::max)),
+            median(warm.iter().filter_map(|j| j.cpu_secs))
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+            secs(incr.first().and_then(|j| j.append_ms)),
+            secs(incr.first().and_then(|j| j.register_ms)),
+            secs(incr.first().and_then(|j| j.job_wall_ms)),
+        );
+    }
+    out.push('\n');
+
+    out.push_str("### Per-Query Resources (warm rounds, base day; join-heavy steps first)\n\n");
+    out.push_str("Wall/peak/CPU are medians over warm rounds; peak = max summed container memory during the query minus the level right before it. Spill = max over warm rounds (DataFusion `spilled_bytes`, Spark `Disk Bytes Spilled`). Joins = operators in the executed (final) plan of the first warm round.\n\n");
+    out.push_str("| Query | SF | Stack/Config | Status (warm) | Wall (s) | Peak Δ (MiB) | CPU (s) | Spilled to disk (MiB) | Join operators |\n");
+    out.push_str("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+    for qid in crate::bank::BANK_REPORT_ORDER {
+        let name = format!("p{qid:02}");
+        for (scale, sk) in &series {
+            let rows: Vec<&BankQueryCsvRow> = queries
+                .iter()
+                .filter(|q| {
+                    q.query == name
+                        && &q.scale == scale
+                        && q.stack == sk.stack
+                        && q.config == sk.config
+                        && q.day == "base"
+                        && q.round > 0
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let statuses: BTreeSet<&str> = rows.iter().map(|r| r.status.as_str()).collect();
+            let spill = rows
+                .iter()
+                .filter_map(|r| r.spilled_bytes)
+                .max()
+                .map(|b| b as f64);
+            let joins = rows
+                .iter()
+                .map(|r| r.joins.as_str())
+                .find(|j| !j.is_empty())
+                .unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "| P{qid} | {scale} | {} | {} | {} | {} | {} | {} | {} |",
+                sk.label(),
+                statuses.into_iter().collect::<Vec<_>>().join(","),
+                secs(median(rows.iter().filter_map(|r| r.wall_ms))),
+                mib(median(rows.iter().filter_map(|r| r.peak_mem_delta_bytes))),
+                median(rows.iter().filter_map(|r| r.cpu_secs))
+                    .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+                mib(spill),
+                joins.replace('|', "/"),
+            );
+        }
+    }
+    out.push('\n');
+}
+
+/// Workload recorded in a run's manifest (TPC-H when absent).
+fn run_workload(run: &LoadedRun) -> Workload {
+    run.manifest.workload.parse().unwrap_or(Workload::Tpch)
+}
+
 fn is_tpch_query(name: &str) -> bool {
-    name.len() == 3 && name.starts_with('q') && name[1..].bytes().all(|b| b.is_ascii_digit())
+    name.len() == 3
+        && (name.starts_with('q') || name.starts_with('p'))
+        && name[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
 fn ordered_scales(rows: &[ReportSummaryRow]) -> Vec<String> {
@@ -1039,6 +1214,7 @@ fn render_tpch_latency_chart(
     scale: &str,
     queries: &[ReportQueryRow],
     series: &[SeriesKey],
+    workload: Workload,
 ) -> Result<(), BenchError> {
     if series.is_empty() {
         return Err(BenchError::Report(
@@ -1046,17 +1222,23 @@ fn render_tpch_latency_chart(
         ));
     }
 
+    let n_queries = workload.query_count();
+    let title = workload.title();
+    let x_desc = match workload {
+        Workload::Tpch => "TPC-H Query",
+        Workload::Bank => "Bank P&L Job Step",
+    };
     let mut warm_execs: BTreeMap<(usize, SeriesKey), Vec<f64>> = BTreeMap::new();
     let mut cell_issues: BTreeMap<(usize, SeriesKey), (usize, usize)> = BTreeMap::new();
 
     for r in queries {
-        if r.scale != scale || !is_tpch_query(&r.query) {
+        if r.scale != scale {
             continue;
         }
-        let Ok(qid) = r.query[1..].parse::<usize>() else {
+        let Some(qid) = workload.parse_query_name(&r.query).map(usize::from) else {
             continue;
         };
-        if !(1..=22).contains(&qid) {
+        if !(1..=n_queries).contains(&qid) {
             continue;
         }
         let sk = SeriesKey::new(&r.stack, &r.config);
@@ -1085,7 +1267,7 @@ fn render_tpch_latency_chart(
     let mut total_mismatches = 0usize;
     let mut total_fails = 0usize;
 
-    for qid in 1..=22usize {
+    for qid in 1..=n_queries {
         for sk in series {
             let key = (qid, sk.clone());
             let median = warm_execs
@@ -1125,10 +1307,10 @@ fn render_tpch_latency_chart(
 
     let title = if total_mismatches > 0 || total_fails > 0 {
         format!(
-            "TPC-H SF{scale} Warm Query Median Latency (Log Scale; MISMATCH={total_mismatches}, FAIL={total_fails})"
+            "{title} SF{scale} Warm Query Median Latency (Log Scale; MISMATCH={total_mismatches}, FAIL={total_fails})"
         )
     } else {
-        format!("TPC-H SF{scale} Warm Query Median Latency (Log Scale)")
+        format!("{title} SF{scale} Warm Query Median Latency (Log Scale)")
     };
 
     let mut chart = ChartBuilder::on(&root)
@@ -1138,21 +1320,21 @@ fn render_tpch_latency_chart(
         .margin_bottom(24)
         .x_label_area_size(48)
         .y_label_area_size(84)
-        .build_cartesian_2d(0.0..22.0f64, (y_min..y_max).log_scale())
+        .build_cartesian_2d(0.0..n_queries as f64, (y_min..y_max).log_scale())
         .map_err(map_plot_err)?;
 
     chart
         .configure_mesh()
         .disable_x_mesh()
         .y_desc("Warm Median Exec Latency (ms, log scale)")
-        .x_desc("TPC-H Query")
+        .x_desc(x_desc)
         .x_labels(45)
         .x_label_formatter(&|x| {
             let frac = x - x.floor();
             if (frac - 0.5).abs() < 0.05 {
                 let qid = x.floor() as usize + 1;
-                if (1..=22).contains(&qid) {
-                    format!("q{qid:02}")
+                if (1..=n_queries).contains(&qid) {
+                    workload.query_label(qid as u8)
                 } else {
                     String::new()
                 }
@@ -1185,7 +1367,7 @@ fn render_tpch_latency_chart(
         let color = sk.color();
         let mut bars = Vec::new();
 
-        for qid in 1..=22usize {
+        for qid in 1..=n_queries {
             let Some(cell) = cells.get(&(qid, sk.clone())) else {
                 continue;
             };
@@ -1435,13 +1617,23 @@ fn render_report_markdown(
     out.push_str("![Idle and Peak Memory](charts/memory.svg)\n\n");
     out.push_str("### Cold Start Time\n\n");
     out.push_str("![Cold Start Time](charts/cold_start.svg)\n\n");
-    out.push_str("### TPC-H 22-Query Warm Latency (Log Scale)\n\n");
+    let workload = run_workload(run);
+    let _ = writeln!(
+        out,
+        "### {} {}-Query Warm Latency (Log Scale)\n",
+        workload.title(),
+        workload.query_count()
+    );
     for (scale, file) in latency_charts {
         let _ = writeln!(out, "#### SF{scale}\n");
         let _ = writeln!(
             out,
-            "![TPC-H SF{scale} Warm Query Latency](charts/{file})\n"
+            "![{} SF{scale} Warm Query Latency](charts/{file})\n",
+            workload.title()
         );
+    }
+    if workload == Workload::Bank {
+        render_bank_tables(&mut out, run);
     }
 
     // 4. Summary Table

@@ -213,6 +213,11 @@ pub struct Manifest {
     pub inspected_images: BTreeMap<String, Vec<ImageRecord>>,
     pub diagnostics: Vec<DiagnosticEvent>,
     pub raw_outputs: Vec<RawOutputRecord>,
+    /// Workload; omitted for TPC-H so TPC-H manifests are unchanged.
+    #[serde(skip_serializing_if = "is_tpch")]
+    pub workload: crate::workload::Workload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<crate::bank::BankManifest>,
 }
 
 impl Manifest {
@@ -1256,6 +1261,10 @@ fn detect_kernel_version() -> String {
         }
     }
     run_stdout("uname", &["-r"]).unwrap_or_else(|| "unknown".into())
+}
+
+fn is_tpch(workload: &crate::workload::Workload) -> bool {
+    *workload == crate::workload::Workload::Tpch
 }
 
 #[cfg(test)]

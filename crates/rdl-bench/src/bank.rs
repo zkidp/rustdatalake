@@ -235,9 +235,9 @@ pub fn rebase_date_literals(sql: &str, day: u32) -> Result<String, BenchError> {
     while let Some(pos) = rest.find(marker) {
         let (head, tail) = rest.split_at(pos + marker.len());
         out.push_str(head);
-        let literal = tail.get(..10).ok_or_else(|| {
-            BenchError::Config("truncated DATE literal in bank query".to_owned())
-        })?;
+        let literal = tail
+            .get(..10)
+            .ok_or_else(|| BenchError::Config("truncated DATE literal in bank query".to_owned()))?;
         let replacement = map.get(literal).ok_or_else(|| {
             BenchError::Config(format!(
                 "bank query uses DATE '{literal}', which is not one of the as-of dates"
@@ -251,7 +251,11 @@ pub fn rebase_date_literals(sql: &str, day: u32) -> Result<String, BenchError> {
 }
 
 /// Read a bank query and rebase it to `day`.
-pub fn load_bank_sql(queries_dir: &Path, query: &BankQuery, day: u32) -> Result<String, BenchError> {
+pub fn load_bank_sql(
+    queries_dir: &Path,
+    query: &BankQuery,
+    day: u32,
+) -> Result<String, BenchError> {
     let path = queries_dir.join(query.sql_filename);
     let sql = fs::read_to_string(&path).map_err(|source| BenchError::Io { path, source })?;
     rebase_date_literals(&strip_sql_comments(&sql), day)
@@ -310,7 +314,9 @@ pub fn with_spill(ctx: &SessionContext, spill: &SpillConfig) -> Result<SessionCo
         source,
     })?;
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(FairSpillPool::new(spill.memory_pool_bytes as usize)))
+        .with_memory_pool(Arc::new(FairSpillPool::new(
+            spill.memory_pool_bytes as usize,
+        )))
         .with_temp_file_path(&spill.spill_dir)
         .build_arc()
         .map_err(|e| BenchError::Config(format!("build spill runtime: {e}")))?;
@@ -336,7 +342,8 @@ pub async fn execute_with_metrics(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<DfExecution, BenchError> {
-    let to_err = |e: datafusion::error::DataFusionError| BenchError::Sql(rdl_sql::SqlError::Query(e));
+    let to_err =
+        |e: datafusion::error::DataFusionError| BenchError::Sql(rdl_sql::SqlError::Query(e));
     let planning = Instant::now();
     let plan = ctx
         .sql(sql)
@@ -456,7 +463,9 @@ pub fn spark_join_summary(plan_description: &str) -> String {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for line in plan.lines() {
         let node = line.trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '+' | '-' | ':' | '*' | '(' | ')') || c.is_ascii_digit()
+            c.is_whitespace()
+                || matches!(c, '+' | '-' | ':' | '*' | '(' | ')')
+                || c.is_ascii_digit()
         });
         let Some(op) = SPARK_JOIN_OPERATORS.iter().find(|op| {
             node.starts_with(**op)
@@ -517,7 +526,9 @@ pub fn parse_spark_event_log(text: &str) -> Vec<SparkExecution> {
             "org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate" => {
                 if let (Some(id), Some(plan)) = (
                     int("executionId"),
-                    event.get("physicalPlanDescription").and_then(|v| v.as_str()),
+                    event
+                        .get("physicalPlanDescription")
+                        .and_then(|v| v.as_str()),
                 ) {
                     final_plans.insert(id, plan.to_owned());
                 }
@@ -550,7 +561,11 @@ pub fn parse_spark_event_log(text: &str) -> Vec<SparkExecution> {
                         .unwrap_or(0)
                 };
                 if let Some(stage) = int("Stage ID") {
-                    spills.push((stage, get("Disk Bytes Spilled"), get("Memory Bytes Spilled")));
+                    spills.push((
+                        stage,
+                        get("Disk Bytes Spilled"),
+                        get("Memory Bytes Spilled"),
+                    ));
                 }
             }
             _ => {}
@@ -759,9 +774,8 @@ impl BankJobRecord {
                 .filter(|r| r.status != "MATCH" && r.status != "MISMATCH")
                 .count(),
             peak_mem_bytes: by_ts.values().copied().reduce(f64::max),
-            cpu_secs: (!cpu.is_empty()).then(|| {
-                cpu.values().map(|(lo, hi)| hi - lo).sum::<u64>() as f64 / 1_000_000.0
-            }),
+            cpu_secs: (!cpu.is_empty())
+                .then(|| cpu.values().map(|(lo, hi)| hi - lo).sum::<u64>() as f64 / 1_000_000.0),
             append_ms: None,
             register_ms: None,
         })
@@ -874,3 +888,45 @@ pub fn write_bank_jobs_csv(path: &Path, rows: &[BankJobRecord]) -> Result<(), Be
 
 #[cfg(test)]
 mod tests;
+
+/// One seeded table (rows / Parquet bytes) recorded in the manifest.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeededTable {
+    pub table: String,
+    pub rows: u64,
+    pub bytes: u64,
+    pub files: usize,
+}
+
+/// Bank section of `manifest.json` (omitted for TPC-H runs) plus the in-memory rows of the
+/// extra CSV files.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BankManifest {
+    pub generator_seed: u64,
+    pub base_as_of: String,
+    pub incremental_as_of: String,
+    pub job: String,
+    pub p8_write_path: String,
+    pub incremental_day: String,
+    pub spill: String,
+    pub spark_instrumentation: String,
+    pub comparison: String,
+    /// `"<stack>/<config>/sf<scale>"` -> seeded tables (rows, Parquet bytes).
+    pub seeded_tables: BTreeMap<String, Vec<SeededTable>>,
+    /// `"sf<scale>/<day>/<query>"` -> the run whose result became the comparison baseline.
+    pub baseline_sources: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub queries: Vec<BankQueryRecord>,
+    #[serde(skip)]
+    pub jobs: Vec<BankJobRecord>,
+}
+
+impl BankManifest {
+    pub fn write_csvs(&self, dir: &Path) -> Result<(), BenchError> {
+        if self.queries.is_empty() && self.jobs.is_empty() {
+            return Ok(());
+        }
+        write_bank_queries_csv(&dir.join("bank_queries.csv"), &self.queries)?;
+        write_bank_jobs_csv(&dir.join("bank_jobs.csv"), &self.jobs)
+    }
+}

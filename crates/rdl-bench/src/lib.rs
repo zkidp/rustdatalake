@@ -61,11 +61,11 @@ pub use tpch::{
     load_verified_answer_file, query_by_id, verify_sha256,
 };
 pub use versions::LockedImages;
-pub use workload::Workload;
 pub use worker::{
     WorkerContainerSpec, WorkerEvent, WorkerRoundPlan, WorkerSchedule, remove_worker_container,
     run_worker_probe, run_worker_schedule, spawn_worker_container, worker_container_name,
 };
+pub use workload::Workload;
 
 #[derive(Debug, Error)]
 pub enum BenchError {

@@ -1,9 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use datafusion::{
-    arrow::array::{
-        Array, Date32Array, Decimal128Array, Int64Array, StringArray,
-    },
+    arrow::array::{Array, Date32Array, Decimal128Array, Int64Array, StringArray},
     catalog::{MemorySchemaProvider, SchemaProvider},
     datasource::MemTable,
 };
@@ -45,7 +43,11 @@ fn as_of_dates_and_rebase() -> Result<(), BenchError> {
                 source,
             }
         })?;
-        assert!(raw.contains("T29 simulated bank daily P&L job"), "{}", query.name);
+        assert!(
+            raw.contains("T29 simulated bank daily P&L job"),
+            "{}",
+            query.name
+        );
         assert!(!raw.to_ascii_uppercase().contains("CURRENT_DATE"));
         let rebased = load_bank_sql(&queries_dir(), query, BANK_INCREMENTAL_DAY)?;
         assert!(!rebased.contains("2026-03-31"), "{}", query.name);
@@ -99,7 +101,10 @@ fn query_window_peak_and_cpu() {
         start_epoch_ms: 0,
         end_epoch_ms: 0,
         start: vec![sample("t1", "a", 100, 1_000_000), sample("t1", "b", 50, 0)],
-        end: vec![sample("t4", "a", 120, 4_000_000), sample("t4", "b", 60, 500_000)],
+        end: vec![
+            sample("t4", "a", 120, 4_000_000),
+            sample("t4", "b", 60, 500_000),
+        ],
     };
     let round = vec![
         sample("t0", "a", 999, 0),
@@ -265,7 +270,12 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
             assert!(!rs.rows.is_empty(), "{} returned no rows", query.name);
         }
         if [9, 10, 12].contains(&query.id) {
-            assert!(exec.joins.contains("Join"), "{}: {}", query.name, exec.joins);
+            assert!(
+                exec.joins.contains("Join"),
+                "{}: {}",
+                query.name,
+                exec.joins
+            );
         }
         results.insert(query.id, rs);
     }
@@ -295,7 +305,9 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
         .rows
         .iter()
         .map(|r| {
-            let Cell::Value(cat) = &r[2] else { panic!("category") };
+            let Cell::Value(cat) = &r[2] else {
+                panic!("category")
+            };
             ((int(&r[0]), cat.clone()), (cents(&r[3]), int(&r[4])))
         })
         .collect();
@@ -317,7 +329,10 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
         .iter()
         .map(|r| (int(&r[0]), cents(&r[5])))
         .collect();
-    assert!(!expected.is_empty(), "tiny fixture must inject unbalanced batches");
+    assert!(
+        !expected.is_empty(),
+        "tiny fixture must inject unbalanced batches"
+    );
     assert_eq!(got, expected, "P7");
 
     // P4: MTD actual (natural sign) vs March budget, top 50 by |variance|.
@@ -327,7 +342,11 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
             continue;
         }
         let natural_debit = reference.category[gl].1 == "D";
-        let signed = if *debit == natural_debit { *amount } else { -amount };
+        let signed = if *debit == natural_debit {
+            *amount
+        } else {
+            -amount
+        };
         *actual.entry((*branch, *gl)).or_default() += signed * reference.fx[&(*date, ccy.clone())];
     }
     let mut rows: Vec<(i64, i64, i128, i128, i128)> = actual
@@ -349,18 +368,35 @@ async fn tiny_ledger_runs_all_steps_and_matches_hand_computed_p1_p4_p7() -> Resu
     let got: Vec<(i64, i64, i128, i128, i128)> = results[&4]
         .rows
         .iter()
-        .map(|r| (int(&r[0]), int(&r[1]), cents(&r[2]), cents(&r[3]), cents(&r[4])))
+        .map(|r| {
+            (
+                int(&r[0]),
+                int(&r[1]),
+                cents(&r[2]),
+                cents(&r[3]),
+                cents(&r[4]),
+            )
+        })
         .collect();
     assert_eq!(got, rows, "P4");
     for (r, (_, _, _, budget, variance)) in results[&4].rows.iter().zip(&rows) {
-        let Cell::Value(ratio) = &r[5] else { panic!("ratio") };
+        let Cell::Value(ratio) = &r[5] else {
+            panic!("ratio")
+        };
         let ratio: f64 = ratio.parse().expect("ratio");
         let expected = (*variance as f64 / *budget as f64 * 10_000.0).round() / 10_000.0;
-        assert!((ratio - expected).abs() < 1e-9, "P4 ratio {ratio} vs {expected}");
+        assert!(
+            (ratio - expected).abs() < 1e-9,
+            "P4 ratio {ratio} vs {expected}"
+        );
     }
 
     // Exact decimal columns survive the Arrow adapter without float conversion.
     let p9 = &results[&9];
-    assert!(p9.rows.iter().all(|r| matches!(&r[3], Cell::Value(v) if v.contains('.'))));
+    assert!(
+        p9.rows
+            .iter()
+            .all(|r| matches!(&r[3], Cell::Value(v) if v.contains('.')))
+    );
     Ok(())
 }

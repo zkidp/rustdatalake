@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,6 @@ use rdl_loader::{
     BANK_BASE_DAYS, BANK_DAILY_TABLES, BANK_INCREMENTAL_DAY, BANK_NAMESPACE, BANK_TABLES,
     BankParams, BankScale, BankTableReport, DEFAULT_BANK_SEED, Scale, WriteOptions,
 };
-use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{
@@ -26,8 +25,8 @@ use crate::{
     BenchError,
     adapter::from_spark_tsv,
     bank::{
-        self, BankJobRecord, BankQueryRecord, QueryWindow, SpillConfig, day_label,
-        load_bank_sql, pnl_daily_count_sql, window_metrics,
+        self, BankJobRecord, BankManifest, BankQueryRecord, QueryWindow, SeededTable, SpillConfig,
+        day_label, load_bank_sql, pnl_daily_count_sql, window_metrics,
     },
     compare::{Cell, OrderMode, QueryStatus, ResultSet, compare_results},
     manifest::{DataFusionObservation, DiagnosticEvent, RawOutputRecord},
@@ -55,15 +54,6 @@ pub(super) fn spark_event_log_confs() -> Vec<String> {
         format!("spark.eventLog.dir=file://{SPARK_EVENT_DIR}"),
         "spark.eventLog.compress=false".into(),
     ]
-}
-
-/// One seeded table (rows / Parquet bytes) for the manifest and the T29 report.
-#[derive(Clone, Debug, Serialize)]
-pub struct SeededTable {
-    pub table: String,
-    pub rows: u64,
-    pub bytes: u64,
-    pub files: usize,
 }
 
 impl From<&BankTableReport> for SeededTable {
@@ -116,7 +106,8 @@ pub(super) async fn seed(
         StackKind::R | StackKind::M => write_bank(run).await,
         StackKind::J => {
             start_temp_lakekeeper(guard)?;
-            let written: Result<(Vec<SeededTable>, Vec<(String, String)>), BenchError> = async {
+            type Written = (Vec<SeededTable>, Vec<(String, String)>);
+            let written: Result<Written, BenchError> = async {
                 run_rdl_init_steps(&run.config, &S3HealthPath::Minio).await?;
                 let tables = write_bank(run).await?;
                 let locations = metadata_locations(run, &BANK_TABLES).await?;
@@ -207,12 +198,11 @@ async fn metadata_locations(
     let mut out = Vec::with_capacity(tables.len());
     for table in tables {
         let url = format!("{base}/catalog/v1/{wh_id}/namespaces/{BANK_NAMESPACE}/tables/{table}");
-        let meta: TableMetadataResponse =
-            get(url.clone())
-                .await?
-                .json()
-                .await
-                .map_err(|source| BenchError::Http { url, source })?;
+        let meta: TableMetadataResponse = get(url.clone())
+            .await?
+            .json()
+            .await
+            .map_err(|source| BenchError::Http { url, source })?;
         out.push(((*table).to_owned(), meta.metadata_location));
     }
     Ok(out)
@@ -300,8 +290,7 @@ impl Judge<'_> {
                     actual: format!("{delta:?} rows written"),
                 },
                 (None, _) => QueryStatus::Fail {
-                    error: "cannot verify write-back: P1 did not return a result this round"
-                        .into(),
+                    error: "cannot verify write-back: P1 did not return a result this round".into(),
                 },
             };
         }
@@ -348,7 +337,13 @@ fn record(
     }
 }
 
-fn diag(run: &PreparedRun, round: u32, query: &str, status: &str, detail: String) -> DiagnosticEvent {
+fn diag(
+    run: &PreparedRun,
+    round: u32,
+    query: &str,
+    status: &str,
+    detail: String,
+) -> DiagnosticEvent {
     DiagnosticEvent {
         stack: run.scheduled.stack.as_str().to_owned(),
         config: run.scheduled.config.as_str().to_owned(),
@@ -450,13 +445,8 @@ where
                     register_ms = register;
                 }
                 Err(err) => {
-                    main.diagnostics.push(diag(
-                        run,
-                        0,
-                        "append_day91",
-                        "FAIL",
-                        err.to_string(),
-                    ));
+                    main.diagnostics
+                        .push(diag(run, 0, "append_day91", "FAIL", err.to_string()));
                     break;
                 }
             }
@@ -465,7 +455,14 @@ where
         match run.scheduled.stack {
             StackKind::R | StackKind::M => {
                 datafusion_job(
-                    prepared, run, targets, day, &mut judge, &mut out, main, on_progress,
+                    prepared,
+                    run,
+                    targets,
+                    day,
+                    &mut judge,
+                    &mut out,
+                    main,
+                    on_progress,
                 )
                 .await
             }
@@ -583,10 +580,14 @@ async fn datafusion_job<F>(
         }
     };
     let spill = (run.scheduled.config == StackConfig::Spill).then(|| {
-        let settings = prepared.profile.bank.clone().unwrap_or(crate::profile::BankSettings {
-            spill_memory_fraction: 0.6,
-            spill_dir: "/tmp/rdl-spill".into(),
-        });
+        let settings = prepared
+            .profile
+            .bank
+            .clone()
+            .unwrap_or(crate::profile::BankSettings {
+                spill_memory_fraction: 0.6,
+                spill_dir: "/tmp/rdl-spill".into(),
+            });
         SpillConfig {
             memory_pool_bytes: settings.spill_pool_bytes(limit.memory_mb),
             spill_dir: settings.spill_dir,
@@ -625,7 +626,15 @@ async fn datafusion_job<F>(
             }
         };
         let Some(stdout) = child.stdout.take() else {
-            fail_remaining(run, day, &remaining, "no worker stdout", out, main, base_day);
+            fail_remaining(
+                run,
+                day,
+                &remaining,
+                "no worker stdout",
+                out,
+                main,
+                base_day,
+            );
             return;
         };
         let stderr_task = child.stderr.take().map(|stderr| {
@@ -715,7 +724,10 @@ async fn datafusion_job<F>(
                         "    Worker ready ({container_name}, day {day}{}): sampler={} target_partitions={target_partitions}",
                         spill
                             .as_ref()
-                            .map(|s| format!(", spill pool {} MiB", s.memory_pool_bytes / 1_048_576))
+                            .map(|s| format!(
+                                ", spill pool {} MiB",
+                                s.memory_pool_bytes / 1_048_576
+                            ))
                             .unwrap_or_default(),
                         kind.as_str()
                     ));
@@ -940,8 +952,15 @@ async fn datafusion_job<F>(
             });
         }
         let status = QueryStatus::Fail { error: reason };
-        out.queries
-            .push(record(run, day, failed_round, failed_qid, &status, None, None));
+        out.queries.push(record(
+            run,
+            day,
+            failed_round,
+            failed_qid,
+            &status,
+            None,
+            None,
+        ));
         let mut next = Vec::new();
         let tail_queries = &remaining[round_pos].queries[query_pos + 1..];
         if !tail_queries.is_empty() {
@@ -1033,14 +1052,21 @@ async fn spark_job<F>(
     let config = run.scheduled.config;
     let scale = run.scheduled.scale.clone();
     let base_day = day == BANK_BASE_DAYS;
-    let queries_dir = prepared.repo_root.join("bench").join("queries").join("bank");
+    let queries_dir = prepared
+        .repo_root
+        .join("bench")
+        .join("queries")
+        .join("bank");
     let timeout = Duration::from_secs(prepared.profile.query_timeout_secs);
     let interval = Duration::from_millis(prepared.profile.sample_interval_ms);
     let mut explicit = ResourceSampler::new(sampler_kind, targets.to_vec());
     let mut session: Option<SparkSession> = None;
 
     for plan in job_rounds(run, day) {
-        on_progress(&format!("    Day {day} round {} ({})...", plan.round, plan.phase));
+        on_progress(&format!(
+            "    Day {day} round {} ({})...",
+            plan.round, plan.phase
+        ));
         let handle = PhaseSamplingHandle::start(
             ResourceSampler::new(sampler_kind, targets.to_vec()),
             stack,
@@ -1278,3 +1304,62 @@ pub(super) fn prepare_spark_event_dir(guard: &ComposeGuard) -> Result<(), BenchE
     guard.compose(&["exec", "-T", "spark", "mkdir", "-p", SPARK_EVENT_DIR])
 }
 
+impl BankManifest {
+    pub(super) fn new(prepared: &PreparedBench) -> Self {
+        let spill = prepared
+            .profile
+            .bank
+            .as_ref()
+            .map(|b| {
+                format!(
+                    "r/spill only: FairSpillPool = {} x [limits.stacks.r.datafusion].memory_mb, spill dir {} inside the worker container; r/default, m/default have no memory pool (unbounded, cgroup-limited)",
+                    b.spill_memory_fraction, b.spill_dir
+                )
+            })
+            .unwrap_or_else(|| "no [bank] profile section".into());
+        Self {
+            generator_seed: DEFAULT_BANK_SEED,
+            base_as_of: bank::AsOfDates::for_day(BANK_BASE_DAYS).as_of,
+            incremental_as_of: bank::AsOfDates::for_day(BANK_INCREMENTAL_DAY).as_of,
+            job: "one daily job = P1..P12 in fixed order; 1 cold + warm_rounds warm rounds on the base day, then 1 incremental-day job".into(),
+            p8_write_path: "R/M: INSERT INTO through iceberg-datafusion 0.11 IcebergTableProvider::insert_into (append); J: Spark INSERT INTO via Iceberg SparkCatalog. Verified by counting bank.pnl_daily rows for the as-of date before/after (not timed).".into(),
+            incremental_day: "day 91 (2026-04-01) appended to gl_entry, account_balance, fx_rate, ftp_rate with rdl_loader::append_bank_day (fast append). J: same writer through the temporary Lakekeeper, then DROP TABLE (no purge) + register_table of the new metadata.json in HMS. The job then runs once in a fresh worker container / spark-sql session with date literals rebased to day 91.".into(),
+            spill,
+            spark_instrumentation: "Stack J bank sessions run with spark.eventLog.enabled=true (uncompressed) to read Disk/Memory Bytes Spilled and final AQE plans; logs kept under spark-events/.".into(),
+            comparison: "No reference answers: the first successful result of each query (per scale and day) becomes the baseline; every other stack/config is compared row by row after sorting, DECIMAL columns exactly, variance_ratio (DOUBLE) with the default tolerance. P8 is checked by row count.".into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn absorb(
+        &mut self,
+        run: &PreparedRun,
+        out: &BankRunOutput,
+        seeded: &[SeededTable],
+        baselines: &mut BTreeMap<(String, u32), BTreeMap<u8, ResultSet>>,
+    ) {
+        let key = format!(
+            "{}/{}/sf{}",
+            run.scheduled.stack, run.scheduled.config, run.scheduled.scale
+        );
+        if !seeded.is_empty() {
+            self.seeded_tables.insert(key.clone(), seeded.to_vec());
+        }
+        for (day, captured) in &out.captured {
+            let entry = baselines
+                .entry((run.scheduled.scale.clone(), *day))
+                .or_default();
+            for (qid, rs) in captured {
+                if !entry.contains_key(qid) {
+                    entry.insert(*qid, rs.clone());
+                    self.baseline_sources.insert(
+                        format!("sf{}/{}/p{qid:02}", run.scheduled.scale, day_label(*day)),
+                        key.clone(),
+                    );
+                }
+            }
+        }
+        self.queries.extend(out.queries.iter().cloned());
+        self.jobs.extend(out.jobs.iter().cloned());
+    }
+}

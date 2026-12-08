@@ -245,12 +245,12 @@ async fn execute_bank_worker_query(
     };
     let result_set = match before {
         Some(before) => {
-            let after =
-                match bank::execute_with_metrics(ctx, &bank::pnl_daily_count_sql(as_of_day)).await
-                {
-                    Ok(e) => count_rows(&e.batches),
-                    Err(err) => Err(err),
-                };
+            let after = match bank::execute_with_metrics(ctx, &bank::pnl_daily_count_sql(as_of_day))
+                .await
+            {
+                Ok(e) => count_rows(&e.batches),
+                Err(err) => Err(err),
+            };
             after.map(|after| {
                 ResultSet::new(
                     vec![crate::compare::ColumnType::Integer],

@@ -324,7 +324,9 @@ fn parse_decimal(raw: &str) -> Option<i128> {
     if int_part.is_empty() && frac_part.is_empty() {
         return None;
     }
-    if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let frac = frac_part.trim_end_matches('0');
@@ -565,7 +567,11 @@ mod decimal_tests {
         assert_eq!(parse_decimal("0.00"), parse_decimal("-0"));
         assert_eq!(parse_decimal("1E3"), None);
         assert_eq!(
-            compare_results(&rs(&["1.50", "2"]), &rs(&["2.00", "1.5"]), OrderMode::Unordered),
+            compare_results(
+                &rs(&["1.50", "2"]),
+                &rs(&["2.00", "1.5"]),
+                OrderMode::Unordered
+            ),
             QueryStatus::Match
         );
         // A one-cent difference is a mismatch even on a large amount (no tolerance).

@@ -312,4 +312,19 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[test]
+    fn bank_workload_arguments() {
+        for args in [
+            &["rdl", "seed", "bank-sf1"][..],
+            &["rdl", "seed", "bank-sf10", "--replace"],
+            &["rdl", "bench", "run", "--workload", "bank", "--dry-run"],
+            &["rdl", "bench", "all", "--workload", "bank", "--scale", "10"],
+            &["rdl", "bench", "r", "--workload", "tpch"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["rdl", "bench", "all", "--workload", "tpcds"]).is_err());
+        assert!(Cli::try_parse_from(["rdl", "up", "--seed", "bank-sf1"]).is_err());
+    }
 }
