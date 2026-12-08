@@ -2,10 +2,12 @@
 
 本文是 M9 行业场景基准中实时场景的设计，对应 PLAN 中的 T30。T29（分行每日损益）测的是批量路径；本设计测的是**流式路径和在线判定路径**，要回答两个问题：
 
-1. **时延：** 和 Spark 相比，rustdatalake 的流式栈在交易判定上快多少。
+1. **时延：** 和 Spark、Flink 相比，rustdatalake 的流式栈在交易判定上快多少。
 2. **资源：** 达到同样的时延和吞吐，CPU 和内存少用多少。
 
-全部数据为模拟生成，不使用任何真实银行、客户或交易数据。结论只陈述测得的数字。
+开发者 2026-12-09 确定：JVM 基线同时包含 **Spark Structured Streaming 和 Flink**。
+
+数据只用合成数据：项目自带的发生器，加上公开的合成数据集（见“数据集”）。不使用任何真实银行、客户或交易数据。结论只陈述测得的数字。
 
 ## 场景
 
@@ -15,38 +17,77 @@
 
 需要先说清楚的一点：**交易请求路径上并没有湖仓。** Iceberg 提交一次要几秒，不可能挡在请求路径上。湖仓在这个场景里负责的是落地审计记录和训练数据。所以本基准比的是：
 
-| 环节 | 在不在请求路径上 | rustdatalake | Spark 基线 |
-| --- | --- | --- | --- |
-| 流式特征计算 | 否，但决定特征新不新 | RisingWave 物化视图 | Spark Structured Streaming |
-| 在线特征查询 | **是** | 直接查 RisingWave（PG 协议点查），或查 Redis | 查 Redis |
-| 打分 | **是** | 同一个 Rust 判定服务 | 同一个 Rust 判定服务 |
-| 落湖（审计、训练） | 否 | RisingWave Iceberg sink → Lakekeeper + compactor | Spark → Iceberg（HMS） |
+| 环节 | 在不在请求路径上 | rustdatalake | Spark 基线 | Flink 基线 |
+| --- | --- | --- | --- | --- |
+| 流式特征计算 | 否，但决定特征新不新 | RisingWave 物化视图 | Spark Structured Streaming | Flink SQL / DataStream |
+| 在线特征查询 | **是** | 直接查 RisingWave（PG 协议点查），或查 Redis | 查 Redis | 查 Redis |
+| 打分 | **是** | 同一个 Rust 判定服务 | 同一个 Rust 判定服务 | 同一个 Rust 判定服务 |
+| 落湖（审计、训练） | 否 | RisingWave Iceberg sink → Lakekeeper + compactor | Spark → Iceberg（HMS） | Flink Iceberg sink（HMS） |
 
 判定服务和模型在两套栈中完全相同，这样测出来的差别只来自特征计算和特征存储。
 
 ## 拓扑
 
 ```
- 压测发生器 ──HTTP──► 判定服务（Rust，两栈共用）
+ 压测发生器 ──HTTP──► 判定服务（Rust，各栈共用）
  (开环, 定速)           │  1. 查特征（点查）
-                        │  2. 规则 + 逻辑回归打分
+                        │  2. 规则 + 评分模型
                         │  3. 返回 approve / decline / review
                         │  4. 交易事件和判定结果写入消息队列
                         ▼
                    消息队列（Kafka 协议）
                         │
-        ┌───────────────┴────────────────┐
-        ▼                                ▼
-  R：RisingWave                     J：Spark Structured Streaming
-   物化视图（特征分桶）              有状态聚合（特征分桶）
-   ├─ 直接点查（R/direct）            └─ foreachBatch 写 Redis
-   ├─ Redis sink（R/redis）
-   └─ Iceberg sink → RustFS          └─ Iceberg → MinIO（HMS）
+        ┌───────────────┼──────────────────────────┐
+        ▼               ▼                          ▼
+  R：RisingWave     J：Spark Structured Streaming  F：Flink
+   物化视图           有状态聚合                     有状态聚合（RocksDB）
+   ├─ 直接点查         └─ foreachBatch 写 Redis       └─ Redis sink
+   ├─ Redis sink
+   └─ Iceberg → RustFS  └─ Iceberg → MinIO（HMS）    └─ Iceberg → MinIO（HMS）
 ```
 
-## 特征契约：两个引擎算同一份东西
+## 数据集与两类负载
 
-滑动窗口在两个引擎里的语义不完全相同（Spark 的 window 是跳跃窗口，RisingWave 既有 HOP 也有精确的时间范围窗口），直接比"1 分钟内笔数"会因为语义差异而对不上。所以：
+银行常用的公开数据都是**合成数据集**（真实交易数据不可能公开）。下表是调研结果（2026-12-09）。许可证以数据集页面为准，T33 开工时要逐个核实并写进报告。
+
+| 数据集 | 内容 | 规模 | 许可证 | 能否用于本基准 |
+| --- | --- | --- | --- | --- |
+| **Sparkov 信用卡交易**（Kaggle `kartik2112/fraud-detection`） | 合成信用卡交易：持卡人、商户、类别、金额、经纬度、时间，带欺诈标签 | 约 185 万笔 | CC0 1.0（据 Amazon fraud-dataset-benchmark 记载，待核实） | **能，作为反欺诈主数据**：有持卡人 ID 和时间，可以算速度类、地理类特征 |
+| **IBM AML 交易**（NeurIPS 2023，Altman 等；GitHub `IBM/AML-Data`，数据在 Kaggle） | 多代理仿真生成的银行间转账，含洗钱模式（扇入、扇出、环路、分散-聚合等）与标签 | HI/LI × Small/Medium/Large，约 500 万到 1.8 亿笔 | 数据 CDLA-Sharing-1.0，代码 Apache-2.0 | **能，作为反洗钱主数据**：不再分发数据就只需署名；按需下载，不提交进仓库 |
+| IBM AMLSim（GitHub `IBM/AMLSim`） | 反洗钱交易仿真器（Python 生成图 + Java 仿真） | 可调 | Apache-2.0 | 备选：需要更大规模时自己生成 |
+| PaySim（Kaggle `ntnu-testimon/paysim1`） | 合成移动支付交易 | 约 630 万笔 | 镜像标为 CC BY-SA 4.0，原页面待核实 | 备选：余额字段存在标签泄漏（欺诈交易被取消），只能用交易字段 |
+| SAML-D（Oztas 等，IEEE ICEBE 2023） | 合成交易监控数据，28 种正常与可疑类型 | 约 950 万笔 | 未查到明确许可证，论文为 CC BY-NC | 暂不用，许可证确认后再说 |
+| ULB 信用卡欺诈（Kaggle `mlg-ulb/creditcardfraud`） | 2013 年欧洲持卡人交易，特征已做 PCA | 约 28 万笔 | DbCL 1.0 | **不能**：没有账户 ID，无法做按账户的流式特征 |
+| IEEE-CIS（Kaggle 竞赛） | Vesta 真实电商交易 | — | 竞赛规则限制使用 | **不用** |
+
+Kaggle 下载需要登录，代理不能代为下载。由开发者下载 Sparkov 和 IBM AML（HI-Small、HI-Medium）后放到测试机，代理只读取，不提交进仓库。
+
+### 两类负载
+
+| 负载 | 数据 | 判定方式 | 主要指标 |
+| --- | --- | --- | --- |
+| **W1 交易反欺诈** | Sparkov 回放，加项目自带发生器（用于放大规模、注入连刷和探针账户） | **同步**：判定通过才放行 | 判定时延、特征新鲜度、连刷检出率、可持续吞吐、资源 |
+| **W2 反洗钱监控** | IBM AML 回放 | **异步**：交易照常放行，可疑时出告警（这是银行反洗钱的通常做法） | 告警时延（交易发生到告警产生）、有状态特征（24 小时扇入扇出、快进快出）的资源占用 |
+
+- **回放：** 按原始时间顺序回放，时间按比例压缩到目标 TPS，事件时间同步改写。账户、商户等 ID 原样保留，以保证有状态特征有意义。
+- **标签** 只写进结果文件，不进入判定服务，用来计算检出率。
+
+### 模型
+
+银行反欺诈常用的是**规则引擎 + 评分模型**：规则抓已知模式，评分模型多为逻辑回归评分卡或梯度提升树（XGBoost、LightGBM）。反洗钱以**场景规则**为主（拆分交易、扇入扇出、快进快出、环路），再加评分模型降低误报。
+
+- **W1：** 规则（见下文“模型”一节），加一个在 Sparkov 训练集上离线训练的梯度提升树。训练在计时范围之外完成，模型导出为 ONNX 或 XGBoost JSON，由 Rust 判定服务加载推理。两栈加载同一个模型文件。
+- **W2：** 场景规则：
+  - 24 小时内向同一账户转入的不同账户数 ≥ N（扇入）；
+  - 24 小时内转出到不同账户数 ≥ N（扇出）；
+  - 转入后 1 小时内转出比例 ≥ 90%（快进快出）；
+  - 多笔金额略低于报告阈值（拆分交易）。
+
+  规则命中即告警。以 IBM 数据集的标签计算召回率和误报率，只用于确认各栈结果一致，不评价模型好坏。
+
+## 特征契约：各引擎算同一份东西
+
+滑动窗口在各引擎里的语义不完全相同（Spark 的 window 是跳跃窗口，Flink 有 HOP 和 OVER 窗口，RisingWave 既有 HOP 也有精确的时间范围窗口），直接比"1 分钟内笔数"会因为语义差异而对不上。所以：
 
 - **引擎只算 10 秒分桶的聚合**：按 `(account_id, bucket_start)` 聚合，`bucket_start = floor(event_time / 10s)`。每桶的指标为：
   - 笔数、金额合计、最大单笔金额；
@@ -56,18 +97,18 @@
 - **长期画像**（30 天平均金额、常用设备、常用城市）每天批量算一次，两栈从同一份 Iceberg 表读出，启动时装载进判定服务的内存。它不参与时延比较。
 - **事件时间**：用发生器写入的事件时间，不用处理时间。允许最多 2 秒乱序，两个引擎的水位线设成一样。
 
-分桶表在 R/direct 中就是 RisingWave 的物化视图；在 R/redis 和 J 中，每个桶写成一个 Redis 哈希 `feat:{account_id}:{bucket_start}`，设 TTL 为 1 小时加 10 分钟。
+分桶表在 R/direct 中就是 RisingWave 的物化视图；在 R/redis、J 和 F 中，每个桶写成一个 Redis 哈希 `feat:{account_id}:{bucket_start}`，设 TTL 为 1 小时加 10 分钟。
 
-## 模型
+## W1 规则与评分
 
-不追求模型效果，只要求两栈判定完全一致，且有足够的计算量来模拟真实服务。
+不追求模型效果，只要求各栈判定完全一致，且有足够的计算量来模拟真实服务。
 
 - **规则：**
   - 1 分钟笔数 ≥ 5：review；
   - 单笔金额 ≥ 30 天均值 × 10 且为新设备：decline；
   - 10 分钟内金额 ≤ 1 元的交易 ≥ 3 笔（试卡）：decline；
   - 与上一笔交易的城市不同，且间隔不到 30 分钟：review。
-- **逻辑回归：** 约 20 个特征，权重固定写在代码里，分数超过阈值为 review。
+- **评分模型：** 梯度提升树（见“数据集与两类负载”中的模型说明），输入约 20 个特征，分数超过阈值为 review。没有 Sparkov 训练结果时（例如只用自带发生器的冒烟），用权重固定在代码里的逻辑回归代替。
 - 输出判定结果，以及命中了哪条规则和分数，用于事后核对。
 
 ## 压测发生器
@@ -135,10 +176,16 @@
 | `r/redis` | RisingWave v3.1.2 | Redis（RisingWave Redis sink） | 与 J 同构，只差引擎 |
 | `j/default` | Spark 4.1.4 Structured Streaming | Redis（foreachBatch） | 默认触发、默认状态存储 |
 | `j/tuned` | 同上 | Redis | RocksDB 状态存储、`trigger(processingTime="0 seconds")`、小 shuffle 分区数等；调优项写进 profile |
-| `j/rtm`（视版本而定） | Spark 实时模式 | Redis | Spark 4.1 是否已提供 Structured Streaming 的低时延实时模式，须核实官方文档和发布说明；可用就加这一组，不可用就在报告中说明 |
-| `j/tuned-kafka` | Spark 4.1.4，配置同 `j/tuned` | Redis | 消息队列换成 Apache Kafka（方案 B 整栈对照），其余组都用 Redpanda |
+| `j/tuned-kafka` | Spark 4.1.4，配置同 `j/tuned` | Redis | 消息队列换成 Apache Kafka（方案 B 整栈对照） |
+| `f/default` | Apache Flink（版本见下） | Redis | 默认状态后端、默认 checkpoint 与网络缓冲超时 |
+| `f/tuned` | 同上 | Redis | RocksDB 状态后端、较小的 `execution.buffer-timeout`、按核数设并行度、checkpoint 间隔等；调优项写进 profile |
+| `f/tuned-kafka` | 同 `f/tuned` | Redis | 消息队列换成 Apache Kafka（方案 B 整栈对照） |
 
 RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置，记为 `r/direct-default`、`r/direct-tuned`，`r/redis` 只跑调优配置。
+
+**Spark 实时模式（RTM）不纳入：** Spark 4.1 正式提供了 Structured Streaming 实时模式，但 4.1 只支持无状态查询（map 类操作、union、流与静态表关联），有状态支持计划在 Spark 4.3。本基准的特征是有状态的分桶聚合，所以 RTM 在 4.1.4 下无法使用。T35 开工时再核实一次；如果届时 J 栈升级到支持有状态 RTM 的版本，再加 `j/rtm` 组。
+
+**Flink 版本：** 截至 2026-12-09，最新稳定版为 Flink 2.3.0，但官方下载页列出的 Kafka 连接器 5.0.0 只标明兼容 Flink 2.1.x、2.2.x。T36 开工时选“最新稳定版中有官方 Kafka 连接器的版本”，固定镜像 digest 和连接器版本写进 `versions.lock`。Flink 2.x 没有官方 Redis 连接器，Redis 写入用 DataStream 的自定义 sink（Lettuce 或 Jedis），批量写入并在 checkpoint 时刷新；特征计算优先用 Flink SQL，与 RisingWave 的 SQL 对齐。Flink 2.0 已移除 queryable state，所以 Flink 只能经 Redis 提供在线查询。
 
 资源预算与 T14 相同：每套栈的引擎、状态存储和消息队列共用相同的 CPU 和内存上限，按组件对称切分，写进 profile。
 
@@ -155,7 +202,7 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 **结论（开发者 2026-12-09 确定）：主对比用 A，另加 B 作为整栈对照。**
 
 - A 下全部对比组都用同一个 Redpanda，引擎之间的时延和资源差别只来自引擎。
-- B 只需要多跑 Spark 一侧：新增组 `j/tuned-kafka`，与 `j/tuned` 配置相同，只把消息队列换成 Apache Kafka（KRaft 模式，不用 ZooKeeper，镜像版本固定在 `versions.lock`）。R 一侧在 B 下仍是 Redpanda，直接复用 A 的 `r/direct-tuned` 结果。
+- B 只需要多跑 JVM 一侧：新增组 `j/tuned-kafka` 和 `f/tuned-kafka`，配置分别与 `j/tuned`、`f/tuned` 相同，只把消息队列换成 Apache Kafka（KRaft 模式，不用 ZooKeeper，镜像版本固定在 `versions.lock`）。R 一侧在 B 下仍是 Redpanda，直接复用 A 的 `r/direct-tuned` 结果。
 - 报告中 A 和 B 分开列表：A 回答"引擎差多少"，B 回答"Hadoop 用户换过来，整栈差多少"。Kafka 和 Redpanda 自身的资源占用单独列出。
 
 ## 运行
@@ -169,14 +216,16 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 
 | 卡 | 内容 | 前置 |
 | --- | --- | --- |
-| T33 公共部分 | 发生器（定速开环、HdrHistogram、探针、标签）、判定服务（Rust，axum，规则加逻辑回归，可切换特征存储后端）、Redpanda 与 Redis 的 compose、分桶一致性与判定一致性检查、`rdl bench fraud` 子命令骨架和结果格式 | 无 |
+| T33 公共部分 | 发生器（定速开环、HdrHistogram、探针、标签；自带合成数据，以及 Sparkov、IBM AML 回放）、判定服务（Rust，axum，规则加评分模型，可切换特征存储后端）、W1 梯度提升树的离线训练脚本与模型导出、Redpanda 与 Redis 的 compose、分桶一致性与判定一致性检查、`rdl bench fraud` 子命令骨架和结果格式；核实各数据集许可证 | 无 |
 | T34 R 栈实现 | RisingWave 从 Redpanda 读取、分桶物化视图、PG 点查、Redis sink、Iceberg sink；`r/direct`、`r/redis` 两组；本机冒烟 | T33 |
-| T35 Spark 基线 | Spark Structured Streaming 分桶聚合、foreachBatch 写 Redis、Iceberg 写入 HMS；`j/default`、`j/tuned`、`j/tuned-kafka`（Apache Kafka KRaft compose），以及核实后的 `j/rtm`；本机冒烟 | T33（可与 T34 并行） |
-| T36 正式运行与报告 | 云上运行全部组和档位，`rdl bench report` 增加时延分布图、新鲜度图、吞吐与资源图，写报告 | T34、T35，并经开发者批准上云 |
+| T35 Spark 基线 | Spark Structured Streaming 分桶聚合、foreachBatch 写 Redis、Iceberg 写入 HMS；`j/default`、`j/tuned`、`j/tuned-kafka`（含 Apache Kafka KRaft compose）；W1 与 W2；本机冒烟 | T33（可与 T34、T36 并行） |
+| T36 Flink 基线 | Flink 集群 compose（JobManager + TaskManager）、分桶聚合作业、Redis sink、Iceberg sink（HMS）；`f/default`、`f/tuned`、`f/tuned-kafka`；W1 与 W2；本机冒烟 | T33（可与 T34、T35 并行） |
+| T37 正式运行与报告 | 运行全部组、两类负载和全部档位，`rdl bench report` 增加时延分布图、新鲜度图、吞吐与资源图，写报告 | T34、T35、T36，并经开发者确定运行环境 |
 
 ## 风险
 
-- **Spark 实时模式：** 如果 Spark 4.1 已有可用的低时延实时模式，`j/rtm` 的新鲜度可能接近 RisingWave。这本身就是要测的结论，不能为了好看去掉这一组。
+- **Flink 的新鲜度可能接近 RisingWave：** Flink 是逐条处理的真流式引擎，新鲜度预计远好于 Spark 微批，可能与 RisingWave 相当。这本身就是要测的结论；如果差距主要在资源而不在时延，报告照实写。
+- **数据集许可证：** 表中许可证部分来自二手记载，T33 必须在数据集原页面核实。不满足“可用于基准测试、不再分发”的数据集不用。
 - **点查性能：** RisingWave 的 PG 协议点查在高并发下可能不如 Redis。这正是 `r/direct` 和 `r/redis` 分开测的原因；如果 `r/direct` 的判定时延 p99 超过 100 毫秒而 `r/redis` 没有，报告中要如实写出。
 - **本机核数太少：** 本机结果只用于冒烟，结论只来自云上。
 - **去重商户数的精确合并：** 如果某个引擎无法精确合并去重计数，改用设计中写的分桶键方案，不能退化为近似算法（例如 HyperLogLog），否则两栈结果无法逐值比对。
@@ -184,5 +233,6 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 ## 待开发者确定
 
 1. ~~消息队列~~：已确定（2026-12-09），A 为主，B 对照。
-2. 正式结果是否上云，以及预算上限。
-3. 是否需要 Flink 基线。本设计只对比 Spark；如果需要 Flink，在 T35 之后加一张卡。
+2. 正式结果在哪跑：云上 `c3-standard-8`（预算上限多少），还是开发者新建的测试机。
+3. ~~是否需要 Flink 基线~~：已确定（2026-12-09），需要，见 T36。
+4. 由开发者从 Kaggle 下载 Sparkov 和 IBM AML（HI-Small、HI-Medium）到测试机。
