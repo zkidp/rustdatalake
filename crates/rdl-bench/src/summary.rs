@@ -238,7 +238,10 @@ pub fn compute_summary_row(input: &RunSummaryInput<'_>) -> SummaryRow {
 }
 
 fn is_tpch_query_name(name: &str) -> bool {
-    name.len() == 3 && name.starts_with('q') && name[1..].bytes().all(|b| b.is_ascii_digit())
+    // `q01`..`q22` (TPC-H) or `p01`..`p12` (bank); excludes `session_start` / `stack_start`.
+    name.len() == 3
+        && (name.starts_with('q') || name.starts_with('p'))
+        && name[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
 fn summed_memory_per_timestamp(samples: &[ResourceSample]) -> Vec<f64> {

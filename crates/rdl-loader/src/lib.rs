@@ -41,8 +41,14 @@ use parquet::{
 use rdl_common::Config;
 use thiserror::Error;
 
+pub mod bank;
 mod tpch;
 use tpch::{TABLES, TableData, TableSpec};
+
+pub use bank::{
+    BANK_BASE_DAYS, BANK_DAILY_TABLES, BANK_INCREMENTAL_DAY, BANK_NAMESPACE, BANK_TABLES,
+    BankGenerator, BankParams, BankScale, DEFAULT_BANK_SEED,
+};
 
 pub const DEFAULT_TARGET_FILE_SIZE: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_ROW_GROUP_ROWS: usize = 131_072;
@@ -160,6 +166,12 @@ pub struct TableReport {
 pub enum LoaderError {
     #[error("supported TPC-H scales are 0.1, 1, 10 and 100")]
     InvalidScale,
+    #[error("supported bank scales are 1 and 10")]
+    InvalidBankScale,
+    #[error(
+        "existing bank table was generated with different parameters ({found}); use --replace to rebuild it"
+    )]
+    ExistingBankTable { found: String },
     #[error("namespace components must be nonempty")]
     InvalidNamespace,
     #[error("target file size must be greater than zero")]
@@ -316,6 +328,251 @@ async fn write_table(
             Action::Created
         },
     })
+}
+
+/// Outcome of writing (or appending to) one bank table.
+#[derive(Clone, Debug)]
+pub struct BankTableReport {
+    pub table: &'static str,
+    pub rows: u64,
+    /// Bytes of the Parquet data files written by this call.
+    pub bytes: u64,
+    pub files: usize,
+    pub elapsed: Duration,
+    pub action: Action,
+}
+
+const BANK_PROP_SEED: &str = "rdl.loader.bank.seed";
+const BANK_PROP_ACCOUNTS: &str = "rdl.loader.bank.accounts";
+const BANK_PROP_DAYS: &str = "rdl.loader.bank.days";
+
+fn bank_fingerprint(params: &BankParams, last_day: u32) -> String {
+    format!(
+        "seed={} accounts={} days={last_day}",
+        params.seed, params.accounts
+    )
+}
+
+/// Generate the simulated bank ledger (`BANK_TABLES`, posting days `1..=last_day`) and
+/// write it to Iceberg. `pnl_daily` is created empty as the P8 write-back target.
+pub async fn write_bank_with_progress(
+    config: &Config,
+    params: &BankParams,
+    last_day: u32,
+    namespace: &str,
+    options: WriteOptions,
+    mut progress: impl FnMut(&BankTableReport),
+) -> Result<Vec<BankTableReport>> {
+    if options.target_file_size_bytes == 0 {
+        return Err(LoaderError::InvalidFileSize);
+    }
+    let namespace = namespace_ident(namespace)?;
+    let catalog = connect(config).await?;
+    ensure_namespace(&catalog, &namespace).await?;
+    let generator = BankGenerator::new(params);
+    let fingerprint = bank_fingerprint(params, last_day);
+
+    let mut reports = Vec::with_capacity(BANK_TABLES.len());
+    for name in BANK_TABLES {
+        let report = async {
+            let start = Instant::now();
+            let ident = TableIdent::new(namespace.clone(), name.to_owned());
+            let existing = catalog.table_exists(&ident).await?;
+            if existing && !options.replace {
+                let table = catalog.load_table(&ident).await?;
+                let props = table.metadata().properties();
+                let found = format!(
+                    "seed={} accounts={} days={}",
+                    props.get(BANK_PROP_SEED).map_or("?", String::as_str),
+                    props.get(BANK_PROP_ACCOUNTS).map_or("?", String::as_str),
+                    props.get(BANK_PROP_DAYS).map_or("?", String::as_str),
+                );
+                if found != fingerprint {
+                    return Err(LoaderError::ExistingBankTable { found });
+                }
+                let rows = table
+                    .metadata()
+                    .current_snapshot()
+                    .and_then(|s| s.summary().additional_properties.get("total-records"))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                return Ok(BankTableReport {
+                    table: name,
+                    rows,
+                    bytes: 0,
+                    files: 0,
+                    elapsed: start.elapsed(),
+                    action: Action::Skipped,
+                });
+            }
+            let data = generator.table(name, last_day)?;
+            let properties = HashMap::from([
+                (BANK_PROP_SEED.to_owned(), params.seed.to_string()),
+                (BANK_PROP_ACCOUNTS.to_owned(), params.accounts.to_string()),
+                (BANK_PROP_DAYS.to_owned(), last_day.to_string()),
+                (
+                    "rdl.loader.compression".to_owned(),
+                    options.compression.to_string(),
+                ),
+                (
+                    "rdl.loader.target-file-size-bytes".to_owned(),
+                    options.target_file_size_bytes.to_string(),
+                ),
+            ]);
+            let creation = TableCreation::builder()
+                .name(name.to_owned())
+                .schema(Schema::try_from(data.schema.as_ref())?)
+                .properties(properties)
+                .build();
+            if existing {
+                catalog.purge_table(&ident).await?;
+            }
+            let table = catalog.create_table(&namespace, creation).await?;
+            let (rows, bytes, files) =
+                append_batches(&catalog, &table, data.batches, options).await?;
+            Ok(BankTableReport {
+                table: name,
+                rows,
+                bytes,
+                files,
+                elapsed: start.elapsed(),
+                action: if existing {
+                    Action::Replaced
+                } else {
+                    Action::Created
+                },
+            })
+        }
+        .await
+        .map_err(|source| table_error(name, source))?;
+        progress(&report);
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Append one more posting day (`day`) to the daily bank tables (`BANK_DAILY_TABLES`) with a
+/// fast-append snapshot per table. Used by the benchmark's incremental-day step.
+pub async fn append_bank_day(
+    config: &Config,
+    params: &BankParams,
+    namespace: &str,
+    day: u32,
+    options: WriteOptions,
+) -> Result<Vec<BankTableReport>> {
+    let namespace = namespace_ident(namespace)?;
+    let catalog = connect(config).await?;
+    let generator = BankGenerator::new(params);
+    let mut reports = Vec::with_capacity(BANK_DAILY_TABLES.len());
+    for name in BANK_DAILY_TABLES {
+        let report = async {
+            let start = Instant::now();
+            let ident = TableIdent::new(namespace.clone(), name.to_owned());
+            let table = catalog.load_table(&ident).await?;
+            let data = generator.table_days(name, day, day)?;
+            let (rows, bytes, files) =
+                append_batches(&catalog, &table, data.batches, options).await?;
+            Ok(BankTableReport {
+                table: name,
+                rows,
+                bytes,
+                files,
+                elapsed: start.elapsed(),
+                action: Action::Created,
+            })
+        }
+        .await
+        .map_err(|source| table_error(name, source))?;
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Write `batches` as new Parquet data files and commit them with one fast-append snapshot.
+/// Returns `(rows, bytes, files)`; an empty stream commits nothing.
+async fn append_batches(
+    catalog: &impl Catalog,
+    table: &Table,
+    batches: bank::BankBatches<'_>,
+    options: WriteOptions,
+) -> Result<(u64, u64, usize)> {
+    let writer = ParquetWriterBuilder::new(
+        writer_properties(options.compression),
+        table.metadata().current_schema().clone(),
+    );
+    let rolling = RollingFileWriterBuilder::new(
+        writer,
+        options.target_file_size_bytes,
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata())?,
+        DefaultFileNameGenerator::new("rdl-bank".into(), None, DataFileFormat::Parquet),
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+    let mut rows = 0;
+    for batch in batches {
+        let batch = batch?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        rows += batch.num_rows() as u64;
+        writer.write(batch).await?;
+    }
+    let files = writer.close().await?;
+    if files.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let bytes = files.iter().map(|f| f.file_size_in_bytes()).sum();
+    let count = files.len();
+    let transaction = Transaction::new(table);
+    transaction
+        .fast_append()
+        .add_data_files(files)
+        .apply(transaction)?
+        .commit(catalog)
+        .await?;
+    Ok((rows, bytes, count))
+}
+
+async fn ensure_namespace(catalog: &impl Catalog, namespace: &NamespaceIdent) -> Result<()> {
+    if !catalog.namespace_exists(namespace).await? {
+        match catalog.create_namespace(namespace, HashMap::new()).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NamespaceAlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// FNV-1a 64 digest of every bank table encoded as Zstd Parquet in memory, for determinism
+/// checks: identical parameters must produce identical digests.
+pub fn bank_parquet_digests(
+    params: &BankParams,
+    last_day: u32,
+) -> Result<Vec<(&'static str, u64, String)>> {
+    let generator = BankGenerator::new(params);
+    let mut out = Vec::with_capacity(BANK_TABLES.len());
+    for name in BANK_TABLES {
+        let data = generator.table(name, last_day)?;
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(
+            &mut buffer,
+            data.schema.clone(),
+            Some(writer_properties(Compression::Zstd)),
+        )?;
+        let mut rows = 0;
+        for batch in data.batches {
+            let batch = batch?;
+            rows += batch.num_rows() as u64;
+            writer.write(&batch)?;
+        }
+        writer.close()?;
+        let digest = buffer.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        out.push((name, rows, format!("{digest:016x}")));
+    }
+    Ok(out)
 }
 
 /// Read actual data through Iceberg, projecting only one column per table.
@@ -480,6 +737,24 @@ mod tests {
             assert_eq!(scale.to_string().parse::<Scale>().unwrap(), scale);
         }
         assert!("0.2".parse::<Scale>().is_err());
+    }
+
+    #[test]
+    fn bank_generation_is_byte_identical_for_the_same_seed() -> Result<()> {
+        let first = bank_parquet_digests(&BankParams::tiny(42), 3)?;
+        let second = bank_parquet_digests(&BankParams::tiny(42), 3)?;
+        assert_eq!(first, second);
+        assert_eq!(first.len(), BANK_TABLES.len());
+        let other = bank_parquet_digests(&BankParams::tiny(43), 3)?;
+        let changed = first
+            .iter()
+            .zip(&other)
+            .filter(|(a, b)| a.2 != b.2)
+            .map(|(a, _)| a.0)
+            .collect::<Vec<_>>();
+        assert!(changed.contains(&"gl_entry") && changed.contains(&"account"));
+        assert!("1".parse::<BankScale>().is_ok() && "0.1".parse::<BankScale>().is_err());
+        Ok(())
     }
 
     #[test]

@@ -86,6 +86,10 @@ pub struct BenchOptions {
     pub output_dir_override: Option<PathBuf>,
     pub idle_wait_override_secs: Option<u64>,
     pub dry_run: bool,
+    /// Workload to run (`tpch` by default).
+    pub workload: Workload,
+    /// Override the profile's `scales` (e.g. `--scale 10`).
+    pub scales_override: Option<Vec<String>>,
 }
 
 /// Prepared per-run resources built on the single main thread before creating the Tokio runtime.
@@ -109,6 +113,7 @@ pub struct PreparedBench {
     pub rdl_binary_path: PathBuf,
     pub rdl_binary_bytes: Option<u64>,
     pub runs: Vec<PreparedRun>,
+    pub workload: Workload,
     temp_root: PathBuf,
 }
 
@@ -148,6 +153,9 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
     if let Some(seed) = options.seed_override {
         profile.seed = seed;
     }
+    if let Some(scales) = &options.scales_override {
+        profile.scales = scales.clone();
+    }
     if let Some(idle_secs) = options.idle_wait_override_secs {
         profile.idle_wait_secs = idle_secs;
     }
@@ -158,11 +166,12 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
     let _ = locked_images.rdl_runtime_image()?;
 
     let scales = profile.parsed_scales()?;
-    let plan = BenchPlan::generate(
+    let plan = BenchPlan::generate_for(
         profile.seed,
         &scales,
         options.selection,
         profile.warm_rounds,
+        options.workload,
     );
 
     let now = Utc::now();
@@ -245,6 +254,7 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
         rdl_binary_path,
         rdl_binary_bytes,
         runs,
+        workload: options.workload,
         temp_root,
     })
 }
@@ -2315,6 +2325,7 @@ fn phase_label(config: StackConfig, phase: &str) -> String {
     match config {
         StackConfig::Default => phase.to_owned(),
         StackConfig::Tuned => format!("tuned:{phase}"),
+        StackConfig::Spill => format!("spill:{phase}"),
     }
 }
 
@@ -2332,7 +2343,7 @@ fn cloud_spark_tuned_overrides(profile: &BenchProfile) -> Vec<String> {
 
 fn spark_confs_for(profile: &BenchProfile, config: StackConfig) -> Vec<String> {
     match config {
-        StackConfig::Default => Vec::new(),
+        StackConfig::Default | StackConfig::Spill => Vec::new(),
         StackConfig::Tuned => cloud_spark_tuned_overrides(profile),
     }
 }

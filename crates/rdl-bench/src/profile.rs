@@ -48,6 +48,24 @@ impl ResourceLimits {
     }
 }
 
+/// Bank-workload settings (`[bank]` in the profile). Only the `r/spill` configuration uses them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BankSettings {
+    /// DataFusion memory-pool limit for `r/spill`, as a fraction of the profile's
+    /// `[limits.stacks.r.datafusion].memory_mb`. The same fraction applies to every scale.
+    pub spill_memory_fraction: f64,
+    /// Spill directory inside the DataFusion worker container.
+    pub spill_dir: String,
+}
+
+impl BankSettings {
+    /// Memory-pool size in bytes for a DataFusion container limit in MiB.
+    pub fn spill_pool_bytes(&self, datafusion_memory_mb: u64) -> u64 {
+        (datafusion_memory_mb as f64 * 1_048_576.0 * self.spill_memory_fraction) as u64
+    }
+}
+
 /// Benchmark execution profile (`bench/profiles/{local,cloud}.toml`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BenchProfile {
@@ -59,6 +77,9 @@ pub struct BenchProfile {
     pub sample_interval_ms: u64,
     pub seed: u64,
     pub limits: ResourceLimits,
+    /// `[bank]` settings; omitted from the manifest of TPC-H runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<BankSettings>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +113,8 @@ struct RawBenchProfile {
     sample_interval_ms: u64,
     seed: u64,
     limits: ResourceLimits,
+    #[serde(default)]
+    bank: Option<BankSettings>,
 }
 
 const fn default_idle_wait_secs() -> u64 {
@@ -129,6 +152,7 @@ impl BenchProfile {
             sample_interval_ms: raw.sample_interval_ms,
             seed: raw.seed,
             limits: raw.limits,
+            bank: raw.bank,
         };
         profile.validate()?;
         Ok(profile)
@@ -166,6 +190,13 @@ impl BenchProfile {
             ));
         }
 
+        if let Some(bank) = &self.bank
+            && !(bank.spill_memory_fraction > 0.0 && bank.spill_memory_fraction <= 1.0)
+        {
+            return Err(BenchError::Config(
+                "bank.spill_memory_fraction must be in (0, 1]".into(),
+            ));
+        }
         let expected_mem = self.limits.total_memory_mb();
         for stack in ["r", "m", "j"] {
             let services = self.limits.stacks.get(stack).ok_or_else(|| {

@@ -108,7 +108,8 @@ impl SparkSession {
         startup_timeout: Duration,
     ) -> Result<Self, BenchError> {
         let props_file = match config {
-            StackConfig::Default => "/etc/rdl-spark/default.conf",
+            // `spill` is an R-only configuration; Spark never runs with it.
+            StackConfig::Default | StackConfig::Spill => "/etc/rdl-spark/default.conf",
             StackConfig::Tuned => "/etc/rdl-spark/tuned.conf",
         };
 

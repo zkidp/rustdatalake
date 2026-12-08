@@ -5,6 +5,8 @@ use rand_chacha::ChaCha8Rng;
 use rdl_loader::Scale;
 use serde::Serialize;
 
+use crate::workload::Workload;
+
 /// Benchmark stack selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,12 +32,14 @@ impl fmt::Display for StackKind {
     }
 }
 
-/// Configuration variant for a stack (`default` for R/M/J, plus `tuned` for J).
+/// Configuration variant for a stack (`default` for R/M/J, `tuned` for J, and for the bank
+/// workload `spill` for R: a bounded DataFusion memory pool with a spill directory).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StackConfig {
     Default,
     Tuned,
+    Spill,
 }
 
 impl StackConfig {
@@ -43,6 +47,7 @@ impl StackConfig {
         match self {
             Self::Default => "default",
             Self::Tuned => "tuned",
+            Self::Spill => "spill",
         }
     }
 }
@@ -63,6 +68,15 @@ pub enum StackSelection {
 }
 
 impl StackSelection {
+    /// Targets for a workload: the bank workload adds `r/spill` wherever R is selected.
+    pub fn targets_for(self, workload: Workload) -> Vec<StackTarget> {
+        let mut targets = self.targets();
+        if workload == Workload::Bank && matches!(self, Self::R | Self::All) {
+            targets.insert(1, StackTarget::new(StackKind::R, StackConfig::Spill));
+        }
+        targets
+    }
+
     /// Expand a selection into canonical `(stack, config)` targets before shuffling.
     pub fn targets(self) -> Vec<StackTarget> {
         match self {
@@ -127,19 +141,34 @@ impl BenchPlan {
         selection: StackSelection,
         warm_rounds: u32,
     ) -> Self {
+        Self::generate_for(seed, scales, selection, warm_rounds, Workload::Tpch)
+    }
+
+    /// Workload-aware plan. TPC-H shuffles the stack order and every round's query order;
+    /// the bank job keeps P1..P12 in order (it is one sequential daily job) and only shuffles
+    /// the stack order, so its RNG stream differs from TPC-H's only in the skipped shuffles.
+    pub fn generate_for(
+        seed: u64,
+        scales: &[Scale],
+        selection: StackSelection,
+        warm_rounds: u32,
+        workload: Workload,
+    ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut runs = Vec::new();
         let total_rounds = (warm_rounds as usize) + 1;
 
         for &scale in scales {
-            let mut targets = selection.targets();
+            let mut targets = selection.targets_for(workload);
             deterministic_shuffle(&mut targets, &mut rng);
 
             for target in targets {
                 let mut round_queries = Vec::with_capacity(total_rounds);
                 for _ in 0..total_rounds {
-                    let mut queries: Vec<u8> = (1..=22).collect();
-                    deterministic_shuffle(&mut queries, &mut rng);
+                    let mut queries: Vec<u8> = workload.query_ids().collect();
+                    if workload == Workload::Tpch {
+                        deterministic_shuffle(&mut queries, &mut rng);
+                    }
                     round_queries.push(queries);
                 }
                 runs.push(ScheduledRun {
@@ -209,5 +238,40 @@ mod tests {
         let configs: Vec<StackConfig> = plan.runs.iter().map(|r| r.config).collect();
         assert!(configs.contains(&StackConfig::Default));
         assert!(configs.contains(&StackConfig::Tuned));
+    }
+}
+
+#[cfg(test)]
+mod bank_tests {
+    use super::*;
+
+    #[test]
+    fn bank_plan_has_five_groups_and_fixed_job_order() {
+        let plan = BenchPlan::generate_for(20261206, &[Scale::Sf1], StackSelection::All, 5, Workload::Bank);
+        let mut groups: Vec<String> = plan
+            .runs
+            .iter()
+            .map(|r| format!("{}/{}", r.stack, r.config))
+            .collect();
+        groups.sort();
+        assert_eq!(
+            groups,
+            ["j/default", "j/tuned", "m/default", "r/default", "r/spill"]
+        );
+        for run in &plan.runs {
+            assert_eq!(run.round_queries.len(), 6);
+            assert!(
+                run.round_queries
+                    .iter()
+                    .all(|q| *q == (1..=12).collect::<Vec<u8>>())
+            );
+        }
+        // TPC-H plans are unchanged by the workload parameter.
+        assert_eq!(
+            BenchPlan::generate(7, &[Scale::Sf1], StackSelection::All, 2),
+            BenchPlan::generate_for(7, &[Scale::Sf1], StackSelection::All, 2, Workload::Tpch)
+        );
+        assert_eq!(StackSelection::R.targets_for(Workload::Bank).len(), 2);
+        assert_eq!(StackSelection::M.targets_for(Workload::Bank).len(), 1);
     }
 }
