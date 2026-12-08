@@ -7,6 +7,7 @@ use rdl_init::{InitError, S3HealthPath, StepOutcome};
 mod bench;
 mod compaction;
 mod lifecycle;
+mod migrate;
 mod seed;
 mod sql;
 
@@ -69,6 +70,8 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Migrate Iceberg tables from a Hive Metastore + S3 stack.
+    Migrate(migrate::MigrateArgs),
     /// Run benchmarks.
     Bench(bench::BenchArgs),
     /// Internal containerized DataFusion benchmark worker.
@@ -222,6 +225,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Migrate(args) => migrate::run(&root, args),
         Command::Bench(args) => match bench::run(&root, args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

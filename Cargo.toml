@@ -7,6 +7,7 @@ members = [
     "crates/rdl-sql",
     "crates/rdl-loader",
     "crates/rdl-bench",
+    "crates/rdl-migrate",
 ]
 
 [workspace.package]

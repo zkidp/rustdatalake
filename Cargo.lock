@@ -612,7 +612,7 @@ dependencies = [
  "lru",
  "percent-encoding",
  "regex-lite",
- "sha2",
+ "sha2 0.11.3",
  "tracing",
  "url",
 ]
@@ -634,7 +634,7 @@ dependencies = [
  "hmac",
  "http",
  "percent-encoding",
- "sha2",
+ "sha2 0.11.3",
  "time",
  "tracing",
 ]
@@ -667,7 +667,7 @@ dependencies = [
  "md-5 0.11.0",
  "pin-project-lite",
  "sha1",
- "sha2",
+ "sha2 0.11.3",
  "tracing",
 ]
 
@@ -1880,7 +1880,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.5",
  "regex",
- "sha2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -2731,6 +2731,16 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hive_metastore"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05f1f409c1d648f0f91ef54f9ca112f7130232e4fe27e31a32dcbdc22e768774"
+dependencies = [
+ "socket2",
+ "tokio",
+]
 
 [[package]]
 name = "hmac"
@@ -4184,7 +4194,7 @@ dependencies = [
  "md-5 0.11.0",
  "memchr",
  "rand 0.10.4",
- "sha2",
+ "sha2 0.11.3",
  "stringprep",
 ]
 
@@ -4451,7 +4461,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4469,6 +4479,7 @@ dependencies = [
  "datafusion",
  "dirs",
  "futures",
+ "hive_metastore",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4480,6 +4491,7 @@ dependencies = [
  "rdl-common",
  "rdl-init",
  "rdl-loader",
+ "rdl-migrate",
  "rdl-sql",
  "reqwest 0.13.5",
  "rustyline",
@@ -4535,6 +4547,27 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tpchgen",
+]
+
+[[package]]
+name = "rdl-migrate"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "aws-sdk-s3",
+ "bytes",
+ "futures",
+ "hive_metastore",
+ "iceberg",
+ "rdl-common",
+ "rdl-init",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4708,7 +4741,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "sha1",
- "sha2",
+ "sha2 0.11.3",
  "windows-sys 0.61.2",
 ]
 
@@ -5213,6 +5246,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
