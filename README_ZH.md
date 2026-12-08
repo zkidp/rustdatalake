@@ -44,7 +44,7 @@
 ## 前置条件
 
 - **Docker**（含 Compose v2 插件，支持 `docker compose version`）
-- **16 GB 内存**（建议预留足够磁盘空间用于容器镜像与 TPC-H 数据）
+- **16 GB 内存**，约 **20 GB 可用磁盘**（容器镜像解压后约 13 GB，另需存放 TPC-H 数据）
 - **Rust 工具链**（仅从源码安装时需要；版本由根目录 [`rust-toolchain.toml`](rust-toolchain.toml) 锁定）
 
 ## 快速开始
@@ -121,6 +121,8 @@ rdl up --stream risingwave --compaction --seed tpch-sf1
 ```
 
 > 提示：启用 `--compaction` 时，compactor 镜像默认从 `ghcr.io/zkidp/rdl-compactor` 拉取；设置环境变量 `RDL_COMPACTOR_BUILD=local` 时仍可从 `compactor/` 本机构建。
+
+> **首次运行较慢：** 第一次 `rdl up` 要下载全部容器镜像（解压后约 13 GB，其中 RisingWave 镜像约 11 GB）。在一台全新的 4 vCPU / 16 GB 云主机上，上面的完整命令首次约 6 分钟就绪（`350 s`，其中启动 RisingWave 用了 `256 s`，主要是拉取镜像）；镜像已缓存后，同一命令 `94 s` 就绪。下载时间取决于网络。
 
 若想先使用更小的 SF0.1 数据集快速体验（不启用 compaction）：
 
