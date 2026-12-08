@@ -29,6 +29,9 @@ const RUSTFS: &str = "http://127.0.0.1:9000";
 const MIGRATED: [&str; 3] = ["events", "orders_p", "orders_mor"];
 const CONFLICT_BODY: &[u8] = b"rdl-conflict-test";
 
+/// RustFS `lake` objects, the conflict object ETag, and Lakekeeper tables.
+type TargetSnapshot = (Vec<(String, u64)>, String, Vec<String>);
+
 struct Harness {
     repo: PathBuf,
     work: tempfile::TempDir,
@@ -141,7 +144,7 @@ impl Harness {
         let out = self.spark(&format!("SELECT count(*) FROM hms.mig.{table}"))?;
         out.lines()
             .filter_map(|line| line.trim().parse::<i64>().ok())
-            .last()
+            .next_back()
             .with_context(|| format!("no count in spark output: {out}"))
     }
 
@@ -276,10 +279,7 @@ impl Harness {
     }
 
     /// RustFS `lake` objects plus the conflict object's ETag, and Lakekeeper tables.
-    fn target_state(
-        &self,
-        conflict_key: &str,
-    ) -> Result<(Vec<(String, u64)>, String, Vec<String>)> {
+    fn target_state(&self, conflict_key: &str) -> Result<TargetSnapshot> {
         let reader = self.rustfs_reader()?;
         let target = S3Target::new(&self.config()?);
         let catalog = Lakekeeper::new(self.config()?);

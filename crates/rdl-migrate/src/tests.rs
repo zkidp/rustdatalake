@@ -392,6 +392,8 @@ impl TargetCatalog for FakeCatalog {
     }
 }
 
+type Setup = Box<dyn Fn(&World)>;
+
 struct World {
     source: Arc<FakeSource>,
     target: Arc<FakeTarget>,
@@ -585,7 +587,7 @@ async fn ready_table_lists_reachable_objects() {
 
 #[tokio::test]
 async fn every_t27_blocked_reason() {
-    let cases: Vec<(&str, SourceTable, Box<dyn Fn(&World)>)> = vec![
+    let cases: Vec<(&str, SourceTable, Setup)> = vec![
         (
             "alt-scheme",
             iceberg("d", "a", "s3a://lake/w/a/m.json"),
