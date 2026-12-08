@@ -209,8 +209,11 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 
 - **负载档位：** 500、1000、2000、5000、10000 TPS，逐档进行，直到不满足可持续条件为止。每档预热 5 分钟，测量 10 分钟。
 - **每组之间完全清理：** `down -v`，并清空消息队列和 Redis。
-- **本机（rdl-dev，4 核）：** 只做功能和冒烟验证。发生器、判定服务和被测栈抢同一台机器的 4 个核，时延数字没有参考价值，不作为结论。
-- **云上（正式结果）：** 沿用 T16 的 `c3-standard-8`。被测栈限定在 4 vCPU，用 cpuset 固定在 4 个核上；发生器和判定服务放在另外 4 个核上，互不争抢。**是否上云、预算多少，由开发者确定**（T16 的上限是 20 美元）。
+- **冒烟（rdl-dev）：** 只做功能验证，时延数字不作为结论。
+- **正式结果（开发者 2026-12-09 确定）：在新的测试机 `rdl-dev2` 上跑**（GCP 云主机，见 AGENTS.md）。
+  - 被测栈和压测必须分开 CPU：被测栈用 cpuset 固定在一半的 vCPU 上，发生器和判定服务用另一半，互不争抢。
+  - `rdl-dev2` 目前是 4 vCPU，按这个分法被测栈只有 2 vCPU，与 T14/T29 的 4 vCPU 预算不同。建议正式运行期间把它临时升到 8 vCPU（被测栈 4 vCPU，压测 4 vCPU），跑完降回去；是否升级由开发者决定，报告中写明所用规格和 cpuset 划分。
+  - 各组在同一台机器、同一规格、同一 cpuset 划分下运行，结果才可比。
 
 ## 实现划分（任务卡）
 
@@ -220,7 +223,7 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 | T34 R 栈实现 | RisingWave 从 Redpanda 读取、分桶物化视图、PG 点查、Redis sink、Iceberg sink；`r/direct`、`r/redis` 两组；本机冒烟 | T33 |
 | T35 Spark 基线 | Spark Structured Streaming 分桶聚合、foreachBatch 写 Redis、Iceberg 写入 HMS；`j/default`、`j/tuned`、`j/tuned-kafka`（含 Apache Kafka KRaft compose）；W1 与 W2；本机冒烟 | T33（可与 T34、T36 并行） |
 | T36 Flink 基线 | Flink 集群 compose（JobManager + TaskManager）、分桶聚合作业、Redis sink、Iceberg sink（HMS）；`f/default`、`f/tuned`、`f/tuned-kafka`；W1 与 W2；本机冒烟 | T33（可与 T34、T35 并行） |
-| T37 正式运行与报告 | 运行全部组、两类负载和全部档位，`rdl bench report` 增加时延分布图、新鲜度图、吞吐与资源图，写报告 | T34、T35、T36，并经开发者确定运行环境 |
+| T37 正式运行与报告 | 在 `rdl-dev2` 上运行全部组、两类负载和全部档位，`rdl bench report` 增加时延分布图、新鲜度图、吞吐与资源图，写报告 | T34、T35、T36 |
 
 ## 风险
 
@@ -233,6 +236,6 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 ## 待开发者确定
 
 1. ~~消息队列~~：已确定（2026-12-09），A 为主，B 对照。
-2. 正式结果在哪跑：云上 `c3-standard-8`（预算上限多少），还是开发者新建的测试机。
+2. ~~正式结果在哪跑~~：已确定（2026-12-09），在 `rdl-dev2` 上跑；是否在正式运行期间升到 8 vCPU 待开发者决定。
 3. ~~是否需要 Flink 基线~~：已确定（2026-12-09），需要，见 T36。
 4. 由开发者从 Kaggle 下载 Sparkov 和 IBM AML（HI-Small、HI-Medium）到测试机。
