@@ -65,6 +65,18 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
+### 测试机 `rdl-dev2`
+
+- 第二台 Linux 测试机（2026-12-09 加入），用 SSH 别名 `ssh rdl-dev2` 访问，别名和密钥在开发者本机的 `~/.ssh/config` 里。
+- 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。
+- 用途：
+  - T33–T37（实时反欺诈基准）的开发、冒烟和**正式结果**都在这台机器上跑；
+  - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
+- 规则与 `rdl-dev` 相同：工作目录 `~/work/rustdatalake-Txx`，所有 Docker 操作在本机的 `flock /tmp/rdl-docker.lock` 内进行（两台机器的锁互相独立），锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；剩余空间不足 25 GB 时停下上报。
+- **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
+- 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
+- **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
+
 ## 上游问题：一律起草 issue
 
 本项目把发现的上游问题反馈回去，作为对开源社区的贡献。任何任务中，只要发现依赖项目（RustFS、Lakekeeper、iceberg-rust、DataFusion、RisingWave、Arroyo、iceberg-compaction、OpenDAL 等）的缺陷、性能问题、文档错误或缺失的功能，**即使已经在本项目里绕过去了，也必须起草一份上游 issue**。这是每张任务卡的默认交付物，不需要任务卡单独写明。

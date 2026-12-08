@@ -38,6 +38,11 @@
 |  | T32 HDFS 源 | T31 | 代理 | `hdfs-native` 源存储、HA、token 文件、测试用 HDFS 栈、README HDFS 部分、`it_migrate_hdfs` |
 | **M9 行业场景基准** | T29 分行每日损益批量基准 | 无（复用 T13、T14） | 代理，本机 SF1 必做 | 模拟银行总账数据 `rdl seed bank-sf1`、P1–P8 每日损益作业、`--workload bank`、`docs/reports/T29.md` |
 |  | T30 实时反欺诈（同步判定后放行）设计 | 无 | 协调者写设计 | [`docs/FRAUD.md`](FRAUD.md)：RisingWave 对比 Spark Structured Streaming 与 Flink，W1 同步反欺诈、W2 异步反洗钱，测判定时延、特征新鲜度、检出率、可持续吞吐和资源；拆为 T33–T37 |
+|  | T33 反欺诈基准公共部分 | 无 | 代理 | `rdl-fraud`、`bench/fraud/CONTRACT.md`、判定服务、发生器、一致性检查、`ref` 组 |
+|  | T34 RisingWave 实现 | T33 | 代理 | `r/direct-default`、`r/direct-tuned`、`r/redis` |
+|  | T35 Spark 基线 | T33 | 代理 | `j/default`、`j/tuned`、`j/tuned-kafka` |
+|  | T36 Flink 基线 | T33 | 代理 | `f/default`、`f/tuned`、`f/tuned-kafka` |
+|  | T37 正式运行与报告 | T34、T35、T36 | 代理在 `rdl-dev2` 上运行 | 卡待写 |
 
 ## 依赖与并行
 
@@ -130,6 +135,10 @@ graph LR
 | T26 | 已合并：README 改为英文为主（附基准结论表、已知限制、上游贡献），新增 `README_ZH.md`、`CHANGELOG.md`，版本 1.0.0。发现 `rdl --version` 不可用，已转入 T25 | [#26](https://github.com/zkidp/rustdatalake/pull/26) `9349ae6` | [T26](reports/T26.md) |
 | T29 | 已合并（本机 SF1）：五组 360 次比对全部 MATCH；每日作业热轮中位数 R 22.1 s、M 20.1 s、J tuned 76.6 s、J default 114.4 s，CPU 约为 J tuned 的 20%；P9（大表关联）占作业 41–51%，DataFusion hash join 内存涨约 3 GiB，DataFusion 54 的 hash join 不能落盘（apache/datafusion#24768），SF1 未触及 `r/spill` 上限。本机 SF10 待跑（预计 R 在 P9 有 OOM 风险） | [#32](https://github.com/zkidp/rustdatalake/pull/32) `a699882` | [T29](reports/T29.md) |
 | T30 | 设计已写（[FRAUD.md](FRAUD.md)，2026-12-09）。已定：消息队列 Redpanda 为主、Kafka 整栈对照；JVM 基线含 Spark 与 Flink；数据用自带发生器加 Sparkov（反欺诈）、IBM AML（反洗钱）回放。正式结果在新测试机 `rdl-dev2` 上跑（是否临时升到 8 vCPU 待定）。拆为 T33–T37 | — | — |
+| T33 | 卡已写（[T33](tasks/T33-fraud-harness.md)），待派发 | — | — |
+| T34 | 卡已写（[T34](tasks/T34-fraud-risingwave.md)），等 T33 | — | — |
+| T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
+| T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
