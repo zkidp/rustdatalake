@@ -1298,7 +1298,7 @@ fn attribute_spark_event_log(
         return;
     }
     // Spark 4 writes rolling logs (`eventlog_v2_<app>/events_<n>_<app>`).
-    let executions = bank::parse_spark_event_log(&bank::read_spark_event_dir(&dest));
+    let executions = bank::parse_spark_event_dir(&dest);
     let queries_dir = prepared
         .repo_root
         .join("bench")

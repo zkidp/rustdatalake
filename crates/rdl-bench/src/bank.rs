@@ -923,6 +923,34 @@ pub fn read_spark_event_dir(dir: &Path) -> String {
     text
 }
 
+/// Parse every Spark application log under `dir` separately. Each spark-sql session is its
+/// own application and restarts execution and stage ids at 0, so logs must not be merged
+/// before parsing. A Spark 4 rolling log (`eventlog_v2_<app>/events_<n>_<app>`) is one
+/// application; a plain file is one application.
+pub fn parse_spark_event_dir(dir: &Path) -> Vec<SparkExecution> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut apps: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    apps.sort();
+    let mut out = Vec::new();
+    for app in apps {
+        let text = if app.is_dir() {
+            read_spark_event_dir(&app)
+        } else if app
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.starts_with('.'))
+        {
+            fs::read_to_string(&app).unwrap_or_default()
+        } else {
+            continue;
+        };
+        out.extend(parse_spark_event_log(&text));
+    }
+    out
+}
+
 fn normalize_sql(sql: &str) -> String {
     sql.split_whitespace()
         .collect::<Vec<_>>()
@@ -1009,7 +1037,7 @@ pub fn reattribute_spark_event_logs(
     };
     for (stack, config, scale) in groups {
         let dir = events_root.join(format!("{stack}-{config}-sf{}", scale.replace('.', "_")));
-        let executions = parse_spark_event_log(&read_spark_event_dir(&dir));
+        let executions = parse_spark_event_dir(&dir);
         let mut group: Vec<&mut BankQueryRecord> = rows
             .iter_mut()
             .filter(|r| r.stack == stack && r.config == config && r.scale == scale)

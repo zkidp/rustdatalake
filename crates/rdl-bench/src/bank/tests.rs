@@ -434,30 +434,44 @@ fn spark_executions_are_attributed_by_sql_text_in_order() -> Result<(), BenchErr
         .to_string()
     };
     let plan = "== Physical Plan ==\nBroadcastHashJoin [a#1], [b#2], Inner, BuildRight, false\n";
-    let lines = [
-        event(0, 10, "SELECT '__RDL_BEGIN_1__'", ""),
-        event(1, 20, &format!("{p1};"), plan),
-        event(
-            2,
-            30,
-            &p1_incr,
-            "== Physical Plan ==\nSortMergeJoin [a#1], [b#2], Inner\n",
+    // Two spark-sql sessions (applications) that both number executions from 0, in the
+    // Spark 4 rolling layout eventlog_v2_<app>/events_1_<app>.
+    let apps = [
+        (
+            "local-1",
+            vec![
+                event(0, 10, "SELECT '__RDL_BEGIN_1__'", ""),
+                event(1, 20, &format!("{p1};"), plan),
+            ],
+        ),
+        (
+            "local-2",
+            vec![
+                event(0, 30, "SELECT '__RDL_BEGIN_1__'", ""),
+                event(
+                    1,
+                    40,
+                    &p1_incr,
+                    "== Physical Plan ==\nSortMergeJoin [a#1], [b#2], Inner\n",
+                ),
+            ],
         ),
     ];
-    // Spark 4 rolling layout: eventlog_v2_<app>/events_1_<app>.
-    let rolling = dir.path().join("eventlog_v2_local-1");
-    fs::create_dir_all(&rolling).map_err(|source| BenchError::Io {
-        path: rolling.clone(),
-        source,
-    })?;
-    fs::write(rolling.join("events_1_local-1"), lines.join("\n")).map_err(|source| {
-        BenchError::Io {
+    for (app, lines) in &apps {
+        let rolling = dir.path().join(format!("eventlog_v2_{app}"));
+        fs::create_dir_all(&rolling).map_err(|source| BenchError::Io {
             path: rolling.clone(),
             source,
-        }
-    })?;
-    let executions = parse_spark_event_log(&read_spark_event_dir(dir.path()));
-    assert_eq!(executions.len(), 3);
+        })?;
+        fs::write(rolling.join(format!("events_1_{app}")), lines.join("\n")).map_err(|source| {
+            BenchError::Io {
+                path: rolling.clone(),
+                source,
+            }
+        })?;
+    }
+    let executions = parse_spark_event_dir(dir.path());
+    assert_eq!(executions.len(), 4);
     let mut base = BankQueryRecord {
         day: "base".into(),
         query: "p01".into(),
