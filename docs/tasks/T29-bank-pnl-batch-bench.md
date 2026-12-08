@@ -24,7 +24,11 @@ TPC-H 的结论已经有了：调优后的 Spark 在 SF1 慢 4.78 倍、SF10 慢
 | `bank.product` | 产品线：对公贷款、个人贷款、存款、理财、银行卡等 | 约 50 行 |
 | `bank.fx_rate` | 每日汇率（USD、EUR、HKD、JPY 对 CNY） | 天数 × 币种 |
 | `bank.budget` | 分行 × 科目 × 月的预算 | 约 10 万行 |
-| `bank.gl_entry` | 总账分录（事实表）：`entry_id`、`batch_id`、`posting_date`、`branch_id`、`gl_account_id`、`product_id`、`currency`、`debit_credit`、`amount` | SF1 约 600 万行，SF10 约 6000 万行，覆盖 90 天 |
+| `bank.gl_entry` | 总账分录（事实表）：`entry_id`、`batch_id`、`posting_date`、`branch_id`、`gl_account_id`、`product_id`、`account_id`（可空，费用类分录没有客户账户）、`cost_center_id`、`currency`、`debit_credit`、`amount` | SF1 约 600 万行，SF10 约 6000 万行，覆盖 90 天 |
+| `bank.account` | 客户账户：开户分行、产品、客户分层、开户日期、状态（含休眠、销户） | SF1 约 100 万行 |
+| `bank.account_balance` | 账户日终余额快照：`account_id`、`balance_date`、`currency`、`balance`。只保留最近 30 天 | SF1 约 3000 万行（量级大于分录表，用于大表对大表关联） |
+| `bank.ftp_rate` | 内部资金转移定价（FTP）利率：按产品 × 期限档 × 日期 | 约 50 × 10 × 天数 |
+| `bank.cost_center` / `bank.allocation_rule` | 总行成本中心，以及把成本按权重分摊到各分行的规则（一个成本中心对应多个分行） | 约 100 个成本中心，约 5 万条规则 |
 
 要求：
 
@@ -48,6 +52,12 @@ TPC-H 的结论已经有了：调优后的 Spark 在 SF1 慢 4.78 倍、SF10 慢
 | P6 | 区域内分行排名：按当月净利润 `RANK() OVER (PARTITION BY region ...)` |
 | P7 | 数据质量：找出借贷不平衡的 `batch_id` 及差额 |
 | P8 | 写回：把 P1 的结果写成 Iceberg 表 `bank.pnl_daily`（每天追加一个日期的数据） |
+| P9 | FTP 资金成本：`account_balance` ⨝ `account` ⨝ `ftp_rate`，按账户日终余额 × 当日对应产品和期限的 FTP 利率算资金成本，再汇总到分行 × 产品线，得到扣除 FTP 后的净利息收入。这是大表对大表关联 |
+| P10 | 费用分摊：总行成本中心的费用分录 ⨝ `allocation_rule`（一对多展开）分摊到各分行，再与分行自身损益合并 |
+| P11 | 账户维度对账：`account` LEFT JOIN 当日分录（找出有余额但当日没有计息分录的账户，即漏计息检查），以及 `NOT EXISTS` 反关联（找出有分录但账户已销户的异常） |
+| P12 | 预算全量对比：实际与预算按分行 × 科目 × 月做 FULL OUTER JOIN，有实际无预算、有预算无实际的行都要保留并标注 |
+
+P1–P12 合起来要覆盖这些关联类型：内连接、LEFT、RIGHT（至少一处用 RIGHT JOIN 写法）、FULL OUTER、反关联（`NOT EXISTS` 或 `LEFT ... IS NULL`）、半关联（`EXISTS` 或 `IN`）、一对多展开、大表对大表。报告中列一张表，写明每条查询用到的关联类型，以及两个引擎各自选择的关联算法（DataFusion 的 `EXPLAIN` 与 Spark 的物理计划，例如 hash join、sort-merge join 还是 broadcast join）。
 
 P8 的写法：
 - Spark 用 `INSERT INTO`。
@@ -56,40 +66,47 @@ P8 的写法：
   - 不支持：用 `rdl-loader` 现有的 Iceberg 写入路径，把 DataFusion 的查询结果写进去。
 - 两种写法都要计入作业耗时。报告写明用了哪一种。
 
-**一次"每日作业"** = 按顺序执行 P1–P8。
+**一次"每日作业"** = 按顺序执行 P1–P12。
 
 ## 测量
 
 沿用 T14 的指标和采样方式（cgroup 内存、CPU 秒、每秒采样），新增：
 
-1. **整轮作业耗时：** P1–P8 总时间，冷轮 1 次、热轮按 profile 的 `warm_rounds`，取中位数。逐条查询的耗时也要记录。
+1. **整轮作业耗时：** P1–P12 总时间，冷轮 1 次、热轮按 profile 的 `warm_rounds`，取中位数。逐条查询的耗时也要记录。
 2. **增量日：** 追加第 91 天的分录（约 1/90 的数据量），然后再跑一次每日作业。分别记录追加耗时和作业耗时，用来模拟"每天跑一次"的真实节奏。R/M 栈用 `rdl-loader` 追加；J 栈用同一份数据文件，按 T13 的做法注册或追加（具体方式写进报告，保证三栈读到的仍是同一份文件）。
 3. **峰值内存与失败：** 记录每套栈、每种配置的峰值内存。出现 OOM 或超时就记为 FAIL，保留原始输出，不要通过加内存把它"修好"（J tuned 本来就是调优配置）。
+4. **逐条查询的资源：** 关联多的查询是这次的重点，不能只看整轮。每条查询单独记录耗时、峰值内存（查询期间采样的最大值减去查询开始前的值）和 CPU 秒。表格按"关联最重的几条"排在前面。
+5. **落盘（spill）：** Spark 在内存不够时会把 shuffle 和排序数据写到磁盘，DataFusion 目前在 `rdl-sql` 和基准 worker 中**没有配置内存池和落盘目录**，内存不够时会被 cgroup 直接杀掉。因此：
+   - R/M 栈先按现状跑（记为 `r/default`、`m/default`），如实记录。
+   - 再加一组 `r/spill`：给 DataFusion 会话配置有上限的内存池（例如 `FairSpillPool`，上限按 profile 中 DataFusion 容器内存的固定比例）和落盘目录，让 hash join、排序、聚合可以落盘。配置写进 profile，不同规模用同一套配置，不允许按查询单独调。M 栈不需要这一组。
+   - 记录落盘字节数：Spark 取 event log 或 REST API 中的 `diskBytesSpilled`，DataFusion 取执行计划指标中的 `spill_count` 和 `spilled_bytes`。
+   - `r/spill` 的实现只改基准 worker 的会话配置，`rdl sql` 的默认行为不在本卡改动；是否把它变成 `rdl sql` 的默认值，看本卡结果再由开发者决定。
 
 ## 正确性
 
 银行负载没有官方参考答案，改用"两个引擎互相印证"：
 
-- P1–P7 的结果要在 R（DataFusion）和 J（Spark）之间逐行一致（排序后比较，`DECIMAL` 精确相等）。不一致记为 MISMATCH，原样写进报告，不得改写查询来凑一致。
+- P1–P7、P9–P12 的结果要在 R（DataFusion）和 J（Spark）之间逐行一致（排序后比较，`DECIMAL` 精确相等）。不一致记为 MISMATCH，原样写进报告，不得改写查询来凑一致。
 - 生成器有单元测试：用一个很小的固定种子样例（例如 3 个分行、2 天），手算出 P1、P4、P7 的期望值，写成测试断言。
 - `bank.pnl_daily` 写回后行数和 P1 结果一致。
 
 ## 运行
 
 - **工作负载选择：** `rdl bench run` 增加 `--workload tpch|bank`，默认 `tpch`。TPC-H 路径的行为、输出格式和现有测试全部不变。
-- **本机（本卡必做）：** 在 rdl-dev 上用 `local` profile 跑 `bank-sf1`，覆盖 R、M、J default、J tuned 四组。所有 Docker 操作在 `flock /tmp/rdl-docker.lock` 内进行，最后一步清理。结果目录只保留在 rdl-dev，不提交。
+- **本机（本卡必做）：** 在 rdl-dev 上用 `local` profile 跑 `bank-sf1`，覆盖 R default、R spill、M default、J default、J tuned 五组。所有 Docker 操作在 `flock /tmp/rdl-docker.lock` 内进行，最后一步清理。结果目录只保留在 rdl-dev，不提交。
 - **本机 SF10（尽量做）：** `local` profile 为 12 GiB 预算，跑 `bank-sf10`。J default 预期可能 OOM，如实记录。
 - **云上（不在本卡）：** 是否在云上复跑由开发者决定，另行派发。本卡只需保证 `cloud` profile 能选 `--workload bank`。
 
 ## 验收
 
 - `rdl seed bank-sf1` 在 R 栈上能生成全部表。同一种子两次生成的数据校验和一致，有测试。
-- `rdl bench run --workload bank` 能跑完四组，输出格式与 TPC-H 相同，`rdl bench report` 能直接生成图表（图上的查询标签为 P1–P8）。
-- 本机 SF1：四组 P1–P7 全部 MATCH（或如实列出 MISMATCH 并分析原因）。
+- `rdl bench run --workload bank` 能跑完五组，输出格式与 TPC-H 相同，`rdl bench report` 能直接生成图表（图上的查询标签为 P1–P12）。
+- 本机 SF1：各组 P1–P7、P9–P12 全部 MATCH（或如实列出 MISMATCH 并分析原因）。
 - `docs/reports/T29.md` 按 `docs/tasks/_REPORT_TEMPLATE.md` 填写，包括：
   - 数据规模（行数、字节数）
   - 生成参数
-  - 四组的整轮作业耗时、逐条耗时、增量日耗时、峰值内存、CPU 秒（表格）
+  - 五组的整轮作业耗时、逐条耗时、增量日耗时、峰值内存、CPU 秒（表格）
+  - 逐条查询的峰值内存、CPU 秒、落盘字节数，以及关联类型和关联算法对照表
   - P8 用的是哪种写法
   - 方言差异
   - 已知局限：单机、模拟数据、表不分区、只有本机结果
