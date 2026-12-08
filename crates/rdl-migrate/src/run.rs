@@ -54,6 +54,11 @@ pub struct RunOptions {
     pub fail_after_objects: Option<u64>,
     /// Append-only progress journal; `None` disables it. Ignored in dry-run.
     pub journal: Option<PathBuf>,
+    /// Objects larger than this use a multipart upload ([`MULTIPART_THRESHOLD`] in the CLI).
+    pub multipart_threshold: u64,
+    /// Multipart part size, also the chunk size for `--verify-checksums`
+    /// ([`PART_SIZE`] in the CLI). Bounds memory per object in flight.
+    pub part_size: u64,
 }
 
 impl RunOptions {
@@ -295,11 +300,44 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
     Ok(report)
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
-}
-
 impl Runner<'_> {
+    fn part_size(&self) -> u64 {
+        self.options.part_size.max(1)
+    }
+
+    /// Compare the SHA-256 of the source and target objects, reading both in
+    /// `part_size` ranges so memory stays bounded for large data files.
+    async fn checksums_match(&self, object: &PlannedObject) -> Result<bool> {
+        let ctx = self.ctx;
+        let mut source_hash = Sha256::new();
+        let mut target_hash = Sha256::new();
+        let mut offset = 0u64;
+        while offset < object.size {
+            let len = self.part_size().min(object.size - offset);
+            let (source, target) = futures::try_join!(
+                async {
+                    ctx.store
+                        .get_range(&object.bucket, &object.key, offset, len)
+                        .await
+                        .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))
+                },
+                async {
+                    ctx.target_store
+                        .get_range(&object.bucket, &object.key, offset, len)
+                        .await
+                        .map_err(|error| MigrateError::Target(format!("{}: {error}", object.path)))
+                },
+            )?;
+            if source.len() as u64 != len || target.len() as u64 != len {
+                return Ok(false);
+            }
+            source_hash.update(&source);
+            target_hash.update(&target);
+            offset += len;
+        }
+        Ok(source_hash.finalize() == target_hash.finalize())
+    }
+
     async fn run_table(
         &self,
         plan: &TablePlan,
@@ -602,20 +640,8 @@ impl Runner<'_> {
             if existing.size != object.size {
                 return Ok(conflict_with(existing.size, false));
             }
-            if self.options.verify_checksums {
-                let source = ctx
-                    .store
-                    .get(&object.bucket, &object.key)
-                    .await
-                    .map_err(source_error)?;
-                let target = ctx
-                    .target_store
-                    .get(&object.bucket, &object.key)
-                    .await
-                    .map_err(target_error)?;
-                if sha256(&source) != sha256(&target) {
-                    return Ok(conflict_with(existing.size, true));
-                }
+            if self.options.verify_checksums && !self.checksums_match(object).await? {
+                return Ok(conflict_with(existing.size, true));
             }
             return Ok(ObjectOutcome::Present);
         }
@@ -626,7 +652,7 @@ impl Runner<'_> {
             return Ok(ObjectOutcome::NotAttempted);
         }
 
-        let outcome = if object.size > MULTIPART_THRESHOLD {
+        let outcome = if object.size > self.options.multipart_threshold {
             self.copy_multipart(object).await?
         } else {
             let body = ctx
@@ -710,7 +736,7 @@ impl Runner<'_> {
             let mut offset = 0u64;
             let mut number = 1i32;
             while offset < object.size {
-                let len = PART_SIZE.min(object.size - offset);
+                let len = self.part_size().min(object.size - offset);
                 let body: Bytes = ctx
                     .store
                     .get_range(&object.bucket, &object.key, offset, len)

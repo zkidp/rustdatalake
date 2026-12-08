@@ -139,6 +139,9 @@ impl SourceStore for FakeSource {
     }
 }
 
+/// `(bucket, key, parts by number)` of an open multipart upload.
+type OpenUpload = (String, String, BTreeMap<i32, Bytes>);
+
 #[derive(Default)]
 struct FakeTarget {
     objects: Mutex<BTreeMap<(String, String), Bytes>>,
@@ -146,6 +149,18 @@ struct FakeTarget {
     /// Paths in write order.
     writes: Mutex<Vec<String>>,
     calls: AtomicUsize,
+    /// Open multipart uploads: id -> (bucket, key, parts).
+    uploads: Mutex<BTreeMap<String, OpenUpload>>,
+    next_upload: AtomicUsize,
+    /// Completed and aborted upload ids.
+    completed: Mutex<Vec<String>>,
+    aborted: Mutex<Vec<String>>,
+    /// Part sizes seen by `upload_part`, in call order.
+    part_sizes: Mutex<Vec<usize>>,
+    /// `upload_part` fails for this part number.
+    fail_part: Mutex<Option<i32>>,
+    /// Largest `get_range` length served.
+    max_range: AtomicUsize,
 }
 
 impl FakeTarget {
@@ -187,6 +202,11 @@ impl TargetStore for FakeTarget {
             .cloned()
             .ok_or(StoreError::NotFound)
     }
+    async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes> {
+        self.max_range.fetch_max(len as usize, Ordering::SeqCst);
+        let body = self.get(bucket, key).await?;
+        Ok(body.slice(start as usize..(start + len) as usize))
+    }
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut objects = self.objects.lock().unwrap();
@@ -201,29 +221,79 @@ impl TargetStore for FakeTarget {
             .push(format!("s3://{bucket}/{key}"));
         Ok(PutOutcome::Written)
     }
-    async fn create_multipart(&self, _: &str, _: &str) -> StoreResult<String> {
-        Err(StoreError::Other("multipart not used in unit tests".into()))
+    async fn create_multipart(&self, bucket: &str, key: &str) -> StoreResult<String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let id = format!("upload-{}", self.next_upload.fetch_add(1, Ordering::SeqCst));
+        self.uploads.lock().unwrap().insert(
+            id.clone(),
+            (bucket.to_owned(), key.to_owned(), BTreeMap::new()),
+        );
+        Ok(id)
     }
     async fn upload_part(
         &self,
         _: &str,
         _: &str,
-        _: &str,
-        _: i32,
-        _: Bytes,
+        upload_id: &str,
+        part_number: i32,
+        body: Bytes,
     ) -> StoreResult<String> {
-        Err(StoreError::Other("multipart not used in unit tests".into()))
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if *self.fail_part.lock().unwrap() == Some(part_number) {
+            return Err(StoreError::Other(format!(
+                "injected failure on part {part_number}"
+            )));
+        }
+        self.part_sizes.lock().unwrap().push(body.len());
+        let mut uploads = self.uploads.lock().unwrap();
+        let (_, _, parts) = uploads
+            .get_mut(upload_id)
+            .ok_or_else(|| StoreError::Other(format!("no such upload {upload_id}")))?;
+        parts.insert(part_number, body);
+        Ok(format!("etag-{part_number}"))
     }
     async fn complete_multipart_if_absent(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: Vec<(i32, String)>,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<(i32, String)>,
     ) -> StoreResult<PutOutcome> {
-        Err(StoreError::Other("multipart not used in unit tests".into()))
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let (_, _, uploaded) = self
+            .uploads
+            .lock()
+            .unwrap()
+            .remove(upload_id)
+            .ok_or_else(|| StoreError::Other(format!("no such upload {upload_id}")))?;
+        let numbers: Vec<i32> = parts.iter().map(|(number, _)| *number).collect();
+        let expected: Vec<i32> = uploaded.keys().copied().collect();
+        if numbers != expected {
+            return Err(StoreError::Other(format!(
+                "completed parts {numbers:?} do not match uploaded parts {expected:?}"
+            )));
+        }
+        let mut objects = self.objects.lock().unwrap();
+        let id = (bucket.to_owned(), key.to_owned());
+        if objects.contains_key(&id) {
+            return Ok(PutOutcome::AlreadyExists);
+        }
+        let mut body = Vec::new();
+        for part in uploaded.values() {
+            body.extend_from_slice(part);
+        }
+        objects.insert(id, Bytes::from(body));
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("s3://{bucket}/{key}"));
+        self.completed.lock().unwrap().push(upload_id.to_owned());
+        Ok(PutOutcome::Written)
     }
-    async fn abort_multipart(&self, _: &str, _: &str, _: &str) -> StoreResult<()> {
+    async fn abort_multipart(&self, _: &str, _: &str, upload_id: &str) -> StoreResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.uploads.lock().unwrap().remove(upload_id);
+        self.aborted.lock().unwrap().push(upload_id.to_owned());
         Ok(())
     }
 }
@@ -464,6 +534,8 @@ fn options() -> RunOptions {
         verify_checksums: false,
         fail_after_objects: None,
         journal: None,
+        multipart_threshold: crate::run::MULTIPART_THRESHOLD,
+        part_size: crate::run::PART_SIZE,
     }
 }
 
@@ -1115,4 +1187,122 @@ fn plan_files_with_mappings_are_rejected() {
     let json = r#"{"format_version": 1, "mappings": [{"source": "a", "target": "b"}]}"#;
     assert!(Plan::from_json(json.as_bytes()).is_err());
     assert!(Plan::from_json(br#"{"format_version": 99}"#).is_err());
+}
+
+/// A world whose statistics file is `size` bytes of a repeating pattern, so it
+/// crosses a small multipart threshold.
+fn world_with_large_stats(size: usize) -> (World, Bytes) {
+    let body: Bytes = (0..size)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>()
+        .into();
+    let world = World::new(vec![iceberg("mig", "t", META_2)]);
+    world.source.put(
+        META_2,
+        metadata_json(
+            UUID,
+            LOCATION,
+            &[META_0, META_1],
+            &[],
+            &[(STATS, size as u64)],
+        ),
+    );
+    world
+        .source
+        .put(META_1, metadata_json(UUID, LOCATION, &[META_0], &[], &[]));
+    world
+        .source
+        .put(META_0, metadata_json(UUID, LOCATION, &[], &[], &[]));
+    world.source.put(STATS, body.clone());
+    (world, body)
+}
+
+fn small_parts() -> RunOptions {
+    RunOptions {
+        multipart_threshold: 4096,
+        part_size: 3000,
+        ..options()
+    }
+}
+
+#[tokio::test]
+async fn large_objects_are_copied_with_multipart_upload() {
+    let (world, body) = world_with_large_stats(10_000);
+    let plan = world.plan().await;
+    let report = run_plan(&world.ctx(), &plan, &small_parts()).await.unwrap();
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    // 10,000 bytes in 3,000-byte parts: 3 full parts and a 1,000-byte tail.
+    assert_eq!(
+        *world.target.part_sizes.lock().unwrap(),
+        [3000, 3000, 3000, 1000]
+    );
+    assert_eq!(world.target.object(STATS).unwrap(), body);
+    assert_eq!(world.target.completed.lock().unwrap().len(), 1);
+    assert!(world.target.aborted.lock().unwrap().is_empty());
+    assert!(world.target.uploads.lock().unwrap().is_empty());
+    // Small metadata files still use a single PUT, and the current metadata is last.
+    let writes = world.target.writes();
+    assert_eq!(writes, [STATS, META_0, META_1, META_2]);
+    assert_eq!(
+        world.catalog.registrations(),
+        [("mig.t".to_owned(), META_2.to_owned(), false)]
+    );
+
+    // A rerun finds the object present and starts no new upload.
+    let again = run_plan(&world.ctx(), &plan, &small_parts()).await.unwrap();
+    assert_eq!(again.objects_copied, 0);
+    assert_eq!(world.target.completed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_multipart_upload_is_aborted_and_the_table_is_not_registered() {
+    let (world, body) = world_with_large_stats(10_000);
+    *world.target.fail_part.lock().unwrap() = Some(2);
+    let plan = world.plan().await;
+    let error = run_plan(&world.ctx(), &plan, &small_parts())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected failure on part 2"),
+        "{error}"
+    );
+    assert_eq!(world.target.aborted.lock().unwrap().len(), 1);
+    assert!(world.target.uploads.lock().unwrap().is_empty());
+    assert!(world.target.object(STATS).is_none());
+    assert!(world.target.object(META_2).is_none());
+    assert!(world.catalog.registrations().is_empty());
+
+    // Resume: the next run copies the object in full and registers the table.
+    *world.target.fail_part.lock().unwrap() = None;
+    let report = run_plan(&world.ctx(), &plan, &small_parts()).await.unwrap();
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    assert_eq!(world.target.object(STATS).unwrap(), body);
+}
+
+#[tokio::test]
+async fn checksum_verification_reads_in_bounded_ranges() {
+    let (world, body) = world_with_large_stats(10_000);
+    // Same size; the bytes differ only in the last range.
+    let mut tampered = body.to_vec();
+    tampered[9_999] ^= 0xff;
+    world.target.put(STATS, tampered.clone());
+    let plan = world.plan().await;
+    let options = RunOptions {
+        verify_checksums: true,
+        ..small_parts()
+    };
+    let report = run_plan(&world.ctx(), &plan, &options).await.unwrap();
+    let t = &report.tables[0];
+    assert_eq!(t.reason.as_deref(), Some("target-object-conflict"));
+    assert!(t.conflicts[0].checksum_mismatch);
+    assert_eq!(world.target.object(STATS).unwrap(), tampered);
+    // Never more than one part size held per side.
+    assert!(world.target.max_range.load(Ordering::SeqCst) <= 3000);
+
+    // With identical bytes the object counts as present.
+    world.target.put(STATS, body);
+    let report = run_plan(&world.ctx(), &plan, &options).await.unwrap();
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    assert!(report.objects_present >= 1);
 }

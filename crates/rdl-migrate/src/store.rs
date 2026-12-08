@@ -57,6 +57,7 @@ pub trait TargetStore: Send + Sync {
     async fn bucket_exists(&self, bucket: &str) -> StoreResult<bool>;
     async fn head(&self, bucket: &str, key: &str) -> StoreResult<Option<ObjectMeta>>;
     async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes>;
+    async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes>;
     /// Write only if no object with this key exists.
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome>;
     async fn create_multipart(&self, bucket: &str, key: &str) -> StoreResult<String>;
@@ -252,6 +253,20 @@ async fn get(
     collect(output.body).await
 }
 
+async fn get_range(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    start: u64,
+    len: u64,
+) -> StoreResult<Bytes> {
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+    let end = start + len - 1;
+    get(client, bucket, key, Some(format!("bytes={start}-{end}"))).await
+}
+
 /// Source S3 storage (MinIO or any S3-compatible endpoint).
 pub struct S3Source {
     client: Client,
@@ -289,17 +304,7 @@ impl SourceStore for S3Source {
     }
 
     async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes> {
-        if len == 0 {
-            return Ok(Bytes::new());
-        }
-        let end = start + len - 1;
-        get(
-            &self.client,
-            bucket,
-            key,
-            Some(format!("bytes={start}-{end}")),
-        )
-        .await
+        get_range(&self.client, bucket, key, start, len).await
     }
 
     async fn list(&self, bucket: &str, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
@@ -366,6 +371,10 @@ impl TargetStore for S3Target {
 
     async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes> {
         get(&self.client, bucket, key, None).await
+    }
+
+    async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes> {
+        get_range(&self.client, bucket, key, start, len).await
     }
 
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome> {

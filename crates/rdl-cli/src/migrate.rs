@@ -13,7 +13,7 @@ use rdl_migrate::{
     Plan, PlanOptions, RunOptions, RunReport, RunStatus, TableStatus,
     filter::{Filters, parse_namespace_map},
     plan::{Context, TablePlan, build_plan},
-    run::{journal_path, run_plan},
+    run::{MULTIPART_THRESHOLD, PART_SIZE, journal_path, run_plan},
     source::{SourceSpec, TableSource},
     store::{S3Source, S3Target, SourceCredentials, SourceS3Settings},
     target::Lakekeeper,
@@ -193,6 +193,8 @@ async fn execute(root: &Path, args: RunArgs) -> Result<u8> {
         verify_checksums: args.verify_checksums,
         fail_after_objects: RunOptions::fail_after_from_env()?,
         journal: Some(journal_path(&args.plan)),
+        multipart_threshold: MULTIPART_THRESHOLD,
+        part_size: PART_SIZE,
     };
     let credentials = SourceCredentials::from_env()?;
     let config = Config::from_project(root).context("read lakehouse configuration")?;
