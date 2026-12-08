@@ -20,7 +20,7 @@ gh workflow run release.yml --ref main -f publish=true -f version=1.0.0
 
 也可以在 GitHub 网页端进入 **Actions → Release → Run workflow**，勾选 `publish = true`，`version` 填 `1.0.0`。
 
-- 该次运行会：
+- 手动发布时 `version` 必须等于 `Cargo.toml` 的版本号，否则工作流会在 `prepare` 失败。该次运行会：
   - 在原生 `ubuntu-22.04`（`linux/amd64`）与 `ubuntu-22.04-arm`（`linux/arm64`）runner 上构建 `compactor/Dockerfile`；
   - 合并推送多架构 manifest list 到 `ghcr.io/zkidp/rdl-compactor:1.0.0`；
   - 构建 5 个平台的预编译包和 `SHA256SUMS` 并作为 workflow artifact 上传（不创建 GitHub Release）。
@@ -100,9 +100,12 @@ cd /tmp/rdl-g2-verify/rustdatalake-1.0.0
    git push origin v1.0.0
    ```
 
-2. 等待由 `v1.0.0` 标签触发的 `Release` 工作流全部 job（`build-binaries`、`checksums`、`compactor-build`、`compactor-manifest`、`release`）运行成功。
+2. 等待由 `v1.0.0` 标签触发的 `Release` 工作流全部 job（`prepare`、`build-binaries`、`checksums`、`compactor-verify`、`release`）运行成功。
    - 工作流只会创建一个 **Draft（草稿）Release**，不会自动公开发布。
-   - 注：标签触发会再次推送 `ghcr.io/zkidp/rdl-compactor:1.0.0` 标签，此前第 1 步推送并在 `versions.lock` 中固定的 `@sha256:<manifest-list-digest>` 仍保留在 GHCR 中并可按 digest 拉取。
+   - 标签触发**不会**重新构建或推送 compactor 镜像，只复用第 1 步发布、第 3 步固定的镜像。工作流会先做以下检查，任何一项不满足都会在 `prepare` 或 `compactor-verify` 失败，不创建 Release：
+     - 标签版本号（去掉 `v`）等于 `Cargo.toml` 的 `[workspace.package].version`；
+     - `versions.lock` 的 `rdl_compactor` 已取消注释，且以 `ghcr.io/zkidp/rdl-compactor:<版本号>@sha256:` 开头；
+     - 不登录 GHCR 也能读取这个镜像，并且同时包含 `linux/amd64` 和 `linux/arm64`（第 2 步没把包设为公开时会在这里失败）。
 
 3. **【开发者手动操作】检查草稿 Release 并手动发布：**
    - 打开 GitHub 仓库的 **Releases** 页面，进入 `v1.0.0` 草稿。

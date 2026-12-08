@@ -207,9 +207,7 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                 // the external compactor daemon so the two never contend on the same table.
                 compaction::ensure_risingwave_compaction_disabled(rw_enabled).await?;
                 let compactor_source = compaction::resolve_compactor_image(&versions)?;
-                if let compaction::CompactorImageSource::Prebuilt(image) = &compactor_source {
-                    compaction::ensure_prebuilt_image_pulled(image)?;
-                }
+                compaction::prepare_compactor_image(root, &compactor_source)?;
                 let mut command = compose(root, &files, false);
                 if rw_enabled {
                     command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);

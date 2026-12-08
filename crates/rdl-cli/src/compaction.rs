@@ -60,6 +60,39 @@ pub(crate) fn resolve_compactor_image_with_override(
     }
 }
 
+/// Make the compactor image usable before compose starts: pull a prebuilt image, or check
+/// that a local build has a source context (or an already built `rdl-compactor:local`).
+pub(crate) fn prepare_compactor_image(root: &Path, source: &CompactorImageSource) -> Result<()> {
+    match source {
+        CompactorImageSource::Prebuilt(image) => ensure_prebuilt_image_pulled(image),
+        CompactorImageSource::LocalBuild => {
+            let context_override = env::var_os("RDL_COMPACTOR_CONTEXT");
+            if !local_build_context_missing(root, context_override.as_deref()) {
+                return Ok(());
+            }
+            let cached = Process::new("docker")
+                .args(["image", "inspect", LOCAL_COMPACTOR_IMAGE])
+                .output()
+                .context("cannot execute docker image inspect for compactor image")?;
+            ensure!(
+                cached.status.success(),
+                "building {LOCAL_COMPACTOR_IMAGE} needs the compactor/ source directory, \
+                 which release archives do not include; clone the repository to build locally, \
+                 or unset {COMPACTOR_BUILD_ENV} to use the prebuilt image from versions.lock"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// True when no explicit build context is set and `<root>/compactor/Dockerfile` is absent.
+pub(crate) fn local_build_context_missing(
+    root: &Path,
+    context_override: Option<&std::ffi::OsStr>,
+) -> bool {
+    context_override.is_none() && !root.join("compactor/Dockerfile").is_file()
+}
+
 /// Ensure a digest-pinned prebuilt compactor image is cached locally, pulling by digest if absent.
 pub(crate) fn ensure_prebuilt_image_pulled(image: &str) -> Result<()> {
     let inspect = Process::new("docker")
@@ -554,9 +587,7 @@ pub(crate) fn run_compact(
     let versions = VersionsLock::read(root)?;
     let _ = ensure_env(&root.join("deploy/.env"), &versions)?;
     let compactor_source = resolve_compactor_image(&versions)?;
-    if let CompactorImageSource::Prebuilt(image) = &compactor_source {
-        ensure_prebuilt_image_pulled(image)?;
-    }
+    prepare_compactor_image(root, &compactor_source)?;
 
     let compose_files: Vec<_> = [
         "compose.yaml",
@@ -669,6 +700,24 @@ mod tests {
     fn ignores_non_iceberg_sinks() {
         let kafka_sql = "CREATE SINK s FROM src WITH (connector = 'kafka', topic = 'orders')";
         assert!(parse_risingwave_iceberg_sink("s", kafka_sql).is_none());
+    }
+
+    #[test]
+    fn local_build_context_detection() {
+        let dir = std::env::temp_dir().join(format!("rdl-t25-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Release archive layout: no compactor/ directory.
+        assert!(local_build_context_missing(&dir, None));
+        // An explicit RDL_COMPACTOR_CONTEXT is trusted as-is.
+        assert!(!local_build_context_missing(
+            &dir,
+            Some(std::ffi::OsStr::new("/elsewhere/compactor"))
+        ));
+        // Source checkout layout: compactor/Dockerfile exists.
+        std::fs::create_dir_all(dir.join("compactor")).unwrap();
+        std::fs::write(dir.join("compactor/Dockerfile"), "FROM scratch\n").unwrap();
+        assert!(!local_build_context_missing(&dir, None));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

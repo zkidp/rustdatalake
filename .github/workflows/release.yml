@@ -32,6 +32,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       push_image: ${{ steps.meta.outputs.push_image }}
       create_release: ${{ steps.meta.outputs.create_release }}
+      rdl_compactor: ${{ steps.meta.outputs.rdl_compactor }}
       compactor_builder: ${{ steps.meta.outputs.compactor_builder }}
       compactor_runtime: ${{ steps.meta.outputs.compactor_runtime }}
     steps:
@@ -67,7 +68,8 @@ jobs:
           if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
             tag="$REF_NAME"
             version="${REF_NAME#v}"
-            push_image=true
+            # A tag release reuses the compactor image already published and pinned in
+            # versions.lock (docs/RELEASE.md); it never rebuilds or re-pushes the image.
             create_release=true
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             raw_version="${INPUT_VERSION#v}"
@@ -82,6 +84,26 @@ jobs:
           if ! [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
             echo "::error::Invalid version string: '$version'"
             exit 1
+          fi
+
+          # Archives and image tags use $version while binaries report the Cargo version,
+          # so anything that publishes must agree with Cargo.toml.
+          if { [ "$create_release" = "true" ] || [ "$push_image" = "true" ]; } && [ "$version" != "$cargo_version" ]; then
+            echo "::error::Release version '$version' does not match Cargo.toml [workspace.package].version '$cargo_version'"
+            exit 1
+          fi
+
+          rdl_compactor=$(awk -F'"' '
+            /^\[images\]/ { in_img = 1; next }
+            /^\[/ { in_img = 0 }
+            in_img && /^rdl_compactor *=/ { print $2; exit }
+          ' versions.lock)
+          if [ "$create_release" = "true" ]; then
+            expected_prefix="ghcr.io/zkidp/rdl-compactor:${version}@sha256:"
+            if [[ "$rdl_compactor" != "$expected_prefix"* ]]; then
+              echo "::error::versions.lock [images].rdl_compactor must be pinned to ${expected_prefix}<digest> before tagging (got: '${rdl_compactor}'); see docs/RELEASE.md"
+              exit 1
+            fi
           fi
 
           compactor_builder=$(awk -F'"' '
@@ -108,6 +130,7 @@ jobs:
             echo "tag=${tag}"
             echo "push_image=${push_image}"
             echo "create_release=${create_release}"
+            echo "rdl_compactor=${rdl_compactor}"
             echo "compactor_builder=${compactor_builder}"
             echo "compactor_runtime=${compactor_runtime}"
           } >> "$GITHUB_OUTPUT"
@@ -187,9 +210,11 @@ jobs:
           mkdir -p "$pkg_dir" dist
 
           # Binaries
-          cp "target/${TARGET}/release/rustdatalake" "$pkg_dir/rustdatalake"
+          # rdl and rustdatalake are built from the same source; a hard link lets tar store
+          # the binary once, roughly halving the archive size.
           cp "target/${TARGET}/release/rdl" "$pkg_dir/rdl"
-          chmod +x "$pkg_dir/rustdatalake" "$pkg_dir/rdl"
+          chmod +x "$pkg_dir/rdl"
+          ln "$pkg_dir/rdl" "$pkg_dir/rustdatalake"
 
           # Runtime files required by rdl subcommands (preserving relative paths)
           cp versions.lock "$pkg_dir/versions.lock"
@@ -375,6 +400,7 @@ jobs:
 
   compactor-build:
     needs: [prepare]
+    if: needs.prepare.outputs.create_release != 'true'
     timeout-minutes: 65
     permissions:
       contents: read
@@ -535,8 +561,30 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  compactor-verify:
+    needs: [prepare]
+    if: needs.prepare.outputs.create_release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Verify the pinned compactor image is publicly pullable for both architectures
+        env:
+          IMAGE: ${{ needs.prepare.outputs.rdl_compactor }}
+        run: |
+          set -euo pipefail
+          # No registry login: this also fails if the GHCR package is still private.
+          docker buildx imagetools inspect "$IMAGE" > inspect.txt
+          grep -q 'linux/amd64' inspect.txt
+          grep -q 'linux/arm64' inspect.txt
+          {
+            echo "### Pinned Compactor Image"
+            echo ""
+            echo '```'
+            cat inspect.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   release:
-    needs: [prepare, build-binaries, checksums, compactor-manifest]
+    needs: [prepare, build-binaries, checksums, compactor-verify]
     if: needs.prepare.outputs.create_release == 'true'
     runs-on: ubuntu-22.04
     permissions:
