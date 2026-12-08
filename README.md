@@ -44,7 +44,7 @@ Note: Running `rdl up --stream arroyo` or `rdl up --stream both` exits immediate
 ## Prerequisites
 
 - **Docker** (with the Compose v2 plugin; `docker compose version` must work)
-- **16 GB RAM** (with enough disk space for container images and TPC-H data)
+- **16 GB RAM** and about **20 GB of free disk** (container images take about 13 GB once extracted, plus TPC-H data)
 - **Rust toolchain** (only required if installing from source; version pinned in [`rust-toolchain.toml`](rust-toolchain.toml))
 
 ## Quick Start
@@ -121,6 +121,8 @@ rdl up --stream risingwave --compaction --seed tpch-sf1
 ```
 
 > Note: When `--compaction` is enabled, the compactor image is pulled from `ghcr.io/zkidp/rdl-compactor`. Set `RDL_COMPACTOR_BUILD=local` to build the image locally from `compactor/` instead.
+
+> **First run takes longer:** The first `rdl up` downloads all container images (about 13 GB once extracted; the RisingWave image alone is about 11 GB). On a fresh 4-vCPU / 16 GB cloud VM, the first full command above was ready in about 6 minutes (`350 s`, of which `256 s` went to starting RisingWave, mostly the image pull); with images already cached, the same command was ready in `94 s`. Download time depends on your network.
 
 For a smaller quick trial (using the SF0.1 dataset without compaction):
 
