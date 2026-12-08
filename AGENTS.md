@@ -68,7 +68,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 ### 测试机 `rdl-dev2`
 
 - 第二台 Linux 测试机（2026-12-09 加入），用 SSH 别名 `ssh rdl-dev2` 访问，别名和密钥在开发者本机的 `~/.ssh/config` 里。
-- 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。
+- 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。主项目 `cargo build --release -p rdl-cli` 冷编译约 23.5 分钟（2026-12-09 实测）。
 - 用途：
   - T33–T37（实时反欺诈基准）的开发、冒烟和**正式结果**都在这台机器上跑；
   - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
