@@ -12,6 +12,7 @@ mod sql;
 
 #[derive(Parser)]
 #[command(
+    version,
     about = "A zero-JVM lakehouse in a box",
     disable_help_subcommand = true
 )]
@@ -241,6 +242,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supports_version_flag() {
+        match Cli::try_parse_from(["rdl", "--version"]) {
+            Err(err) => assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion),
+            Ok(_) => panic!("expected --version to short-circuit with DisplayVersion"),
+        }
+    }
 
     #[test]
     fn lifecycle_arguments() {

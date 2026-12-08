@@ -1,0 +1,629 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Push multi-arch compactor image to GHCR (false = dry-run artifacts only)'
+        type: boolean
+        required: false
+        default: false
+      version:
+        description: 'Release version without leading v (e.g. 1.0.0); defaults to Cargo.toml version'
+        type: string
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'compactor/**'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      push_image: ${{ steps.meta.outputs.push_image }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+      rdl_compactor: ${{ steps.meta.outputs.rdl_compactor }}
+      compactor_builder: ${{ steps.meta.outputs.compactor_builder }}
+      compactor_runtime: ${{ steps.meta.outputs.compactor_runtime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release metadata and pinned compactor base images
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          cargo_version=$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version *=/ { print $2; exit }
+          ' Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "::error::Failed to read [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+
+          push_image=false
+          create_release=false
+          tag=""
+
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            tag="$REF_NAME"
+            version="${REF_NAME#v}"
+            # A tag release reuses the compactor image already published and pinned in
+            # versions.lock (docs/RELEASE.md); it never rebuilds or re-pushes the image.
+            create_release=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw_version="${INPUT_VERSION#v}"
+            version="${raw_version:-$cargo_version}"
+            if [ "$INPUT_PUBLISH" = "true" ]; then
+              push_image=true
+            fi
+          else
+            version="$cargo_version"
+          fi
+
+          if ! [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::Invalid version string: '$version'"
+            exit 1
+          fi
+
+          # Archives and image tags use $version while binaries report the Cargo version,
+          # so anything that publishes must agree with Cargo.toml.
+          if { [ "$create_release" = "true" ] || [ "$push_image" = "true" ]; } && [ "$version" != "$cargo_version" ]; then
+            echo "::error::Release version '$version' does not match Cargo.toml [workspace.package].version '$cargo_version'"
+            exit 1
+          fi
+
+          rdl_compactor=$(awk -F'"' '
+            /^\[images\]/ { in_img = 1; next }
+            /^\[/ { in_img = 0 }
+            in_img && /^rdl_compactor *=/ { print $2; exit }
+          ' versions.lock)
+          if [ "$create_release" = "true" ]; then
+            expected_prefix="ghcr.io/zkidp/rdl-compactor:${version}@sha256:"
+            if [[ "$rdl_compactor" != "$expected_prefix"* ]]; then
+              echo "::error::versions.lock [images].rdl_compactor must be pinned to ${expected_prefix}<digest> before tagging (got: '${rdl_compactor}'); see docs/RELEASE.md"
+              exit 1
+            fi
+          fi
+
+          compactor_builder=$(awk -F'"' '
+            /^\[images\]/ { in_img = 1; next }
+            /^\[/ { in_img = 0 }
+            in_img && /^compactor_builder *=/ { print $2; exit }
+          ' versions.lock)
+          compactor_runtime=$(awk -F'"' '
+            /^\[images\]/ { in_img = 1; next }
+            /^\[/ { in_img = 0 }
+            in_img && /^compactor_runtime *=/ { print $2; exit }
+          ' versions.lock)
+
+          for name in compactor_builder compactor_runtime; do
+            val="${!name}"
+            if [[ "$val" != *"@sha256:"* ]]; then
+              echo "::error::versions.lock [images].${name} must be pinned to @sha256 digest (got: '${val}')"
+              exit 1
+            fi
+          done
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "push_image=${push_image}"
+            echo "create_release=${create_release}"
+            echo "rdl_compactor=${rdl_compactor}"
+            echo "compactor_builder=${compactor_builder}"
+            echo "compactor_runtime=${compactor_runtime}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Pipeline Parameters"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Event | \`${EVENT_NAME}\` |"
+            echo "| Version | \`${version}\` |"
+            echo "| Tag | \`${tag:-none}\` |"
+            echo "| Push compactor image | \`${push_image}\` |"
+            echo "| Create draft Release | \`${create_release}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-binaries:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive_ext: tar.gz
+            exe_ext: ''
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive_ext: tar.gz
+            exe_ext: ''
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            exe_ext: '.exe'
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive_ext: tar.gz
+            exe_ext: ''
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive_ext: tar.gz
+            exe_ext: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --profile minimal --no-self-update
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" --bin rustdatalake --bin rdl
+
+      - name: Stage and package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg_dir="stage/rustdatalake-${VERSION}"
+          mkdir -p "$pkg_dir" dist
+
+          # Binaries
+          # rdl and rustdatalake are built from the same source; a hard link lets tar store
+          # the binary once, roughly halving the archive size.
+          cp "target/${TARGET}/release/rdl" "$pkg_dir/rdl"
+          chmod +x "$pkg_dir/rdl"
+          ln "$pkg_dir/rdl" "$pkg_dir/rustdatalake"
+
+          # Runtime files required by rdl subcommands (preserving relative paths)
+          cp versions.lock "$pkg_dir/versions.lock"
+          mkdir -p "$pkg_dir/deploy/sql/risingwave"
+          cp deploy/compose.yaml "$pkg_dir/deploy/compose.yaml"
+          cp deploy/compose.risingwave.yaml "$pkg_dir/deploy/compose.risingwave.yaml"
+          cp deploy/compose.compaction.yaml "$pkg_dir/deploy/compose.compaction.yaml"
+          cp deploy/.env.example "$pkg_dir/deploy/.env.example"
+          cp deploy/sql/risingwave/orders.sql "$pkg_dir/deploy/sql/risingwave/orders.sql"
+
+          mkdir -p "$pkg_dir/bench/profiles" "$pkg_dir/bench/queries" "$pkg_dir/bench/stacks"
+          cp bench/profiles/local.toml "$pkg_dir/bench/profiles/local.toml"
+          cp bench/profiles/cloud.toml "$pkg_dir/bench/profiles/cloud.toml"
+          cp -R bench/queries/tpch "$pkg_dir/bench/queries/tpch"
+          cp -R bench/stacks/j "$pkg_dir/bench/stacks/j"
+          cp -R bench/stacks/m "$pkg_dir/bench/stacks/m"
+
+          # Legal & documentation files
+          cp LICENSE NOTICE README.md "$pkg_dir/"
+          if [ -f README_ZH.md ]; then
+            cp README_ZH.md "$pkg_dir/"
+          fi
+
+          # Ensure excluded files are not packaged
+          for forbidden in compactor docs results deploy/gcp deploy/.env; do
+            if [ -e "${pkg_dir}/${forbidden}" ]; then
+              echo "::error::Forbidden path found in staging directory: ${forbidden}"
+              exit 1
+            fi
+          done
+
+          archive="dist/rustdatalake-${VERSION}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C stage "rustdatalake-${VERSION}"
+          ls -lh "$archive"
+
+      - name: Smoke test extracted archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          smoke_dir="${RUNNER_TEMP}/smoke-${TARGET}"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          tar -xzf "dist/rustdatalake-${VERSION}-${TARGET}.tar.gz" -C "$smoke_dir"
+
+          cd "${smoke_dir}/rustdatalake-${VERSION}"
+          test -f deploy/compose.yaml
+          test -f versions.lock
+          test -f LICENSE
+          test -f NOTICE
+          test -f README.md
+
+          ./rdl --version
+          ./rdl --help
+          ./rustdatalake --version
+          ./rustdatalake --help
+          ./rdl bench all --profile local --dry-run
+
+      - name: Stage and package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = "stage\rustdatalake-$env:VERSION"
+          New-Item -ItemType Directory -Force -Path $pkgDir, 'dist', "$pkgDir\deploy\sql\risingwave", "$pkgDir\bench\profiles", "$pkgDir\bench\queries", "$pkgDir\bench\stacks" | Out-Null
+
+          # Binaries
+          Copy-Item "target\$env:TARGET\release\rustdatalake.exe" "$pkgDir\rustdatalake.exe"
+          Copy-Item "target\$env:TARGET\release\rdl.exe" "$pkgDir\rdl.exe"
+
+          # Runtime files required by rdl subcommands (preserving relative paths)
+          Copy-Item 'versions.lock' "$pkgDir\versions.lock"
+          Copy-Item 'deploy\compose.yaml' "$pkgDir\deploy\compose.yaml"
+          Copy-Item 'deploy\compose.risingwave.yaml' "$pkgDir\deploy\compose.risingwave.yaml"
+          Copy-Item 'deploy\compose.compaction.yaml' "$pkgDir\deploy\compose.compaction.yaml"
+          Copy-Item 'deploy\.env.example' "$pkgDir\deploy\.env.example"
+          Copy-Item 'deploy\sql\risingwave\orders.sql' "$pkgDir\deploy\sql\risingwave\orders.sql"
+
+          Copy-Item 'bench\profiles\local.toml' "$pkgDir\bench\profiles\local.toml"
+          Copy-Item 'bench\profiles\cloud.toml' "$pkgDir\bench\profiles\cloud.toml"
+          Copy-Item -Recurse 'bench\queries\tpch' "$pkgDir\bench\queries\tpch"
+          Copy-Item -Recurse 'bench\stacks\j' "$pkgDir\bench\stacks\j"
+          Copy-Item -Recurse 'bench\stacks\m' "$pkgDir\bench\stacks\m"
+
+          # Legal & documentation files
+          Copy-Item 'LICENSE', 'NOTICE', 'README.md' $pkgDir
+          if (Test-Path 'README_ZH.md') {
+            Copy-Item 'README_ZH.md' $pkgDir
+          }
+
+          # Ensure excluded files are not packaged
+          foreach ($forbidden in @('compactor', 'docs', 'results', 'deploy\gcp', 'deploy\.env')) {
+            if (Test-Path (Join-Path $pkgDir $forbidden)) {
+              throw "Forbidden path found in staging directory: $forbidden"
+            }
+          }
+
+          $archive = "dist\rustdatalake-$env:VERSION-$env:TARGET.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $archive -Force
+          Get-Item $archive | Select-Object Name, Length
+
+      - name: Smoke test extracted archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeDir = Join-Path $env:RUNNER_TEMP "smoke-$env:TARGET"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+
+          Expand-Archive -Path "dist\rustdatalake-$env:VERSION-$env:TARGET.zip" -DestinationPath $smokeDir
+          Push-Location (Join-Path $smokeDir "rustdatalake-$env:VERSION")
+          try {
+            foreach ($required in @('deploy\compose.yaml', 'versions.lock', 'LICENSE', 'NOTICE', 'README.md')) {
+              if (-not (Test-Path $required)) {
+                throw "Missing required file in extracted archive: $required"
+              }
+            }
+
+            .\rdl.exe --version
+            if ($LASTEXITCODE -ne 0) { throw "rdl.exe --version failed with exit code $LASTEXITCODE" }
+            .\rdl.exe --help
+            if ($LASTEXITCODE -ne 0) { throw "rdl.exe --help failed with exit code $LASTEXITCODE" }
+            .\rustdatalake.exe --version
+            if ($LASTEXITCODE -ne 0) { throw "rustdatalake.exe --version failed with exit code $LASTEXITCODE" }
+            .\rustdatalake.exe --help
+            if ($LASTEXITCODE -ne 0) { throw "rustdatalake.exe --help failed with exit code $LASTEXITCODE" }
+            .\rdl.exe bench all --profile local --dry-run
+            if ($LASTEXITCODE -ne 0) { throw "rdl.exe bench --dry-run failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/rustdatalake-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  checksums:
+    needs: [prepare, build-binaries]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and package size summary
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum rustdatalake-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          {
+            echo "### Release Archives"
+            echo ""
+            echo "| File | Size (bytes) | Size (MiB) | SHA-256 |"
+            echo "| --- | ---: | ---: | --- |"
+            while read -r hash file; do
+              bytes=$(stat -c '%s' "$file")
+              mib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+              echo "| \`${file}\` | ${bytes} | ${mib} | \`${hash}\` |"
+            done < SHA256SUMS
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  compactor-build:
+    needs: [prepare]
+    if: needs.prepare.outputs.create_release != 'true'
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            os: ubuntu-22.04
+          - arch: arm64
+            platform: linux/arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.push_image == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record build start time
+        id: timer_start
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Build compactor image (dry-run, no push)
+        if: needs.prepare.outputs.push_image != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./compactor
+          file: ./compactor/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            COMPACTOR_BUILDER_IMAGE=${{ needs.prepare.outputs.compactor_builder }}
+            COMPACTOR_RUNTIME_IMAGE=${{ needs.prepare.outputs.compactor_runtime }}
+          cache-from: type=gha,scope=compactor-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=compactor-${{ matrix.arch }}
+          push: false
+          load: true
+          tags: rdl-compactor:dryrun-${{ matrix.arch }}
+
+      - name: Smoke test compactor image (dry-run)
+        if: needs.prepare.outputs.push_image != 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm "rdl-compactor:dryrun-${{ matrix.arch }}" --help
+
+      - name: Build and push compactor image by digest
+        if: needs.prepare.outputs.push_image == 'true'
+        id: build_push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./compactor
+          file: ./compactor/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            COMPACTOR_BUILDER_IMAGE=${{ needs.prepare.outputs.compactor_builder }}
+            COMPACTOR_RUNTIME_IMAGE=${{ needs.prepare.outputs.compactor_runtime }}
+          cache-from: type=gha,scope=compactor-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=compactor-${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/zkidp/rdl-compactor,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export pushed image digest
+        if: needs.prepare.outputs.push_image == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build_push.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
+
+      - name: Upload pushed image digest
+        if: needs.prepare.outputs.push_image == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compactor-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+      - name: Record compactor build duration
+        if: always()
+        env:
+          START_TS: ${{ steps.timer_start.outputs.start }}
+        run: |
+          end_ts=$(date +%s)
+          elapsed=$((end_ts - START_TS))
+          mins=$(awk -v s="$elapsed" 'BEGIN { printf "%.1f", s / 60 }')
+          {
+            echo "### Compactor Build (${{ matrix.platform }})"
+            echo ""
+            echo "- Runner: \`${{ matrix.os }}\`"
+            echo "- Mode: \`$([ "${{ needs.prepare.outputs.push_image }}" = "true" ] && echo "push-by-digest" || echo "dry-run")\`"
+            echo "- Duration: ${elapsed}s (${mins} min)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  compactor-manifest:
+    needs: [prepare, compactor-build]
+    if: needs.prepare.outputs.push_image == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: compactor-digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge native images into multi-arch manifest list
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          amd64_digest=$(tr -d '[:space:]' < digests/amd64.txt)
+          arm64_digest=$(tr -d '[:space:]' < digests/arm64.txt)
+          image="ghcr.io/zkidp/rdl-compactor"
+
+          docker buildx imagetools create \
+            -t "${image}:${VERSION}" \
+            "${image}@${amd64_digest}" \
+            "${image}@${arm64_digest}"
+
+          manifest_digest=$(docker buildx imagetools inspect \
+            --format '{{json .Manifest.Digest}}' \
+            "${image}:${VERSION}" | tr -d '"')
+
+          pinned="${image}:${VERSION}@${manifest_digest}"
+          echo "Published multi-arch compactor manifest list: ${pinned}"
+
+          {
+            echo "### Published Compactor Image (Multi-Arch Manifest List)"
+            echo ""
+            echo "- Tag: \`${image}:${VERSION}\`"
+            echo "- Manifest list digest: \`${manifest_digest}\`"
+            echo "- Pinned reference: \`${pinned}\`"
+            echo "- \`linux/amd64\` digest: \`${amd64_digest}\`"
+            echo "- \`linux/arm64\` digest: \`${arm64_digest}\`"
+            echo ""
+            echo '```toml'
+            echo "rdl_compactor = \"${pinned}\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  compactor-verify:
+    needs: [prepare]
+    if: needs.prepare.outputs.create_release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Verify the pinned compactor image is publicly pullable for both architectures
+        env:
+          IMAGE: ${{ needs.prepare.outputs.rdl_compactor }}
+        run: |
+          set -euo pipefail
+          # No registry login: this also fails if the GHCR package is still private.
+          docker buildx imagetools inspect "$IMAGE" > inspect.txt
+          grep -q 'linux/amd64' inspect.txt
+          grep -q 'linux/arm64' inspect.txt
+          {
+            echo "### Pinned Compactor Image"
+            echo ""
+            echo '```'
+            cat inspect.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: [prepare, build-binaries, checksums, compactor-verify]
+    if: needs.prepare.outputs.create_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums
+          path: dist
+
+      - name: Verify SHA256SUMS before uploading
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          release_url=$(gh release create "$TAG" \
+            --draft \
+            --title "$TAG" \
+            --generate-notes \
+            dist/rustdatalake-* \
+            dist/SHA256SUMS)
+          echo "Draft release created: ${release_url}"
+          {
+            echo "### Draft GitHub Release"
+            echo ""
+            echo "- Tag: \`${TAG}\`"
+            echo "- URL: ${release_url}"
+            echo "- Status: **Draft** (review assets and \`SHA256SUMS\`, then publish manually)"
+          } >> "$GITHUB_STEP_SUMMARY"

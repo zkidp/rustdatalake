@@ -206,20 +206,19 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
                 // Confirm/disable RisingWave built-in Iceberg compaction before starting
                 // the external compactor daemon so the two never contend on the same table.
                 compaction::ensure_risingwave_compaction_disabled(rw_enabled).await?;
+                let compactor_source = compaction::resolve_compactor_image(&versions)?;
+                compaction::prepare_compactor_image(root, &compactor_source)?;
                 let mut command = compose(root, &files, false);
                 if rw_enabled {
                     command.env("RISINGWAVE_IMAGE", versions.image("risingwave")?);
                 }
-                compaction::inject_compactor_env(&mut command, root, &versions)?;
+                compaction::inject_compactor_env(&mut command, root, &versions, &compactor_source)?;
+                command.args(["--profile", "compaction", "up", "-d"]);
+                if compactor_source.is_prebuilt() {
+                    command.arg("--no-build");
+                }
                 command
-                    .args([
-                        "--profile",
-                        "compaction",
-                        "up",
-                        "-d",
-                        "--wait",
-                        "--wait-timeout",
-                    ])
+                    .args(["--wait", "--wait-timeout"])
                     .arg(timeout.to_string());
                 execute(&mut command, "docker compose up")?;
                 step_timings.push(("compaction-compose", phase.elapsed().as_secs_f64()));
