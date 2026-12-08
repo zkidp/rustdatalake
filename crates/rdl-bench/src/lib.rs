@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod adapter;
+pub mod bank;
 pub mod compare;
 pub mod manifest;
 pub mod plan;
@@ -15,6 +16,7 @@ pub mod summary;
 pub mod tpch;
 pub mod versions;
 pub mod worker;
+pub mod workload;
 
 pub use adapter::{from_arrow_batches, from_delimited_text, from_spark_tsv, from_tpch_answer};
 pub use compare::{
@@ -63,6 +65,7 @@ pub use worker::{
     WorkerContainerSpec, WorkerEvent, WorkerRoundPlan, WorkerSchedule, remove_worker_container,
     run_worker_probe, run_worker_schedule, spawn_worker_container, worker_container_name,
 };
+pub use workload::Workload;
 
 #[derive(Debug, Error)]
 pub enum BenchError {

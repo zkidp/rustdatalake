@@ -3,17 +3,19 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use rdl_common::Config;
-use rdl_loader::{Action, Compression, Scale, WriteOptions};
+use rdl_loader::{
+    Action, BankParams, BankScale, Compression, DEFAULT_BANK_SEED, Scale, WriteOptions,
+};
 
 #[derive(Args)]
 pub(crate) struct SeedArgs {
     /// Dataset to generate and write.
     #[arg(value_enum)]
-    dataset: Dataset,
-    /// TPC-H scale factor: 0.1, 1, 10, or 100 (defaults to the dataset scale).
+    dataset: SeedDataset,
+    /// TPC-H scale factor: 0.1, 1, 10, or 100 (defaults to the dataset scale; TPC-H only).
     #[arg(long)]
     scale: Option<Scale>,
-    /// Iceberg namespace (defaults to the configured namespace).
+    /// Iceberg namespace (defaults to the configured namespace for TPC-H, `bank` for bank datasets).
     #[arg(long)]
     namespace: Option<String>,
     /// Target size per Parquet file, in bytes or with an MB/MiB suffix.
@@ -22,7 +24,7 @@ pub(crate) struct SeedArgs {
     /// Parquet compression codec.
     #[arg(long, value_enum, default_value_t = Codec::Zstd)]
     compression: Codec,
-    /// Delete existing TPC-H tables in the target namespace before rebuilding them.
+    /// Delete existing dataset tables in the target namespace before rebuilding them.
     #[arg(long)]
     replace: bool,
 }
@@ -30,7 +32,7 @@ pub(crate) struct SeedArgs {
 impl SeedArgs {
     pub(crate) fn for_dataset(dataset: Dataset) -> Self {
         Self {
-            dataset,
+            dataset: SeedDataset::from(dataset),
             scale: Some(dataset.default_scale()),
             namespace: None,
             target_file_size: rdl_loader::DEFAULT_TARGET_FILE_SIZE,
@@ -64,6 +66,30 @@ impl Dataset {
     }
 }
 
+/// Datasets accepted by `rdl seed` (`rdl up --seed` stays TPC-H only).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum SeedDataset {
+    #[value(name = "tpch-sf1")]
+    TpchSf1,
+    #[value(name = "tpch-sf0.1")]
+    TpchSf01,
+    /// Simulated bank general ledger (T29), SF1: ~1M accounts.
+    #[value(name = "bank-sf1")]
+    BankSf1,
+    /// Simulated bank general ledger (T29), SF10: ~10M accounts.
+    #[value(name = "bank-sf10")]
+    BankSf10,
+}
+
+impl From<Dataset> for SeedDataset {
+    fn from(dataset: Dataset) -> Self {
+        match dataset {
+            Dataset::TpchSf1 => Self::TpchSf1,
+            Dataset::TpchSf01 => Self::TpchSf01,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Codec {
     Zstd,
@@ -88,7 +114,13 @@ fn target_bytes(input: &str) -> Result<usize, String> {
 }
 
 pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
-    let scale = args.scale.unwrap_or_else(|| args.dataset.default_scale());
+    let tpch = match args.dataset {
+        SeedDataset::TpchSf1 => Dataset::TpchSf1,
+        SeedDataset::TpchSf01 => Dataset::TpchSf01,
+        SeedDataset::BankSf1 => return run_bank(root, &args, BankScale::Sf1).await,
+        SeedDataset::BankSf10 => return run_bank(root, &args, BankScale::Sf10).await,
+    };
+    let scale = args.scale.unwrap_or_else(|| tpch.default_scale());
     let config = Config::from_project(root).context("read lakehouse configuration")?;
     let namespace = args.namespace.as_deref().unwrap_or(&config.namespace);
     let options = WriteOptions {
@@ -115,6 +147,71 @@ pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
     })
     .await?;
     Ok(())
+}
+
+/// `rdl seed bank-sf1|bank-sf10`: generate the simulated bank ledger (posting days
+/// 2026-01-01..2026-03-31) with the fixed default seed and write it to Iceberg.
+async fn run_bank(root: &Path, args: &SeedArgs, scale: BankScale) -> Result<()> {
+    if args.scale.is_some() {
+        anyhow::bail!("--scale applies to TPC-H datasets only; use bank-sf1 or bank-sf10");
+    }
+    let config = Config::from_project(root).context("read lakehouse configuration")?;
+    let namespace = args
+        .namespace
+        .as_deref()
+        .unwrap_or(rdl_loader::BANK_NAMESPACE);
+    let options = WriteOptions {
+        target_file_size_bytes: args.target_file_size,
+        compression: args.compression.into(),
+        replace: args.replace,
+    };
+    let params = BankParams::for_scale(scale, DEFAULT_BANK_SEED);
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    rdl_loader::write_bank_with_progress(
+        &config,
+        &params,
+        rdl_loader::BANK_BASE_DAYS,
+        namespace,
+        options,
+        |table| {
+            total_rows += table.rows;
+            total_bytes += table.bytes;
+            println!(
+                "{namespace}.{}: {}, {} rows, {} bytes in {} file(s) ({:.3}s)",
+                table.table,
+                action_label(table.action),
+                table.rows,
+                table.bytes,
+                table.files,
+                table.elapsed.as_secs_f64()
+            );
+        },
+    )
+    .await?;
+    println!(
+        "bank-sf{scale} (seed {}): {total_rows} rows, {total_bytes} Parquet bytes written",
+        params.seed
+    );
+    Ok(())
+}
+
+fn action_label(action: Action) -> &'static str {
+    match action {
+        Action::Created => "Created",
+        Action::Skipped => "Skipped",
+        Action::Replaced => "Replaced",
+    }
+}
+
+impl From<Codec> for Compression {
+    fn from(codec: Codec) -> Self {
+        match codec {
+            Codec::Zstd => Self::Zstd,
+            Codec::Snappy => Self::Snappy,
+            Codec::Uncompressed => Self::Uncompressed,
+        }
+    }
 }
 
 #[cfg(test)]

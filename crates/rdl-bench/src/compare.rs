@@ -13,6 +13,9 @@ pub enum ColumnType {
     Text,
     /// ISO date string (`YYYY-MM-DD`) compared after trimming surrounding whitespace.
     Date,
+    /// Fixed-point decimal compared exactly (no tolerance) after normalizing trailing zeros.
+    /// Used by the bank workload, whose amounts are `DECIMAL` in both engines.
+    Decimal,
 }
 
 /// Engine-agnostic cell representation.
@@ -231,6 +234,10 @@ fn cells_match(expected: &Cell, actual: &Cell, col_type: ColumnType, tolerance: 
         (Cell::Value(exp), Cell::Value(act)) => match col_type {
             ColumnType::Text => exp.trim_end() == act.trim_end(),
             ColumnType::Date => exp.trim() == act.trim(),
+            ColumnType::Decimal => match (parse_decimal(exp), parse_decimal(act)) {
+                (Some(e), Some(a)) => e == a,
+                _ => false,
+            },
             ColumnType::Integer => match (exp.trim().parse::<i128>(), act.trim().parse::<i128>()) {
                 (Ok(e), Ok(a)) => e == a,
                 _ => false,
@@ -251,6 +258,7 @@ enum SortCell {
     Null,
     Integer(i128),
     Numeric(f64),
+    Decimal(i128),
     Text(String),
 }
 
@@ -260,6 +268,7 @@ impl SortCell {
             Self::Null => 0,
             Self::Integer(_) => 1,
             Self::Numeric(_) => 2,
+            Self::Decimal(_) => 2,
             Self::Text(_) => 3,
         }
     }
@@ -269,6 +278,7 @@ impl SortCell {
             (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
             (Self::Numeric(a), Self::Numeric(b)) => a.total_cmp(b),
+            (Self::Decimal(a), Self::Decimal(b)) => a.cmp(b),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -291,9 +301,49 @@ fn row_sort_key(row: &[Cell], columns: &[ColumnType]) -> Vec<SortCell> {
                 ),
                 ColumnType::Text => SortCell::Text(raw.trim_end().to_owned()),
                 ColumnType::Date => SortCell::Text(raw.trim().to_owned()),
+                ColumnType::Decimal => parse_decimal(raw)
+                    .map_or_else(|| SortCell::Text(raw.trim().to_owned()), SortCell::Decimal),
             },
         })
         .collect()
+}
+
+/// Scale used to compare decimals exactly as integers.
+const DECIMAL_COMPARE_SCALE: u32 = 12;
+
+/// Parse a plain decimal string (`-123.4500`) into an integer scaled by 10^12. Exponent
+/// notation and more than 12 fractional digits are rejected so they never compare equal by
+/// accident.
+fn parse_decimal(raw: &str) -> Option<i128> {
+    let s = raw.trim();
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (int_part, frac_part) = digits.split_once('.').unwrap_or((digits, ""));
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac_part.trim_end_matches('0');
+    if frac.len() > DECIMAL_COMPARE_SCALE as usize {
+        return None;
+    }
+    let mut value: i128 = 0;
+    for b in int_part.bytes() {
+        value = value.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    let mut scaled = value.checked_mul(10i128.pow(DECIMAL_COMPARE_SCALE))?;
+    let mut unit = 10i128.pow(DECIMAL_COMPARE_SCALE);
+    for b in frac.bytes() {
+        unit /= 10;
+        scaled = scaled.checked_add(i128::from(b - b'0') * unit)?;
+    }
+    Some(if negative { -scaled } else { scaled })
 }
 
 fn cmp_sort_rows(a: &[SortCell], b: &[SortCell]) -> Ordering {
@@ -313,7 +363,10 @@ fn format_row(row: &[Cell], columns: &[ColumnType]) -> String {
             Cell::Null => "NULL".to_owned(),
             Cell::Value(s) => match col_type {
                 ColumnType::Text => s.trim_end().to_owned(),
-                ColumnType::Integer | ColumnType::Numeric | ColumnType::Date => s.trim().to_owned(),
+                ColumnType::Integer
+                | ColumnType::Numeric
+                | ColumnType::Date
+                | ColumnType::Decimal => s.trim().to_owned(),
             },
         })
         .collect::<Vec<_>>()
@@ -490,6 +543,45 @@ mod tests {
                 first_diff_row: 1,
                 ..
             }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+
+    fn rs(values: &[&str]) -> ResultSet {
+        ResultSet::new(
+            vec![ColumnType::Decimal],
+            values
+                .iter()
+                .map(|v| vec![Cell::Value((*v).to_owned())])
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn decimal_compares_exactly_and_ignores_trailing_zeros() {
+        assert_eq!(parse_decimal("-12.3400"), Some(-12_340_000_000_000));
+        assert_eq!(parse_decimal("0.00"), parse_decimal("-0"));
+        assert_eq!(parse_decimal("1E3"), None);
+        assert_eq!(
+            compare_results(
+                &rs(&["1.50", "2"]),
+                &rs(&["2.00", "1.5"]),
+                OrderMode::Unordered
+            ),
+            QueryStatus::Match
+        );
+        // A one-cent difference is a mismatch even on a large amount (no tolerance).
+        assert!(matches!(
+            compare_results(
+                &rs(&["123456789012.01"]),
+                &rs(&["123456789012.02"]),
+                OrderMode::Ordered
+            ),
+            QueryStatus::Mismatch { .. }
         ));
     }
 }

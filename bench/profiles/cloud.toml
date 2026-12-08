@@ -64,3 +64,11 @@ memory_mb = 1024
 [limits.stacks.j.spark]
 cpus = 5.50
 memory_mb = 20480
+
+# Bank workload (T29): the `r/spill` configuration gives the DataFusion session a FairSpillPool
+# capped at this fraction of `[limits.stacks.r.datafusion].memory_mb` and a spill directory
+# inside the worker container. The same settings apply to every scale; queries are never tuned
+# individually.
+[bank]
+spill_memory_fraction = 0.6
+spill_dir = "/tmp/rdl-spill"

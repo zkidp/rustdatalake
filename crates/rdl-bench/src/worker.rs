@@ -12,6 +12,7 @@ use tokio::process::{Child, Command};
 use crate::{
     BenchError,
     adapter::from_arrow_batches,
+    bank::{self, SpillConfig},
     compare::ResultSet,
     plan::StackKind,
     profile::ServiceLimit,
@@ -30,6 +31,19 @@ pub struct WorkerRoundPlan {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkerSchedule {
     pub rounds: Vec<WorkerRoundPlan>,
+    /// Bank workload options; `None` runs TPC-H exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<BankWorkerOptions>,
+}
+
+/// Bank workload options for one worker invocation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BankWorkerOptions {
+    /// Ledger day the job describes (90 = base day, 91 = incremental day).
+    pub as_of_day: u32,
+    /// `r/spill`: bounded memory pool and spill directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill: Option<SpillConfig>,
 }
 
 /// NDJSON event streamed by `rdl bench-worker` on stdout.
@@ -54,6 +68,20 @@ pub enum WorkerEvent {
         wall_ms: f64,
         result_set: Option<ResultSet>,
         error: Option<String>,
+    },
+    /// Bank workload only: emitted right before a query starts so the parent can sample
+    /// the cgroups at the query boundary.
+    QueryStart {
+        round: u32,
+        qid: u8,
+    },
+    /// Bank workload only: executed-plan metrics of the query just reported.
+    QueryMetrics {
+        round: u32,
+        qid: u8,
+        spill_count: u64,
+        spilled_bytes: u64,
+        joins: String,
     },
     RoundEnd {
         round: u32,
@@ -84,7 +112,10 @@ pub async fn run_worker_schedule<F>(
 where
     F: FnMut(&WorkerEvent) -> Result<(), BenchError>,
 {
-    let ctx = rdl_sql::connect(config).await?;
+    let mut ctx = rdl_sql::connect(config).await?;
+    if let Some(spill) = schedule.bank.as_ref().and_then(|b| b.spill.as_ref()) {
+        ctx = bank::with_spill(&ctx, spill)?;
+    }
     let target_partitions = ctx.state().config().target_partitions();
     let available_parallelism = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -105,6 +136,26 @@ where
         })?;
 
         for &qid in &round_plan.queries {
+            if let Some(bank_options) = &schedule.bank {
+                emit(&WorkerEvent::QueryStart {
+                    round: round_plan.round,
+                    qid,
+                })?;
+                let (event, metrics) = execute_bank_worker_query(
+                    &ctx,
+                    queries_dir,
+                    round_plan.round,
+                    qid,
+                    bank_options.as_of_day,
+                    query_timeout,
+                )
+                .await;
+                emit(&event)?;
+                if let Some(metrics) = metrics {
+                    emit(&metrics)?;
+                }
+                continue;
+            }
             let event =
                 execute_worker_query(&ctx, queries_dir, round_plan.round, qid, query_timeout).await;
             emit(&event)?;
@@ -116,6 +167,122 @@ where
     }
 
     Ok(())
+}
+
+/// Execute one bank step and return its `Query` event plus a `QueryMetrics` event. P8 is the
+/// write-back: its result is the number of rows the insert added to `bank.pnl_daily` for the
+/// as-of date (counted before and after, outside the timed section).
+async fn execute_bank_worker_query(
+    ctx: &rdl_sql::SessionContext,
+    queries_dir: &Path,
+    round: u32,
+    qid: u8,
+    as_of_day: u32,
+    query_timeout: Duration,
+) -> (WorkerEvent, Option<WorkerEvent>) {
+    let failed = |wall_ms: f64, error: String| {
+        (
+            WorkerEvent::Query {
+                round,
+                qid,
+                plan_ms: None,
+                exec_ms: None,
+                wall_ms,
+                result_set: None,
+                error: Some(error),
+            },
+            None,
+        )
+    };
+    let query = match bank::bank_query(qid) {
+        Ok(q) => q,
+        Err(err) => return failed(0.0, err.to_string()),
+    };
+    let sql = match bank::load_bank_sql(queries_dir, query, as_of_day) {
+        Ok(sql) => sql,
+        Err(err) => return failed(0.0, err.to_string()),
+    };
+    let count_rows = |batches: &[arrow_array::RecordBatch]| -> Result<i64, BenchError> {
+        let rs = from_arrow_batches(batches)?;
+        match rs.rows.first().and_then(|r| r.first()) {
+            Some(crate::compare::Cell::Value(v)) => v
+                .parse::<i64>()
+                .map_err(|e| BenchError::Config(format!("invalid count `{v}`: {e}"))),
+            _ => Err(BenchError::Config("count query returned no rows".into())),
+        }
+    };
+    let before = if query.writes {
+        match bank::execute_with_metrics(ctx, &bank::pnl_daily_count_sql(as_of_day)).await {
+            Ok(exec) => match count_rows(&exec.batches) {
+                Ok(n) => Some(n),
+                Err(err) => return failed(0.0, format!("pre-insert count: {err}")),
+            },
+            Err(err) => return failed(0.0, format!("pre-insert count: {err}")),
+        }
+    } else {
+        None
+    };
+
+    let wall_t0 = Instant::now();
+    let outcome = tokio::time::timeout(query_timeout, bank::execute_with_metrics(ctx, &sql)).await;
+    let wall_ms = wall_t0.elapsed().as_secs_f64() * 1_000.0;
+    let exec = match outcome {
+        Err(_) => {
+            return failed(
+                wall_ms,
+                format!("timed out after {}s", query_timeout.as_secs()),
+            );
+        }
+        Ok(Err(err)) => return failed(wall_ms, err.to_string()),
+        Ok(Ok(exec)) => exec,
+    };
+    let metrics = WorkerEvent::QueryMetrics {
+        round,
+        qid,
+        spill_count: exec.spill_count,
+        spilled_bytes: exec.spilled_bytes,
+        joins: exec.joins.clone(),
+    };
+    let result_set = match before {
+        Some(before) => {
+            let after = match bank::execute_with_metrics(ctx, &bank::pnl_daily_count_sql(as_of_day))
+                .await
+            {
+                Ok(e) => count_rows(&e.batches),
+                Err(err) => Err(err),
+            };
+            after.map(|after| {
+                ResultSet::new(
+                    vec![crate::compare::ColumnType::Integer],
+                    vec![vec![crate::compare::Cell::Value(
+                        (after - before).to_string(),
+                    )]],
+                )
+            })
+        }
+        None => from_arrow_batches(&exec.batches),
+    };
+    let event = match result_set {
+        Ok(rs) => WorkerEvent::Query {
+            round,
+            qid,
+            plan_ms: Some(exec.plan_ms),
+            exec_ms: Some(exec.exec_ms),
+            wall_ms,
+            result_set: Some(rs),
+            error: None,
+        },
+        Err(err) => WorkerEvent::Query {
+            round,
+            qid,
+            plan_ms: Some(exec.plan_ms),
+            exec_ms: Some(exec.exec_ms),
+            wall_ms,
+            result_set: None,
+            error: Some(err.to_string()),
+        },
+    };
+    (event, Some(metrics))
 }
 
 async fn execute_worker_query(
@@ -236,6 +403,8 @@ pub struct WorkerContainerSpec<'a> {
     pub limit: &'a ServiceLimit,
     pub config: &'a Config,
     pub query_timeout_secs: u64,
+    /// Sub-directory of `bench/queries` passed as `--queries-dir` (`tpch` or `bank`).
+    pub queries_subdir: &'a str,
 }
 
 /// Spawn a cgroup-constrained `rdl bench-worker` container (`docker run --rm --cpus ... --memory ... --memory-swap ... --network host`).
@@ -311,7 +480,7 @@ pub fn spawn_worker_container(
         "/usr/local/bin/rdl",
         "bench-worker",
         "--queries-dir",
-        "/bench/queries/tpch",
+        &format!("/bench/queries/{}", spec.queries_subdir),
         "--timeout-secs",
         &spec.query_timeout_secs.to_string(),
     ]);

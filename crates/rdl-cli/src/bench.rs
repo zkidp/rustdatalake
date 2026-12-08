@@ -7,9 +7,9 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use rdl_bench::{
-    BenchError, BenchOptions, ReportOptions, StackSelection, WorkerSchedule, backfill_image_sizes,
-    format_comparison_markdown, format_summary_table, generate_report, prepare_bench,
-    run_prepared_bench, run_worker_probe, run_worker_schedule,
+    BenchError, BenchOptions, ReportOptions, StackSelection, WorkerSchedule, Workload,
+    backfill_image_sizes, format_comparison_markdown, format_summary_table, generate_report,
+    prepare_bench, run_prepared_bench, run_worker_probe, run_worker_schedule,
 };
 use rdl_common::Config;
 
@@ -27,13 +27,17 @@ enum BenchCommand {
     J(BenchRunArgs),
     /// Benchmark Stack M (ablation: MinIO + Lakekeeper + DataFusion).
     M(BenchRunArgs),
-    /// Benchmark all stacks (R, M, J default & tuned).
+    /// Benchmark all stacks (R, M, J default & tuned; plus R spill for the bank workload).
+    #[command(alias = "run")]
     All(BenchRunArgs),
     /// Generate SVG charts and Markdown report from a benchmark results directory.
     Report(BenchReportArgs),
     /// Recompute compressed image download sizes from manifest.json and rewrite summary.csv.
     #[command(name = "backfill-image-sizes")]
     BackfillImageSizes(BackfillImageSizesArgs),
+    /// Re-derive Stack J spill bytes and join operators in bank_queries.csv from the saved Spark event logs.
+    #[command(name = "bank-spark-attribution")]
+    BankSparkAttribution(BackfillImageSizesArgs),
 }
 
 #[derive(Args)]
@@ -50,6 +54,12 @@ struct BenchRunArgs {
     /// Override idle wait duration in seconds (defaults to profile setting, 300s).
     #[arg(long)]
     idle_wait_secs: Option<u64>,
+    /// Workload: `tpch` (22 TPC-H queries, default) or `bank` (T29 daily P&L job P1-P12).
+    #[arg(long, value_enum, default_value_t = WorkloadArg::Tpch)]
+    workload: WorkloadArg,
+    /// Override the profile's scale factors (repeatable, e.g. `--scale 10`).
+    #[arg(long = "scale")]
+    scales: Vec<String>,
     /// Print the deterministic execution plan without starting containers.
     #[arg(long)]
     dry_run: bool,
@@ -90,6 +100,21 @@ pub(crate) struct BenchWorkerArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum WorkloadArg {
+    Tpch,
+    Bank,
+}
+
+impl From<WorkloadArg> for Workload {
+    fn from(arg: WorkloadArg) -> Self {
+        match arg {
+            WorkloadArg::Tpch => Self::Tpch,
+            WorkloadArg::Bank => Self::Bank,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
     Local,
     Cloud,
@@ -111,6 +136,14 @@ pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
         BenchCommand::M(run_args) => run_bench(root, StackSelection::M, run_args),
         BenchCommand::All(run_args) => run_bench(root, StackSelection::All, run_args),
         BenchCommand::Report(report_args) => run_report(report_args),
+        BenchCommand::BankSparkAttribution(attr_args) => {
+            let queries_dir = root.join("bench").join("queries").join("bank");
+            let n =
+                rdl_bench::bank::reattribute_spark_event_logs(&attr_args.results_dir, &queries_dir)
+                    .context("re-attribute Spark event logs")?;
+            println!("Attributed {n} Stack J query rows; original kept as bank_queries.csv.orig");
+            Ok(())
+        }
         BenchCommand::BackfillImageSizes(backfill_args) => {
             run_backfill_image_sizes(root, backfill_args)
         }
@@ -176,13 +209,16 @@ fn run_bench(root: &Path, selection: StackSelection, args: BenchRunArgs) -> Resu
         output_dir_override: args.output,
         idle_wait_override_secs: args.idle_wait_secs,
         dry_run: args.dry_run,
+        workload: args.workload.into(),
+        scales_override: (!args.scales.is_empty()).then(|| args.scales.clone()),
     };
 
     // Prepare stack configs while single-threaded before starting the Tokio runtime.
     let prepared = prepare_bench(&options).context("prepare benchmark session")?;
 
     println!(
-        "Benchmark profile={} seed={} limits={} CPUs / {} GiB",
+        "Benchmark workload={} profile={} seed={} limits={} CPUs / {} GiB",
+        prepared.workload,
         prepared.profile.name,
         prepared.profile.seed,
         prepared.profile.limits.cpus,
@@ -199,7 +235,10 @@ fn run_bench(root: &Path, selection: StackSelection, args: BenchRunArgs) -> Resu
         );
         for (round_idx, queries) in scheduled.round_queries.iter().enumerate() {
             let label = if round_idx == 0 { "cold" } else { "warm" };
-            let order: Vec<String> = queries.iter().map(|q| format!("q{q:02}")).collect();
+            let order: Vec<String> = queries
+                .iter()
+                .map(|q| prepared.workload.query_name(*q))
+                .collect();
             println!("     round {round_idx} ({label}): {}", order.join(" "));
         }
     }
