@@ -34,6 +34,7 @@ iceberg-datafusion = "0.11.0" # apache/iceberg-rust v0.11.0 (依赖 datafusion ^
 iceberg-storage-opendal = "0.11.0" # apache/iceberg-rust v0.11.0 (S3 FileIO 实现，0.11.0 独立成 crate)
 datafusion = "54.2.0" # apache/datafusion 54.2.0（与 iceberg-datafusion 0.11.0 兼容的 54.x 最新版）
 tpchgen = "4.0.0" # datafusion-contrib/tpcgen-rs v4.0.0（零依赖核心生成器；不直接引入 tpchgen-arrow 4.0.0 以避开 arrow 59/60 与 arrow 58.4 冲突）
+hive_metastore = "0.4.0" # Xuanwo/hive_metastore_rs v0.4.0 (pure-Rust HMS Thrift client for `rdl migrate` discovery, T27; Kerberos companion crate not used, D10)
 
 [git_crates]
 # nimtable/iceberg-compaction 尚未发布到 crates.io，仅支持 git 依赖；且其依赖 risingwavelabs/iceberg-rust fork 与 nightly 工具链（见 docs/research.md Q8）。

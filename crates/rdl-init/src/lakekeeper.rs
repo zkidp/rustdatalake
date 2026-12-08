@@ -7,6 +7,8 @@ use crate::{InitError, Result, StepOutcome, api_url};
 const BOOTSTRAP: &[&str] = &["management", "v1", "bootstrap"];
 const WAREHOUSES: &[&str] = &["management", "v1", "warehouse"];
 const BOOTSTRAPPED: &str = "CatalogAlreadyBootstrapped";
+/// Bucket behind the warehouse that `rdl init` creates.
+pub const DEFAULT_BUCKET: &str = "lake";
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -24,11 +26,21 @@ pub struct CreateWarehouseRequest<'a> {
 }
 
 impl<'a> CreateWarehouseRequest<'a> {
+    /// The `rdl init` warehouse: `config.warehouse` backed by the `lake` bucket.
     pub fn new(config: &'a Config) -> Self {
+        Self::for_bucket(config, &config.warehouse, DEFAULT_BUCKET)
+    }
+
+    /// A warehouse named `warehouse_name` with the same storage settings as the
+    /// `rdl init` warehouse, backed by `bucket` instead of `lake`.
+    pub fn for_bucket(config: &'a Config, warehouse_name: &'a str, bucket: &str) -> Self {
         let (access, secret) = config.s3_credentials();
         Self {
-            warehouse_name: &config.warehouse,
-            storage_profile: StorageProfile::s3(config.warehouse_s3_endpoint.as_str()),
+            warehouse_name,
+            storage_profile: StorageProfile::s3_bucket(
+                config.warehouse_s3_endpoint.as_str(),
+                bucket,
+            ),
             storage_credential: StorageCredential {
                 kind: CredentialType {
                     storage_type: "s3".into(),
@@ -59,11 +71,16 @@ struct StorageProfile {
 }
 
 impl StorageProfile {
+    #[cfg(test)]
     fn s3(endpoint: &str) -> Self {
+        Self::s3_bucket(endpoint, DEFAULT_BUCKET)
+    }
+
+    fn s3_bucket(endpoint: &str, bucket: &str) -> Self {
         Self {
             kind: "s3".into(),
             flavor: Some("s3-compat".into()),
-            bucket: Some("lake".into()),
+            bucket: Some(bucket.into()),
             region: Some(S3_REGION.into()),
             endpoint: Some(endpoint.trim_end_matches('/').into()),
             path_style_access: Some(true),

@@ -122,7 +122,7 @@ pub enum InitError {
     #[error("cannot {operation} S3 bucket {bucket}: {reason}")]
     Bucket {
         operation: &'static str,
-        bucket: &'static str,
+        bucket: String,
         reason: String,
     },
     #[error("Lakekeeper {operation}: {source}")]
@@ -181,38 +181,10 @@ pub async fn step_buckets_with_health(
         &segments,
     )
     .await?;
-    let s3 = config.s3();
     let mut created = false;
-    for bucket in ["lake", "stream-state"] {
-        // RustFS can return 200 for a repeated CreateBucket in us-east-1.
-        match s3.head_bucket().bucket(bucket).send().await {
-            Ok(_) => continue,
-            Err(error)
-                if error
-                    .raw_response()
-                    .is_some_and(|response| response.status().as_u16() == 404) => {}
-            Err(error) => {
-                return Err(InitError::Bucket {
-                    operation: "check",
-                    bucket,
-                    reason: s3_error_code(&error),
-                });
-            }
-        }
-        match s3.create_bucket().bucket(bucket).send().await {
-            Ok(_) => created = true,
-            Err(error) => {
-                if let Some(service) = error.as_service_error()
-                    && service.is_bucket_already_owned_by_you()
-                {
-                    continue;
-                }
-                return Err(InitError::Bucket {
-                    operation: "create",
-                    bucket,
-                    reason: s3_error_code(&error),
-                });
-            }
+    for bucket in [lakekeeper::DEFAULT_BUCKET, "stream-state"] {
+        if ensure_bucket(config, bucket).await? == StepOutcome::Created {
+            created = true;
         }
     }
     Ok(if created {
@@ -220,6 +192,68 @@ pub async fn step_buckets_with_health(
     } else {
         StepOutcome::AlreadyExists
     })
+}
+
+/// Idempotently create one bucket on the configured S3 endpoint (RustFS).
+///
+/// Unlike [`step_buckets`], this does not wait for the endpoint to become healthy.
+pub async fn ensure_bucket(config: &Config, bucket: &str) -> Result<StepOutcome> {
+    let s3 = config.s3();
+    // RustFS can return 200 for a repeated CreateBucket in us-east-1.
+    match s3.head_bucket().bucket(bucket).send().await {
+        Ok(_) => return Ok(StepOutcome::AlreadyExists),
+        Err(error)
+            if error
+                .raw_response()
+                .is_some_and(|response| response.status().as_u16() == 404) => {}
+        Err(error) => {
+            return Err(InitError::Bucket {
+                operation: "check",
+                bucket: bucket.to_owned(),
+                reason: s3_error_code(&error),
+            });
+        }
+    }
+    match s3.create_bucket().bucket(bucket).send().await {
+        Ok(_) => Ok(StepOutcome::Created),
+        Err(error) => {
+            if let Some(service) = error.as_service_error()
+                && service.is_bucket_already_owned_by_you()
+            {
+                return Ok(StepOutcome::AlreadyExists);
+            }
+            Err(InitError::Bucket {
+                operation: "create",
+                bucket: bucket.to_owned(),
+                reason: s3_error_code(&error),
+            })
+        }
+    }
+}
+
+/// Idempotently create (or verify) a warehouse named after `bucket`, with the same
+/// storage settings as the `rdl init` warehouse but backed by `bucket`.
+pub async fn ensure_warehouse_for_bucket(config: &Config, bucket: &str) -> Result<StepOutcome> {
+    lakekeeper::Lakekeeper::new(config.http(), &config.lakekeeper_url)
+        .ensure_warehouse(
+            bucket,
+            &lakekeeper::CreateWarehouseRequest::for_bucket(config, bucket, bucket),
+        )
+        .await
+}
+
+/// Idempotently create a single-level namespace in the named warehouse.
+pub async fn ensure_namespace_in(
+    config: &Config,
+    warehouse: &str,
+    namespace: &str,
+) -> Result<StepOutcome> {
+    let catalog = lakekeeper::Lakekeeper::new(config.http(), &config.lakekeeper_url);
+    let id = catalog
+        .warehouse_id(warehouse)
+        .await?
+        .ok_or_else(|| InitError::WarehouseMissing(warehouse.to_owned()))?;
+    catalog.ensure_namespace(&id, namespace).await
 }
 
 pub async fn step_bootstrap(config: &Config) -> Result<StepOutcome> {

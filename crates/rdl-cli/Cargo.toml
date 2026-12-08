@@ -12,6 +12,7 @@ rdl-bench = { path = "../rdl-bench" }
 rdl-common = { path = "../rdl-common" }
 rdl-init = { path = "../rdl-init" }
 rdl-loader = { path = "../rdl-loader" }
+rdl-migrate = { path = "../rdl-migrate" }
 rdl-sql = { path = "../rdl-sql" }
 rustyline = { version = "19.0.0", default-features = false, features = ["derive", "with-file-history"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -22,6 +23,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 bytes = "1"
+hive_metastore = "0.4.0"
 datafusion = "=54.2.0"
 futures = "0.3"
 http-body-util = "0.1"

@@ -27,7 +27,7 @@ jobs:
           help_output=$(target/debug/rdl --help)
           printf '%s\n' "$help_output"
           commands=$(printf '%s\n' "$help_output" | awk '/^  [a-z]+ +/ { print $1 }' | paste -sd ' ')
-          test "$commands" = 'up init seed sql compact status down bench'
+          test "$commands" = 'up init seed sql compact status down migrate bench'
           up_help=$(target/debug/rdl up --help)
           printf '%s\n' "$up_help"
           printf '%s\n' "$up_help" | grep -q -- '--seed'
