@@ -610,10 +610,12 @@ jobs:
       - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot infer the repository from .git.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          release_url=$(gh release create "$TAG" \
+          release_url=$(gh release create "$TAG"             --verify-tag \
             --draft \
             --title "$TAG" \
             --generate-notes \
