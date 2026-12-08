@@ -429,7 +429,7 @@ pub async fn write_bank_with_progress(
             }
             let table = catalog.create_table(&namespace, creation).await?;
             let (rows, bytes, files) =
-                append_batches(&catalog, &table, data.batches, options).await?;
+                append_batches(&catalog, &table, data.batches, options, "rdl-bank").await?;
             Ok(BankTableReport {
                 table: name,
                 rows,
@@ -470,8 +470,14 @@ pub async fn append_bank_day(
             let ident = TableIdent::new(namespace.clone(), name.to_owned());
             let table = catalog.load_table(&ident).await?;
             let data = generator.table_days(name, day, day)?;
-            let (rows, bytes, files) =
-                append_batches(&catalog, &table, data.batches, options).await?;
+            let (rows, bytes, files) = append_batches(
+                &catalog,
+                &table,
+                data.batches,
+                options,
+                &format!("rdl-bank-day{day}"),
+            )
+            .await?;
             Ok(BankTableReport {
                 table: name,
                 rows,
@@ -495,6 +501,7 @@ async fn append_batches(
     table: &Table,
     batches: bank::BankBatches<'_>,
     options: WriteOptions,
+    file_prefix: &str,
 ) -> Result<(u64, u64, usize)> {
     let writer = ParquetWriterBuilder::new(
         writer_properties(options.compression),
@@ -505,7 +512,7 @@ async fn append_batches(
         options.target_file_size_bytes,
         table.file_io().clone(),
         DefaultLocationGenerator::new(table.metadata())?,
-        DefaultFileNameGenerator::new("rdl-bank".into(), None, DataFileFormat::Parquet),
+        DefaultFileNameGenerator::new(file_prefix.into(), None, DataFileFormat::Parquet),
     );
     let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
     let mut rows = 0;

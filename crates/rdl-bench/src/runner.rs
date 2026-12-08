@@ -845,8 +845,9 @@ where
 
     // Step 2.6 & 2.7: Run 1 cold round + warm_rounds warm rounds with 1-second container sampling.
     on_progress(&format!(
-        "  Step 6-7/8: Executing 1 cold + {} warm rounds (22 queries/round)...",
-        prepared.profile.warm_rounds
+        "  Step 6-7/8: Executing 1 cold + {} warm rounds ({} queries/round)...",
+        prepared.profile.warm_rounds,
+        prepared.workload.query_count()
     ));
     let query_timeout = Duration::from_secs(prepared.profile.query_timeout_secs);
     let mut round_samples_list: Vec<Vec<ResourceSample>> = Vec::new();

@@ -1088,6 +1088,24 @@ async fn spark_job<F>(
                     Duration::from_secs(180),
                 )
                 .await;
+                // `USE` gives the CLI prompt a database name (`spark-sql (bank)>`); the framed
+                // output parser only recognises echoed prompts that carry one.
+                let started = match started {
+                    Ok(mut s) => match s
+                        .execute(
+                            &format!("USE hms.{BANK_NAMESPACE}"),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                    {
+                        Ok(_) => Ok(s),
+                        Err(err) => {
+                            s.close().await;
+                            Err(err)
+                        }
+                    },
+                    Err(err) => Err(err),
+                };
                 match started {
                     Ok(s) => {
                         if base_day {
