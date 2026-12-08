@@ -24,8 +24,8 @@ rdl_runtime = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c56
 compactor_builder = "rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc" # Rust 1 slim-bookworm builder (installs nightly-2026-03-05 via rustup)
 compactor_runtime = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e" # Debian bookworm-slim runtime
 # 预构建 compactor 镜像（多架构 manifest list：linux/amd64 + linux/arm64，由 release.yml 发布到 GHCR）。
-# 首次发布后取消下一行注释，并把 <version> 和 <digest> 替换为 release.yml 摘要输出的实际版本号和 manifest list digest：
-# rdl_compactor = "ghcr.io/zkidp/rdl-compactor:<version>@sha256:<digest>"
+# 每次发布新版本镜像后，按 docs/RELEASE.md 更新为 release.yml 摘要输出的版本号和 manifest list digest。
+rdl_compactor = "ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:7e5e72742813c107cec9909c7581d84bbe5dfd5f85d060af379d742b1e438c12" # rdl-compactor 1.0.0 (linux/amd64 + linux/arm64, release run 47954074845)
 
 [crates]
 iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)

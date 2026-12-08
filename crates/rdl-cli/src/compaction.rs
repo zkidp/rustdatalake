@@ -774,12 +774,15 @@ mod tests {
             CompactorImageSource::LocalBuild
         );
 
-        // Current repository versions.lock has rdl_compactor commented out -> LocalBuild.
+        // The repository versions.lock pins the published GHCR image -> Prebuilt by default.
         let repo_lock = VersionsLock::parse(include_str!("../../../versions.lock")).unwrap();
-        assert_eq!(
-            resolve_compactor_image_with_override(&repo_lock, None).unwrap(),
-            CompactorImageSource::LocalBuild
-        );
+        match resolve_compactor_image_with_override(&repo_lock, None).unwrap() {
+            CompactorImageSource::Prebuilt(image) => {
+                assert!(image.starts_with("ghcr.io/zkidp/rdl-compactor:"), "{image}");
+                assert!(image.contains("@sha256:"), "{image}");
+            }
+            other => panic!("expected the pinned GHCR compactor image, got {other:?}"),
+        }
     }
 
     #[test]
