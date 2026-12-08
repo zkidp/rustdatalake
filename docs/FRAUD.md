@@ -136,6 +136,7 @@
 | `j/default` | Spark 4.1.4 Structured Streaming | Redis（foreachBatch） | 默认触发、默认状态存储 |
 | `j/tuned` | 同上 | Redis | RocksDB 状态存储、`trigger(processingTime="0 seconds")`、小 shuffle 分区数等；调优项写进 profile |
 | `j/rtm`（视版本而定） | Spark 实时模式 | Redis | Spark 4.1 是否已提供 Structured Streaming 的低时延实时模式，须核实官方文档和发布说明；可用就加这一组，不可用就在报告中说明 |
+| `j/tuned-kafka` | Spark 4.1.4，配置同 `j/tuned` | Redis | 消息队列换成 Apache Kafka（方案 B 整栈对照），其余组都用 Redpanda |
 
 RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置，记为 `r/direct-default`、`r/direct-tuned`，`r/redis` 只跑调优配置。
 
@@ -151,7 +152,11 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 | B. R 用 Redpanda，J 用 Apache Kafka | 贴近两边各自的真实部署 | 时延差异里混进了消息队列的差异 |
 | C. 两栈都用 Apache Kafka | 贴近 Hadoop 用户现状 | rustdatalake 栈里多了一个 JVM |
 
-建议主对比用 A，再加一组 B 作为"整栈对比"，单独列出。**这一点由开发者确定。**
+**结论（开发者 2026-12-09 确定）：主对比用 A，另加 B 作为整栈对照。**
+
+- A 下全部对比组都用同一个 Redpanda，引擎之间的时延和资源差别只来自引擎。
+- B 只需要多跑 Spark 一侧：新增组 `j/tuned-kafka`，与 `j/tuned` 配置相同，只把消息队列换成 Apache Kafka（KRaft 模式，不用 ZooKeeper，镜像版本固定在 `versions.lock`）。R 一侧在 B 下仍是 Redpanda，直接复用 A 的 `r/direct-tuned` 结果。
+- 报告中 A 和 B 分开列表：A 回答"引擎差多少"，B 回答"Hadoop 用户换过来，整栈差多少"。Kafka 和 Redpanda 自身的资源占用单独列出。
 
 ## 运行
 
@@ -166,7 +171,7 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 | --- | --- | --- |
 | T33 公共部分 | 发生器（定速开环、HdrHistogram、探针、标签）、判定服务（Rust，axum，规则加逻辑回归，可切换特征存储后端）、Redpanda 与 Redis 的 compose、分桶一致性与判定一致性检查、`rdl bench fraud` 子命令骨架和结果格式 | 无 |
 | T34 R 栈实现 | RisingWave 从 Redpanda 读取、分桶物化视图、PG 点查、Redis sink、Iceberg sink；`r/direct`、`r/redis` 两组；本机冒烟 | T33 |
-| T35 Spark 基线 | Spark Structured Streaming 分桶聚合、foreachBatch 写 Redis、Iceberg 写入 HMS；`j/default`、`j/tuned`，以及核实后的 `j/rtm`；本机冒烟 | T33（可与 T34 并行） |
+| T35 Spark 基线 | Spark Structured Streaming 分桶聚合、foreachBatch 写 Redis、Iceberg 写入 HMS；`j/default`、`j/tuned`、`j/tuned-kafka`（Apache Kafka KRaft compose），以及核实后的 `j/rtm`；本机冒烟 | T33（可与 T34 并行） |
 | T36 正式运行与报告 | 云上运行全部组和档位，`rdl bench report` 增加时延分布图、新鲜度图、吞吐与资源图，写报告 | T34、T35，并经开发者批准上云 |
 
 ## 风险
@@ -178,6 +183,6 @@ RisingWave 同样分默认和调优（`barrier_interval_ms` 等）两种配置�
 
 ## 待开发者确定
 
-1. 消息队列：方案 A（两栈都用 Redpanda）作为主对比，再加 B 作为整栈对比。是否同意？
+1. ~~消息队列~~：已确定（2026-12-09），A 为主，B 对照。
 2. 正式结果是否上云，以及预算上限。
 3. 是否需要 Flink 基线。本设计只对比 Spark；如果需要 Flink，在 T35 之后加一张卡。
