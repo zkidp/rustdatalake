@@ -134,27 +134,56 @@ public final class FlinkMetricsSampler {
                                 vNode.put("max_backpressure_ratio", maxBpRatio);
                                 vNode.put("max_busy_ratio", maxBusyRatio);
 
-                                // Subtask aggregated metrics
-                                JsonNode metrics = getJson(
-                                        http,
-                                        baseUrl + "/jobs/" + jid + "/vertices/" + vid
-                                                + "/subtasks/metrics?get=numRecordsInPerSecond,numRecordsOutPerSecond,currentInputWatermark,currentOutputWatermark");
-                                double inRateSum = 0.0;
-                                double outRateSum = 0.0;
+                                // Cumulative records from job vertex details (always populated in Flink REST API)
+                                JsonNode vm = v.path("metrics");
+                                long readRecords = vm.path("read-records").asLong(0L);
+                                long writeRecords = vm.path("write-records").asLong(0L);
+                                VertexAgg agg = vertexAggs.computeIfAbsent(vname, k -> new VertexAgg(vname, parallelism));
+                                double inRateSum = agg.deltaRateIn(readRecords, nowMs);
+                                double outRateSum = agg.deltaRateOut(writeRecords, nowMs);
+
+                                // Discover watermark & rate metric IDs on this vertex (Flink prefixes subtask/operator names)
                                 long minInputWm = Long.MIN_VALUE;
                                 long minOutputWm = Long.MIN_VALUE;
-                                if (metrics != null && metrics.isArray()) {
-                                    for (JsonNode m : metrics) {
-                                        String mid = m.path("id").asText("");
-                                        switch (mid) {
-                                            case "numRecordsInPerSecond" -> inRateSum = m.path("sum").asDouble(0.0);
-                                            case "numRecordsOutPerSecond" -> outRateSum = m.path("sum").asDouble(0.0);
-                                            case "currentInputWatermark" -> minInputWm = m.path("min").asLong(Long.MIN_VALUE);
-                                            case "currentOutputWatermark" -> minOutputWm = m.path("min").asLong(Long.MIN_VALUE);
-                                            default -> {}
+                                JsonNode allMetricIds = getJson(
+                                        http, baseUrl + "/jobs/" + jid + "/vertices/" + vid + "/metrics");
+                                if (allMetricIds != null && allMetricIds.isArray()) {
+                                    StringBuilder wmQuery = new StringBuilder();
+                                    for (JsonNode midNode : allMetricIds) {
+                                        String mid = midNode.path("id").asText("");
+                                        if (mid.endsWith(".currentInputWatermark")
+                                                || mid.endsWith(".currentOutputWatermark")) {
+                                            if (wmQuery.length() > 0) {
+                                                wmQuery.append(',');
+                                            }
+                                            wmQuery.append(java.net.URLEncoder.encode(mid, StandardCharsets.UTF_8));
+                                        }
+                                    }
+                                    if (wmQuery.length() > 0) {
+                                        JsonNode wmVals = getJson(
+                                                http,
+                                                baseUrl + "/jobs/" + jid + "/vertices/" + vid
+                                                        + "/metrics?get=" + wmQuery);
+                                        if (wmVals != null && wmVals.isArray()) {
+                                            for (JsonNode m : wmVals) {
+                                                String mid = m.path("id").asText("");
+                                                long val = parseLongSafe(m.path("value").asText(""));
+                                                if (val > 0 && val < Long.MAX_VALUE / 2) {
+                                                    if (mid.endsWith(".currentInputWatermark")) {
+                                                        minInputWm = (minInputWm == Long.MIN_VALUE)
+                                                                ? val : Math.min(minInputWm, val);
+                                                    } else if (mid.endsWith(".currentOutputWatermark")) {
+                                                        minOutputWm = (minOutputWm == Long.MIN_VALUE)
+                                                                ? val : Math.min(minOutputWm, val);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
+
+                                vNode.put("read_records", readRecords);
+                                vNode.put("write_records", writeRecords);
                                 vNode.put("records_in_per_sec", inRateSum);
                                 vNode.put("records_out_per_sec", outRateSum);
                                 long inputWmLagMs = (minInputWm > 0 && minInputWm < Long.MAX_VALUE / 2)
@@ -169,8 +198,6 @@ public final class FlinkMetricsSampler {
                                 vNode.put("output_watermark_lag_ms", outputWmLagMs);
 
                                 vertsOut.add(vNode);
-
-                                VertexAgg agg = vertexAggs.computeIfAbsent(vname, k -> new VertexAgg(vname, parallelism));
                                 agg.record(maxBpRatio, maxBusyRatio, inRateSum, outRateSum, inputWmLagMs, outputWmLagMs);
                             }
                         }
@@ -291,10 +318,23 @@ public final class FlinkMetricsSampler {
         }
     }
 
+    private static long parseLongSafe(String s) {
+        try {
+            return Long.parseLong(s.trim());
+        } catch (Exception e) {
+            return Long.MIN_VALUE;
+        }
+    }
+
     private static final class VertexAgg {
         final String name;
         final int parallelism;
         int n = 0;
+        long prevTsMs = -1;
+        long prevRead = 0;
+        long prevWrite = 0;
+        long lastRead = 0;
+        long lastWrite = 0;
         double sumBp = 0.0;
         double maxBp = 0.0;
         double maxBusy = 0.0;
@@ -312,6 +352,25 @@ public final class FlinkMetricsSampler {
         VertexAgg(String name, int parallelism) {
             this.name = name;
             this.parallelism = parallelism;
+        }
+
+        double deltaRateIn(long readRecords, long nowMs) {
+            lastRead = readRecords;
+            if (prevTsMs < 0 || nowMs <= prevTsMs) {
+                return 0.0;
+            }
+            return Math.max(0L, readRecords - prevRead) * 1000.0 / (nowMs - prevTsMs);
+        }
+
+        double deltaRateOut(long writeRecords, long nowMs) {
+            lastWrite = writeRecords;
+            double rate = (prevTsMs < 0 || nowMs <= prevTsMs)
+                    ? 0.0
+                    : Math.max(0L, writeRecords - prevWrite) * 1000.0 / (nowMs - prevTsMs);
+            prevTsMs = nowMs;
+            prevRead = lastRead;
+            prevWrite = writeRecords;
+            return rate;
         }
 
         void record(double bp, double busy, double inRate, double outRate, long inWmLag, long outWmLag) {
@@ -340,6 +399,8 @@ public final class FlinkMetricsSampler {
             o.put("name", name);
             o.put("parallelism", parallelism);
             o.put("samples", n);
+            o.put("total_read_records", lastRead);
+            o.put("total_write_records", lastWrite);
             o.put("avg_backpressure_ratio", n > 0 ? sumBp / n : 0.0);
             o.put("max_backpressure_ratio", maxBp);
             o.put("max_busy_ratio", maxBusy);

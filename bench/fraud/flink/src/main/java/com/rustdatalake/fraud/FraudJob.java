@@ -275,10 +275,8 @@ public final class FraudJob {
                 .setBootstrapServers(cfg.broker)
                 .setRecordSerializer(KafkaRecordSerializationSchema.<Alert>builder()
                         .setTopic("alerts")
-                        .setKeySerializationSchema((SerializationSchema<Alert>) a ->
-                                Long.toString(a.account_id).getBytes(StandardCharsets.UTF_8))
-                        .setValueSerializationSchema((SerializationSchema<Alert>) a ->
-                                a.toJson().getBytes(StandardCharsets.UTF_8))
+                        .setKeySerializationSchema(new AlertKeySerializer())
+                        .setValueSerializationSchema(new AlertValueSerializer())
                         .build())
                 .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
                 .build();
@@ -361,5 +359,23 @@ public final class FraudJob {
             return 0L;
         }
         return ((Number) o).longValue();
+    }
+
+    private static final class AlertKeySerializer implements SerializationSchema<Alert> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public byte[] serialize(Alert a) {
+            return Long.toString(a.account_id).getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static final class AlertValueSerializer implements SerializationSchema<Alert> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public byte[] serialize(Alert a) {
+            return a.toJson().getBytes(StandardCharsets.UTF_8);
+        }
     }
 }
