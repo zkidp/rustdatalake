@@ -231,6 +231,12 @@ configs:
         </property>
       </configuration>
 
+networks:
+  default:
+    # RFC-1123 network name without underscores (Hive 3.1.3 HiveMetaStoreClient.resolveUris
+    # reverse-resolves container hostnames and rejects underscores in Java URI).
+    name: rdl-fraud-net
+
 volumes:
   flink-minio-data:
   flink-pg-data:
