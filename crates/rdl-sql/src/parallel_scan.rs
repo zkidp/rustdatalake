@@ -12,7 +12,7 @@ use datafusion::{
         datatypes::SchemaRef as ArrowSchemaRef,
     },
     catalog::{CatalogProvider, SchemaProvider, Session},
-    common::DataFusionError,
+    common::{DataFusionError, Statistics, stats::Precision},
     datasource::{TableProvider, TableType},
     error::Result as DFResult,
     execution::{SendableRecordBatchStream, TaskContext},
@@ -316,6 +316,8 @@ impl ParallelIcebergTableProvider {
             planned_files.push(PlannedFile {
                 file_path,
                 file_size,
+                record_count: task.record_count(),
+                has_deletes: !task.deletes().is_empty(),
                 metadata,
             });
         }
@@ -330,6 +332,8 @@ impl ParallelIcebergTableProvider {
 
         let target_partitions = state.config().target_partitions().max(1);
         let partitions = distribute_row_groups(&planned_files, &all_row_groups, target_partitions);
+        let file_stats: Vec<DataFileStats> =
+            planned_files.iter().map(DataFileStats::from).collect();
 
         let requested_indices: Vec<usize> = match projection {
             Some(indices) => indices.clone(),
@@ -360,7 +364,7 @@ impl ParallelIcebergTableProvider {
             sorted_unique_roots,
             reorder_map,
             partitions,
-            planned_files.len(),
+            &file_stats,
             all_row_groups.len(),
             limit,
         );
@@ -372,6 +376,10 @@ impl ParallelIcebergTableProvider {
 struct PlannedFile {
     file_path: String,
     file_size: u64,
+    /// `record_count` of the data file from the Iceberg manifest entry.
+    record_count: Option<u64>,
+    /// Whether Iceberg planned delete files against this data file.
+    has_deletes: bool,
     metadata: Arc<ArrowReaderMetadata>,
 }
 
@@ -379,8 +387,155 @@ struct PlannedFile {
 struct PartitionFileSlice {
     file_path: String,
     file_size: u64,
+    /// Whether Iceberg planned delete files against this data file.
+    has_deletes: bool,
     metadata: Arc<ArrowReaderMetadata>,
     row_groups: Vec<usize>,
+}
+
+/// Per-data-file inputs to the scan's table-level statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DataFileStats {
+    /// `record_count` from the Iceberg manifest entry.
+    record_count: Option<u64>,
+    /// Row count summed over the Parquet footer's row groups (fallback for `record_count`).
+    footer_rows: u64,
+    /// `file_size_in_bytes` from the Iceberg manifest entry.
+    file_size_in_bytes: u64,
+    has_deletes: bool,
+}
+
+impl From<&PlannedFile> for DataFileStats {
+    fn from(file: &PlannedFile) -> Self {
+        let footer_rows = file
+            .metadata
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|rg| u64::try_from(rg.num_rows()).unwrap_or(0))
+            .sum();
+        Self {
+            record_count: file.record_count,
+            footer_rows,
+            file_size_in_bytes: file.file_size,
+            has_deletes: file.has_deletes,
+        }
+    }
+}
+
+fn to_usize(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// Rows are exact only when no delete file can remove any of them; bytes are always an estimate
+/// (Parquet bytes on storage, not the decoded Arrow size DataFusion's `total_byte_size` describes).
+fn rows_bytes_statistics(
+    rows: u64,
+    bytes: u64,
+    rows_exact: bool,
+    schema: &ArrowSchemaRef,
+) -> Statistics {
+    let rows = to_usize(rows);
+    Statistics {
+        num_rows: if rows_exact {
+            Precision::Exact(rows)
+        } else {
+            Precision::Inexact(rows)
+        },
+        total_byte_size: Precision::Inexact(to_usize(bytes)),
+        column_statistics: Statistics::unknown_column(schema),
+    }
+}
+
+/// Cap statistics at what a per-partition `limit` can emit; the result is always inexact.
+fn cap_statistics_at_limit(
+    stats: Statistics,
+    limit: Option<usize>,
+    partitions: usize,
+) -> Statistics {
+    let Some(limit) = limit else {
+        return stats;
+    };
+    let cap = limit.saturating_mul(partitions.max(1));
+    let rows = stats.num_rows.get_value().copied();
+    let num_rows = rows.map_or(Precision::Inexact(cap), |r| Precision::Inexact(r.min(cap)));
+    let total_byte_size = match (rows, stats.total_byte_size.get_value().copied()) {
+        (Some(r), Some(b)) if r > cap && r > 0 => {
+            Precision::Inexact(((b as f64) * (cap as f64) / (r as f64)) as usize)
+        }
+        (_, Some(b)) => Precision::Inexact(b),
+        (_, None) => Precision::Absent,
+    };
+    Statistics {
+        num_rows,
+        total_byte_size,
+        column_statistics: stats.column_statistics,
+    }
+}
+
+/// Table-level statistics of a scan: rows = sum of the selected data files' `record_count`
+/// (Parquet footer rows when the manifest has none), bytes = sum of `file_size_in_bytes`.
+fn table_statistics(
+    files: &[DataFileStats],
+    schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+    partitions: usize,
+) -> Statistics {
+    let rows: u64 = files
+        .iter()
+        .map(|f| f.record_count.unwrap_or(f.footer_rows))
+        .sum();
+    let bytes: u64 = files.iter().map(|f| f.file_size_in_bytes).sum();
+    let exact = !files.iter().any(|f| f.has_deletes);
+    cap_statistics_at_limit(
+        rows_bytes_statistics(rows, bytes, exact, schema),
+        limit,
+        partitions,
+    )
+}
+
+/// Inexact `1/partitions` share of whole-scan statistics.
+fn even_share(stats: &Statistics, partitions: usize) -> Statistics {
+    let n = partitions.max(1);
+    let share = |p: &Precision<usize>| {
+        p.get_value()
+            .map_or(Precision::Absent, |v| Precision::Inexact(v.div_ceil(n)))
+    };
+    Statistics {
+        num_rows: share(&stats.num_rows),
+        total_byte_size: share(&stats.total_byte_size),
+        column_statistics: stats
+            .column_statistics
+            .iter()
+            .map(|_| datafusion::common::ColumnStatistics::new_unknown())
+            .collect(),
+    }
+}
+
+/// Statistics of one output partition, summed over the row groups assigned to it
+/// (footer `num_rows` and `compressed_size`).
+fn partition_statistics_of(
+    slices: &[PartitionFileSlice],
+    schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+) -> Statistics {
+    let mut rows = 0u64;
+    let mut bytes = 0u64;
+    let mut exact = true;
+    for slice in slices {
+        exact &= !slice.has_deletes;
+        let meta = slice.metadata.metadata();
+        for &rg_idx in &slice.row_groups {
+            if rg_idx >= meta.num_row_groups() {
+                exact = false;
+                continue;
+            }
+            let rg = meta.row_group(rg_idx);
+            rows = rows.saturating_add(u64::try_from(rg.num_rows()).unwrap_or(0));
+            bytes = bytes.saturating_add(u64::try_from(rg.compressed_size()).unwrap_or(0));
+        }
+    }
+    cap_statistics_at_limit(rows_bytes_statistics(rows, bytes, exact, schema), limit, 1)
 }
 
 impl fmt::Debug for PartitionFileSlice {
@@ -422,6 +577,7 @@ fn distribute_row_groups(
             slices.push(PartitionFileSlice {
                 file_path: file.file_path.clone(),
                 file_size: file.file_size,
+                has_deletes: file.has_deletes,
                 metadata: file.metadata.clone(),
                 row_groups: vec![rg_idx],
             });
@@ -532,6 +688,10 @@ pub(crate) struct ParallelIcebergScanExec {
     total_files: usize,
     total_row_groups: usize,
     limit: Option<usize>,
+    /// Whole-scan statistics (rows from manifest `record_count`, bytes from `file_size_in_bytes`).
+    statistics: Arc<Statistics>,
+    /// Per-partition statistics summed over the row groups each partition reads.
+    partition_stats: Vec<Arc<Statistics>>,
     plan_properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -546,11 +706,21 @@ impl ParallelIcebergScanExec {
         sorted_unique_roots: Vec<usize>,
         reorder_map: Vec<usize>,
         partitions: Vec<Vec<PartitionFileSlice>>,
-        total_files: usize,
+        files: &[DataFileStats],
         total_row_groups: usize,
         limit: Option<usize>,
     ) -> Self {
         let num_partitions = partitions.len().max(1);
+        let statistics = Arc::new(table_statistics(
+            files,
+            &output_schema,
+            limit,
+            num_partitions,
+        ));
+        let partition_stats = partitions
+            .iter()
+            .map(|slices| Arc::new(partition_statistics_of(slices, &output_schema, limit)))
+            .collect();
         let plan_properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(output_schema.clone()),
             Partitioning::UnknownPartitioning(num_partitions),
@@ -565,9 +735,11 @@ impl ParallelIcebergScanExec {
             sorted_unique_roots,
             reorder_map,
             partitions,
-            total_files,
+            total_files: files.len(),
             total_row_groups,
             limit,
+            statistics,
+            partition_stats,
             plan_properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -619,6 +791,19 @@ impl ExecutionPlan for ParallelIcebergScanExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    /// Statistics drive `JoinSelection` (build side and `CollectLeft`). Never errors: a partition
+    /// without its own statistics gets an even, inexact share of the whole scan.
+    fn partition_statistics(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
+        Ok(match partition {
+            None => self.statistics.clone(),
+            Some(i) => {
+                self.partition_stats.get(i).cloned().unwrap_or_else(|| {
+                    Arc::new(even_share(&self.statistics, self.partitions.len()))
+                })
+            }
+        })
     }
 
     fn execute(
@@ -1060,6 +1245,185 @@ mod tests {
             let limit_rows: usize = limit_batches.iter().map(RecordBatch::num_rows).sum();
             assert_eq!(limit_rows, 3);
         }
+    }
+
+    async fn create_id_label_table(catalog: &Arc<MemoryCatalog>, name: &str) -> Table {
+        let schema = IcebergSchema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "label",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .unwrap();
+        catalog
+            .create_table(
+                &NamespaceIdent::new("demo".to_owned()),
+                TableCreation::builder()
+                    .name(name.to_owned())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn fill_table(
+        catalog: &Arc<MemoryCatalog>,
+        table: &Table,
+        rows: i64,
+        max_rg_rows: usize,
+    ) {
+        let ids: Vec<i64> = (1..=rows).collect();
+        let labels_owned: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
+        let labels: Vec<&str> = labels_owned.iter().map(String::as_str).collect();
+        write_rows_to_table(catalog, table, ids, labels, max_rg_rows).await;
+    }
+
+    fn find_node(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.name() == name {
+            return Some(plan.clone());
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| find_node(child, name))
+    }
+
+    #[tokio::test]
+    async fn scan_reports_row_count_and_per_partition_statistics() {
+        let temp = TempDir::new().unwrap();
+        let catalog = build_memory_catalog(temp.path()).await;
+        let table = create_id_label_table(&catalog, "items").await;
+        // 20 rows with max 5 rows/RG => 4 row groups => 2 row groups per partition.
+        fill_table(&catalog, &table, 20, 5).await;
+
+        let ctx = create_session(catalog.clone(), 2, 8_192).await;
+        let plan = ctx
+            .sql("SELECT id, label FROM items")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let scan = find_node(&plan, "ParallelIcebergScanExec").expect("parallel scan");
+
+        let whole = scan.partition_statistics(None).unwrap();
+        assert_eq!(whole.num_rows, Precision::Exact(20));
+        let bytes = *whole.total_byte_size.get_value().expect("byte size");
+        assert!(bytes > 0);
+        assert!(!whole.total_byte_size.is_exact().unwrap_or(true));
+        assert_eq!(whole.column_statistics.len(), 2);
+
+        let p0 = scan.partition_statistics(Some(0)).unwrap();
+        let p1 = scan.partition_statistics(Some(1)).unwrap();
+        assert_eq!(p0.num_rows, Precision::Exact(10));
+        assert_eq!(p1.num_rows, Precision::Exact(10));
+        assert!(p0.total_byte_size.get_value().is_some_and(|b| *b > 0));
+        assert!(!p0.total_byte_size.is_exact().unwrap_or(true));
+
+        // A partition the scan does not have: an inexact even share, not an error.
+        let missing = scan.partition_statistics(Some(7)).unwrap();
+        assert_eq!(missing.num_rows, Precision::Inexact(10));
+
+        // `SELECT COUNT(*)` stays correct with exact row statistics.
+        let batches = ctx
+            .sql("SELECT COUNT(*) FROM items")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let cnt = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt, 20);
+    }
+
+    #[test]
+    fn table_statistics_sum_record_counts_and_mark_deletes_inexact() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let clean = [
+            DataFileStats {
+                record_count: Some(100),
+                footer_rows: 100,
+                file_size_in_bytes: 1_000,
+                has_deletes: false,
+            },
+            DataFileStats {
+                record_count: None,
+                footer_rows: 50,
+                file_size_in_bytes: 500,
+                has_deletes: false,
+            },
+        ];
+        let stats = table_statistics(&clean, &schema, None, 2);
+        assert_eq!(stats.num_rows, Precision::Exact(150));
+        assert_eq!(stats.total_byte_size, Precision::Inexact(1_500));
+
+        let mut with_deletes = clean;
+        with_deletes[1].has_deletes = true;
+        let stats = table_statistics(&with_deletes, &schema, None, 2);
+        assert_eq!(stats.num_rows, Precision::Inexact(150));
+        assert_eq!(stats.total_byte_size, Precision::Inexact(1_500));
+
+        // A pushed-down limit applies per partition: at most limit x partitions rows.
+        let stats = table_statistics(&clean, &schema, Some(10), 2);
+        assert_eq!(stats.num_rows, Precision::Inexact(20));
+        assert_eq!(stats.total_byte_size, Precision::Inexact(200));
+    }
+
+    #[tokio::test]
+    async fn statistics_put_the_smaller_table_on_the_hash_join_build_side() {
+        let temp = TempDir::new().unwrap();
+        let catalog = build_memory_catalog(temp.path()).await;
+        let big = create_id_label_table(&catalog, "big_facts").await;
+        fill_table(&catalog, &big, 2_000, 250).await;
+        let small = create_id_label_table(&catalog, "small_dim").await;
+        fill_table(&catalog, &small, 5, 5).await;
+
+        let ctx = create_session(catalog.clone(), 2, 8_192).await;
+        // The large table is written first, i.e. on the left (build) side of the SQL text.
+        let plan = ctx
+            .sql(
+                "SELECT b.id, s.label FROM big_facts b JOIN small_dim s ON b.id = s.id \
+                 ORDER BY b.id",
+            )
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let join = find_node(&plan, "HashJoinExec").expect("hash join");
+        let build = displayable(join.children()[0].as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            build.contains("small_dim") && !build.contains("big_facts"),
+            "expected small_dim on the build side:\n{text}"
+        );
+        assert!(
+            text.contains("mode=CollectLeft"),
+            "expected the small build side to be collected once:\n{text}"
+        );
+
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 5);
     }
 
     #[tokio::test]
