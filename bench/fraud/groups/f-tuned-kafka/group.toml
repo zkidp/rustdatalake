@@ -1,0 +1,30 @@
+# T36 Flink baseline: Plan B full-stack comparison (identical to f-tuned, Apache Kafka KRaft broker).
+name = "f-tuned-kafka"
+description = "Apache Flink 2.3.1 tuned + Apache Kafka 4.3.2 KRaft (RocksDB incremental, 15s ckpt, 5ms buffer)"
+workloads = ["w1", "w2"]
+broker = "kafka"
+feature_store = "redis"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+[[ready]]
+kind = "http"
+url = "http://127.0.0.1:18081/overview"
+
+setup = [
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "flink", "run", "-d", "/opt/flink/usrlib/fraud-flink.jar"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "--wait-running", "http://127.0.0.1:8081", "120"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-u", "0", "-d", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "http://127.0.0.1:8081", "/metrics", "f-tuned-kafka", "5000"],
+]
+
+[env]
+RDL_FLINK_GROUP = "f-tuned-kafka"
+RDL_FLINK_STATE_BACKEND = "rocksdb"
+RDL_FLINK_INCREMENTAL_CKPT = "true"
+RDL_FLINK_CHECKPOINT_INTERVAL_MS = "15000"
+RDL_FLINK_BUFFER_TIMEOUT_MS = "5"
+RDL_FLINK_PARALLELISM = "auto"
+RDL_FLINK_TASK_SLOTS = "4"
+RDL_FLINK_STATE_TTL_HOURS = "48"
+RDL_FLINK_REDIS_BATCH_SIZE = "50"
+RDL_FLINK_REDIS_FLUSH_MS = "10"

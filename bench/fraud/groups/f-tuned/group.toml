@@ -1,0 +1,37 @@
+# T36 Flink baseline: tuned configuration (Redpanda + Redis + HMS/MinIO Iceberg).
+# Tuning choices (documented in profiles/rdl-dev2.toml, profiles/rdl-dev3.toml, and T36.md):
+#   - EmbeddedRocksDB state backend with incremental checkpoints to MinIO (bounded heap, fast ckpt)
+#   - 15 s checkpoint interval (timely Iceberg commits & bounded incremental state delta)
+#   - 5 ms execution.buffer-timeout (low end-to-end record latency for feature freshness)
+#   - Parallelism matched to stack vCPUs (auto: 2 on rdl-dev2, 4 on rdl-dev3), 4 task slots
+#   - 48 h state TTL (satisfies >= 1 h W1 bucket and >= 2 d day retention without unbounded growth)
+#   - Redis sink batch size 50 / flush interval 10 ms (low freshness lag while still pipelining)
+name = "f-tuned"
+description = "Apache Flink 2.3.1 tuned (RocksDB incremental, 15s ckpt, 5ms buffer, auto parallelism, Redpanda)"
+workloads = ["w1", "w2"]
+broker = "redpanda"
+feature_store = "redis"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+[[ready]]
+kind = "http"
+url = "http://127.0.0.1:18081/overview"
+
+setup = [
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "flink", "run", "-d", "/opt/flink/usrlib/fraud-flink.jar"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "--wait-running", "http://127.0.0.1:8081", "120"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-u", "0", "-d", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "http://127.0.0.1:8081", "/metrics", "f-tuned", "5000"],
+]
+
+[env]
+RDL_FLINK_GROUP = "f-tuned"
+RDL_FLINK_STATE_BACKEND = "rocksdb"
+RDL_FLINK_INCREMENTAL_CKPT = "true"
+RDL_FLINK_CHECKPOINT_INTERVAL_MS = "15000"
+RDL_FLINK_BUFFER_TIMEOUT_MS = "5"
+RDL_FLINK_PARALLELISM = "auto"
+RDL_FLINK_TASK_SLOTS = "4"
+RDL_FLINK_STATE_TTL_HOURS = "48"
+RDL_FLINK_REDIS_BATCH_SIZE = "50"
+RDL_FLINK_REDIS_FLUSH_MS = "10"
