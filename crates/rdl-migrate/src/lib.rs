@@ -9,6 +9,11 @@
 //! - identity-mapped ("same name") copying to RustFS and registration in Lakekeeper
 //!   ([`run::run_plan`]).
 //!
+//! T28 adds read-only validation ([`validate::validate_plan`]: metadata, count and
+//! sample levels, compared through the plan's path mapping), a read-only status view
+//! ([`status::plan_status`]), and `--allow-alternative-schemes` for `s3a://` /
+//! `s3n://` tables ([`target::TargetCatalog::enable_alternative_protocols`]).
+//!
 //! The source (metastore and storage) is only ever read. Target objects are never
 //! overwritten: a same-key object of a different size blocks its table as
 //! `target-object-conflict`.
@@ -33,8 +38,10 @@ pub mod plan;
 pub mod props;
 pub mod run;
 pub mod source;
+pub mod status;
 pub mod store;
 pub mod target;
+pub mod validate;
 
 pub use error::{MigrateError, Result, StoreError};
 pub use plan::{Plan, PlanOptions, TableStatus};

@@ -89,8 +89,10 @@ async fn read(
     path: &str,
     what: &str,
 ) -> Result<bytes::Bytes, InventoryError> {
+    // `s3a://` / `s3n://` tables only get this far with --allow-alternative-schemes;
+    // the planner decides whether the scheme blocks the table.
     let class = SchemeClass::of(path);
-    if class != SchemeClass::S3 {
+    if !class.is_s3_family() {
         return Err(InventoryError::Scheme(class));
     }
     let uri = ObjectUri::parse(path)

@@ -22,6 +22,8 @@ tokio-postgres = "0.7"
 tracing = "0.1"
 
 [dev-dependencies]
+# it_migrate_validate injects faults straight into RustFS (T28); same version as rdl-migrate.
+aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 bytes = "1"
 hive_metastore = "0.4.0"
 datafusion = "=54.2.0"
