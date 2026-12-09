@@ -79,6 +79,18 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
 
+### 临时开发机 `rdl-dev3`
+
+- 第三台 Linux 机器（2026-12-10 加入），**临时使用，到 2026-12-20 为止**，之后会删除。用 SSH 别名 `ssh rdl-dev3` 访问。
+- 规格：8 vCPU、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
+- 用途：
+  - 只做开发、编译和集成测试，用来分担 `rdl-dev`、`rdl-dev2` 的排队；
+  - **不跑任何正式基准结果**：规格与 `rdl-dev`、`rdl-dev2` 不同，结果不可比；
+  - 派到这台机器的任务，卡里写 `rdl-dev` 或 `rdl-dev2` 的地方按 `rdl-dev3` 执行，报告里写明。
+- 规则与 `rdl-dev2` 相同：工作目录 `~/work/rustdatalake-Txx`；所有 Docker 操作在本机 `flock /tmp/rdl-docker.lock` 内进行，锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；同时开工的代理不超过 2 个。
+- 机器到期会被删除，上面不保留任何东西。需要留存的结果在 PR 合并前拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。
+- **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev3`。
+
 ## 上游问题：一律起草 issue
 
 本项目把发现的上游问题反馈回去，作为对开源社区的贡献。任何任务中，只要发现依赖项目（RustFS、Lakekeeper、iceberg-rust、DataFusion、RisingWave、Arroyo、iceberg-compaction、OpenDAL 等）的缺陷、性能问题、文档错误或缺失的功能，**即使已经在本项目里绕过去了，也必须起草一份上游 issue**。这是每张任务卡的默认交付物，不需要任务卡单独写明。
