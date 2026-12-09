@@ -377,6 +377,17 @@ impl ResourceSampler {
         scale: &str,
         phase: &str,
     ) -> Result<Vec<ResourceSample>, BenchError> {
+        self.sample_once_labeled(stack.as_str(), scale, phase)
+    }
+
+    /// Like [`Self::sample_once`] with a free-form stack label (used by the fraud benchmark,
+    /// whose rows are labeled by comparison group instead of `r`/`m`/`j`).
+    pub fn sample_once_labeled(
+        &mut self,
+        stack: &str,
+        scale: &str,
+        phase: &str,
+    ) -> Result<Vec<ResourceSample>, BenchError> {
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         match self.kind {
             SamplerKind::CgroupV2 => self.sample_cgroup_v2(stack, scale, phase, &ts),
@@ -386,7 +397,7 @@ impl ResourceSampler {
 
     fn sample_cgroup_v2(
         &self,
-        stack: StackKind,
+        stack: &str,
         scale: &str,
         phase: &str,
         ts: &str,
@@ -407,7 +418,7 @@ impl ResourceSampler {
             let mem_bytes = parse_cgroup_memory_current(&mem_raw)?;
             let cpu_usec = parse_cgroup_cpu_stat(&cpu_raw)?;
             out.push(ResourceSample {
-                stack: stack.as_str().to_owned(),
+                stack: stack.to_owned(),
                 scale: scale.to_owned(),
                 phase: phase.to_owned(),
                 ts: ts.to_owned(),
@@ -421,7 +432,7 @@ impl ResourceSampler {
 
     fn sample_docker_stats(
         &mut self,
-        stack: StackKind,
+        stack: &str,
         scale: &str,
         phase: &str,
         ts: &str,
@@ -482,7 +493,7 @@ impl ResourceSampler {
             *entry = entry.saturating_add(delta_usec);
 
             out.push(ResourceSample {
-                stack: stack.as_str().to_owned(),
+                stack: stack.to_owned(),
                 scale: scale.to_owned(),
                 phase: phase.to_owned(),
                 ts: ts.to_owned(),
@@ -503,8 +514,19 @@ pub struct PhaseSamplingHandle {
 
 impl PhaseSamplingHandle {
     pub fn start(
-        mut sampler: ResourceSampler,
+        sampler: ResourceSampler,
         stack: StackKind,
+        scale: String,
+        phase: String,
+        interval_dur: Duration,
+    ) -> Self {
+        Self::start_labeled(sampler, stack.as_str().to_owned(), scale, phase, interval_dur)
+    }
+
+    /// Like [`Self::start`] with a free-form stack label.
+    pub fn start_labeled(
+        mut sampler: ResourceSampler,
+        stack: String,
         scale: String,
         phase: String,
         interval_dur: Duration,
@@ -519,13 +541,13 @@ impl PhaseSamplingHandle {
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => {
-                        if let Ok(batch) = sampler.sample_once(stack, &scale, &phase) {
+                        if let Ok(batch) = sampler.sample_once_labeled(&stack, &scale, &phase) {
                             collected.extend(batch);
                         }
                         break;
                     }
                     _ = ticker.tick() => {
-                        match sampler.sample_once(stack, &scale, &phase) {
+                        match sampler.sample_once_labeled(&stack, &scale, &phase) {
                             Ok(batch) => collected.extend(batch),
                             Err(err) => tracing::debug!(error = %err, "resource sample failed"),
                         }
