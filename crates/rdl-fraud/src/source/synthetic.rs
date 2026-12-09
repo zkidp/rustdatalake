@@ -61,7 +61,8 @@ impl Default for SyntheticConfig {
             scenario_every: 2_000,
             account_id_base: 1_000_000,
             history_events: 3_000_000,
-            history_rate: 1_000.0,
+            // 3 M events spread over 30 days (the profile window).
+            history_rate: 3_000_000.0 / (30.0 * 86_400.0),
         }
     }
 }
@@ -544,7 +545,7 @@ pub fn history(cfg: &SyntheticConfig) -> Vec<Scheduled<Txn>> {
         scenario_every: u64::MAX,
         ..cfg.clone()
     };
-    let mut core = Core::<Txn>::new(hist_cfg, cfg.history_rate.max(1.0), u64::MAX, 0x4157);
+    let mut core = Core::<Txn>::new(hist_cfg, cfg.history_rate.max(1e-6), u64::MAX, 0x4157);
     let mut out = Vec::with_capacity(cfg.history_events as usize);
     while (out.len() as u64) < cfg.history_events {
         match next_event::<W1>(&mut core) {

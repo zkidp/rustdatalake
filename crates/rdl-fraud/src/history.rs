@@ -14,6 +14,8 @@ use crate::{FraudError, Result, event::Txn};
 
 /// How many devices / cities are kept per account.
 pub const TOP_N: usize = 3;
+/// Profiles cover the 30 days that end at the latest history event.
+pub const PROFILE_WINDOW_MS: i64 = 30 * 86_400_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountProfile {
@@ -46,9 +48,15 @@ pub struct Profiles {
 }
 
 impl Profiles {
+    /// Aggregate the events of the last [`PROFILE_WINDOW_MS`] (relative to the latest event).
     pub fn compute<'a>(history: impl IntoIterator<Item = &'a Txn>) -> Self {
+        let events: Vec<&Txn> = history.into_iter().collect();
+        let Some(latest) = events.iter().map(|t| t.event_time).max() else {
+            return Self::default();
+        };
+        let cutoff = latest - PROFILE_WINDOW_MS;
         let mut acc: HashMap<i64, Acc> = HashMap::new();
-        for t in history {
+        for t in events.into_iter().filter(|t| t.event_time > cutoff) {
             let a = acc.entry(t.account_id).or_default();
             a.n += 1;
             a.sum += t.amount_cents;
@@ -171,6 +179,17 @@ mod tests {
             device_id: device,
             channel: String::new(),
         }
+    }
+
+    #[test]
+    fn only_the_last_thirty_days_count() {
+        let mut old = t(1, 1_000_000, 9, 9);
+        old.event_time = 0;
+        let mut recent = t(1, 100, 5, 5);
+        recent.event_time = PROFILE_WINDOW_MS;
+        let p = Profiles::compute(&[old, recent]);
+        assert_eq!(p.get(1).map(|a| a.avg_amount_cents), Some(100));
+        assert_eq!(p.get(1).map(|a| a.devices.clone()), Some(vec![5]));
     }
 
     #[test]

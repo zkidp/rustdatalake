@@ -693,6 +693,21 @@ async fn run_tier(
             }
         }
 
+        // Every decided transaction must be in Kafka before the store can be judged settled.
+        if o.workload == WorkloadKind::W1 {
+            let pending: u64 = reqwest::Client::new()
+                .post(format!("{serve_url}/admin/flush"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            if pending > 0 {
+                return Err(FraudError::Kafka(format!(
+                    "decision service still has {pending} unacknowledged records after 60 s"
+                )));
+            }
+        }
+
         // Settle, then check.
         let store = AnyStore::connect(&store_url, 2).await?;
         let (settle_secs, _) = check::wait_settled(

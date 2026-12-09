@@ -445,8 +445,12 @@ fn cmd_check(a: CheckArgs) -> Result<()> {
     write_json(&a.results.join("check.json"), &outcome)?;
     print_outcome(&outcome);
     let offline_ok = outcome.offline_checked == 0 || outcome.offline_mismatches == 0;
-    if !outcome.tables_match() || !offline_ok {
-        bail!("MISMATCH");
+    if outcome.status() != "MATCH" || !offline_ok {
+        bail!(
+            "tables {} / offline decisions {}",
+            outcome.status(),
+            outcome.offline_status()
+        );
     }
     println!("MATCH");
     Ok(())

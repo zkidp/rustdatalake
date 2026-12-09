@@ -268,6 +268,20 @@ async fn h_dump<S: FeatureStore>(
     Ok(Json(report))
 }
 
+/// Wait (up to 60 s) until every enqueued `txn` / `decisions` record has been acknowledged by
+/// the broker. Returns the number still pending (0 on success).
+async fn h_flush<S: FeatureStore>(State(st): State<Shared<S>>) -> Json<u64> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let pending = st.txn_out.as_ref().map_or(0, AsyncProducer::pending)
+            + st.dec_out.as_ref().map_or(0, AsyncProducer::pending);
+        if pending == 0 || Instant::now() >= deadline {
+            return Json(pending);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn h_shutdown<S: FeatureStore>(State(st): State<Shared<S>>) -> StatusCode {
     st.shutdown.notify_waiters();
     StatusCode::NO_CONTENT
@@ -280,6 +294,7 @@ pub fn router<S: FeatureStore>(state: Shared<S>) -> Router {
         .route("/admin/reset", post(h_reset::<S>))
         .route("/admin/stats", get(h_stats::<S>))
         .route("/admin/dump", post(h_dump::<S>))
+        .route("/admin/flush", post(h_flush::<S>))
         .route("/admin/shutdown", post(h_shutdown::<S>))
         .with_state(state)
 }

@@ -69,11 +69,15 @@ impl CheckOutcome {
         self.rows.iter().all(|r| r.status == "MATCH")
     }
 
+    /// `MATCH` only when every table matches **and** the reference saw no late events; with late
+    /// events consistency is undefined (CONTRACT.md §4.2) and the tier is reported as `LATE`.
     pub fn status(&self) -> &'static str {
-        if self.tables_match() {
-            "MATCH"
-        } else {
+        if !self.tables_match() {
             "MISMATCH"
+        } else if self.ref_late > 0 {
+            "LATE"
+        } else {
+            "MATCH"
         }
     }
 
@@ -528,6 +532,17 @@ mod tests {
         assert_eq!(out.rows[0].mismatches, 3);
         assert_eq!(out.rows[1].status, "MATCH");
         assert_eq!(out.diffs.len(), 3);
+    }
+
+    #[test]
+    fn late_reference_events_invalidate_a_match() {
+        let mut out = CheckOutcome {
+            rows: vec![row(&opts(WorkloadKind::W1), "w1_bucket", 1, 1, 0)],
+            ..CheckOutcome::default()
+        };
+        assert_eq!(out.status(), "MATCH");
+        out.ref_late = 1;
+        assert_eq!(out.status(), "LATE");
     }
 
     #[test]

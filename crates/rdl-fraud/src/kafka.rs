@@ -1,7 +1,14 @@
 //! Thin Kafka-protocol helpers on top of `rskafka` (pure Rust; works with Redpanda and Kafka).
 //! Every topic has exactly one partition (contract §3), so offset order is the total order.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use rskafka::{
     client::{
@@ -138,11 +145,15 @@ pub async fn read_all(pc: &PartitionClient) -> Result<Vec<Fetched>> {
 #[derive(Clone)]
 pub struct AsyncProducer {
     tx: mpsc::UnboundedSender<Record>,
+    /// Records enqueued but not yet acknowledged (or failed).
+    pending: Arc<AtomicU64>,
 }
 
 impl AsyncProducer {
     pub fn spawn(pc: PartitionClient, max_batch: usize) -> (Self, tokio::task::JoinHandle<u64>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<Record>();
+        let pending = Arc::new(AtomicU64::new(0));
+        let in_task = pending.clone();
         let join = tokio::spawn(async move {
             let mut failed = 0u64;
             while let Some(first) = rx.recv().await {
@@ -158,14 +169,23 @@ impl AsyncProducer {
                     failed += n;
                     tracing::warn!(error = %e, topic = pc.topic(), "async produce failed");
                 }
+                in_task.fetch_sub(n, Ordering::SeqCst);
             }
             failed
         });
-        (Self { tx }, join)
+        (Self { tx, pending }, join)
     }
 
     pub fn send(&self, key: String, value: Vec<u8>) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
         // The receiver lives until every sender is dropped.
-        let _ = self.tx.send(record(key, value));
+        if self.tx.send(record(key, value)).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Records enqueued and not yet acknowledged by the broker (or given up on).
+    pub fn pending(&self) -> u64 {
+        self.pending.load(Ordering::SeqCst)
     }
 }

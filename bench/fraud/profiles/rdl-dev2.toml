@@ -71,4 +71,5 @@ merchant_zipf_s = 0.9
 scenario_every = 2000
 account_id_base = 1000000
 history_events = 3000000
-history_rate = 1000.0
+# 3 000 000 events over 30 days (the long-term profile window).
+history_rate = 1.1574074074074074
