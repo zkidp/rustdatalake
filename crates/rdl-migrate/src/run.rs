@@ -9,9 +9,16 @@
 //! Objects are written with `If-None-Match: *` and only when a HEAD found no object
 //! with that key. A same-key object of a different size stops the table as
 //! `blocked: target-object-conflict`; it is never overwritten.
+//!
+//! Tables planned with `action: rewrite` (T31, D8) run in the order byte copies →
+//! position deletes → manifests → manifest lists → previous metadata → current
+//! metadata.json, so every rewritten file is written only after the files it
+//! references, with their new sizes, are on the target. Rewritten objects carry the
+//! D6 markers; an existing object with this table's markers is reused (its actual
+//! length goes into the referencing file), anything else is a conflict.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -19,7 +26,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -28,12 +35,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use iceberg::spec::{FormatVersion, ManifestFile, ManifestList, TableMetadata};
+
 use crate::{
     error::{MigrateError, Result},
-    inventory,
+    inventory::{self, ObjectKind},
+    mapping::PathMapping,
     plan::{
-        Context, ObjectConflict, Plan, PlannedObject, TablePlan, TableStatus, TargetRef,
+        Action, Context, ObjectConflict, Plan, PlannedObject, TablePlan, TableStatus, TargetRef,
         TargetState, evaluate_target, format_version_number, mapped_metadata_log,
+    },
+    rewrite::{
+        RewriteError,
+        manifest::{check_manifest, rewrite_manifest},
+        manifest_list::{SnapshotIds, check_manifest_list, rewrite_manifest_list},
+        markers, markers_match,
+        metadata_json::rewrite_metadata_json,
+        position_delete::rewrite_position_delete,
     },
     store::PutOutcome,
 };
@@ -102,6 +120,9 @@ pub enum RunStatus {
     Blocked,
     /// Skipped by the plan (non-Iceberg, view, filtered).
     Skipped,
+    /// Path rewriting failed for this table (T31): a rewritten file failed its
+    /// read-back check or could not be rewritten. Not registered; exit code 1.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +146,28 @@ pub struct TableRun {
     pub conflicts: Vec<ObjectConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_location: Option<String>,
+    /// Rewrite tables (T31): objects rewritten and written in this run, their bytes,
+    /// rewritten objects found on the target (with this table's markers), and in
+    /// dry-run the objects that would be rewritten.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub objects_rewritten: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes_rewritten: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rewritten_present: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub objects_to_rewrite: u64,
+    /// Time spent rewriting (including read-back checks) and in read-back checks.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rewrite_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub readback_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl TableRun {
@@ -142,6 +185,13 @@ impl TableRun {
             bytes_to_copy: 0,
             conflicts: Vec::new(),
             metadata_location: plan.source_metadata_location.clone(),
+            objects_rewritten: 0,
+            bytes_rewritten: 0,
+            rewritten_present: 0,
+            objects_to_rewrite: 0,
+            rewrite_ms: 0,
+            readback_ms: 0,
+            warnings: Vec::new(),
         }
     }
 
@@ -177,12 +227,27 @@ pub struct RunReport {
     /// (in dry-run: would get).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warehouse_settings: Vec<String>,
+    /// Rewritten objects written, their bytes, and in dry-run those that would be (T31).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub objects_rewritten: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes_rewritten: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub objects_to_rewrite: u64,
     pub tables: Vec<TableRun>,
 }
 
 impl RunReport {
-    /// `0` when every migratable table completed, `2` when some table is blocked or stale.
+    /// `0` when every migratable table completed, `2` when some table is blocked or
+    /// stale, `1` when rewriting failed for some table.
     pub fn exit_code(&self) -> u8 {
+        if self
+            .tables
+            .iter()
+            .any(|table| table.status == RunStatus::Failed)
+        {
+            return 1;
+        }
         if self
             .tables
             .iter()
@@ -237,7 +302,7 @@ impl Journal {
     }
 }
 
-/// Outcome of copying one object.
+/// Outcome of copying or rewriting one object.
 enum ObjectOutcome {
     Present,
     Copied(u64),
@@ -245,11 +310,52 @@ enum ObjectOutcome {
     Conflict(ObjectConflict),
     /// Not attempted because the table already hit a conflict.
     NotAttempted,
+    /// A rewritten object with this table's markers is on the target (its size).
+    RewrittenPresent(u64),
+    /// Rewritten and written now (its size).
+    Rewritten(u64),
+    /// Dry-run: would be rewritten.
+    WouldRewrite,
+    /// Rewriting failed (the table fails).
+    Failed(String),
+    /// A best-effort object (previous metadata) could not be rewritten.
+    Skipped(String),
+}
+
+/// Why a rewrite table stopped before registration.
+enum Stop {
+    Blocked(&'static str),
+    Failed(String),
+}
+
+/// What rewriting a phase needs from the phases before it.
+struct RewriteInputs {
+    /// Table format version (manifest lists are parsed and written with it).
+    version: FormatVersion,
+    /// Source manifest-list entries by manifest path (sequence numbers to inherit).
+    manifests: HashMap<String, ManifestFile>,
+    /// Snapshot of each manifest list, by source path.
+    snapshots: HashMap<String, SnapshotIds>,
+    /// Sizes of position delete files on the target, by source path.
+    position_delete_sizes: HashMap<String, u64>,
+    /// Lengths of manifests on the target, by source path.
+    manifest_lengths: HashMap<String, i64>,
+}
+
+#[derive(Default)]
+struct Timers {
+    rewrite_us: AtomicU64,
+    readback_us: AtomicU64,
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 struct Runner<'a> {
     ctx: &'a Context<'a>,
     options: &'a RunOptions,
+    mapping: PathMapping,
     journal: Option<Journal>,
     copied: AtomicU64,
     ensured: Mutex<HashSet<(String, String)>>,
@@ -259,11 +365,6 @@ struct Runner<'a> {
 
 /// Execute a plan. `options.dry_run` makes it read-only.
 pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> Result<RunReport> {
-    if !plan.mappings.is_empty() {
-        return Err(MigrateError::InvalidArgument(
-            "path mappings are not supported by this version (T31)".into(),
-        ));
-    }
     let journal = match (&options.journal, options.dry_run) {
         (Some(path), false) => Some(Journal::open(path)?),
         _ => None,
@@ -271,6 +372,7 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
     let runner = Runner {
         ctx,
         options,
+        mapping: PathMapping::new(&plan.mappings),
         journal,
         copied: AtomicU64::new(0),
         ensured: Mutex::new(HashSet::new()),
@@ -285,6 +387,9 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
         bytes_to_copy: 0,
         created: CreatedResources::default(),
         warehouse_settings: Vec::new(),
+        objects_rewritten: 0,
+        bytes_rewritten: 0,
+        objects_to_rewrite: 0,
         tables: Vec::new(),
     };
     let mut cache = crate::plan::TargetCache::default();
@@ -302,15 +407,26 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
         report.objects_present += result.objects_present;
         report.objects_to_copy += result.objects_to_copy;
         report.bytes_to_copy += result.bytes_to_copy;
+        report.objects_rewritten += result.objects_rewritten;
+        report.bytes_rewritten += result.bytes_rewritten;
+        report.objects_to_rewrite += result.objects_to_rewrite;
         if let Some(journal) = &runner.journal {
-            journal.record(json!({
+            let mut event = json!({
                 "event": "table",
                 "table": result.qualified_name(),
                 "status": result.status,
                 "reason": result.reason,
                 "objects_copied": result.objects_copied,
                 "bytes_copied": result.bytes_copied,
-            }))?;
+            });
+            if table.action == Some(Action::Rewrite) {
+                event["objects_rewritten"] = json!(result.objects_rewritten);
+                event["bytes_rewritten"] = json!(result.bytes_rewritten);
+                event["rewritten_present"] = json!(result.rewritten_present);
+                event["rewrite_ms"] = json!(result.rewrite_ms);
+                event["readback_ms"] = json!(result.readback_ms);
+            }
+            journal.record(event)?;
         }
         report.tables.push(result);
     }
@@ -331,6 +447,7 @@ impl Runner<'_> {
         let mut offset = 0u64;
         while offset < object.size {
             let len = self.part_size().min(object.size - offset);
+            let (bucket, key) = object.target_bucket_key();
             let (source, target) = futures::try_join!(
                 async {
                     ctx.store
@@ -340,7 +457,7 @@ impl Runner<'_> {
                 },
                 async {
                     ctx.target_store
-                        .get_range(&object.bucket, &object.key, offset, len)
+                        .get_range(&bucket, &key, offset, len)
                         .await
                         .map_err(|error| MigrateError::Target(format!("{}: {error}", object.path)))
                 },
@@ -420,7 +537,7 @@ impl Runner<'_> {
         {
             return Ok(run.blocked("format-version"));
         }
-        let metadata_log = mapped_metadata_log(&metadata);
+        let metadata_log = mapped_metadata_log(&metadata, &self.mapping);
         let uuid = metadata.uuid().to_string();
         let state = evaluate_target(
             ctx.catalog,
@@ -457,7 +574,41 @@ impl Runner<'_> {
                 .await?;
         }
 
-        // 4. Copy, phase by phase.
+        // 4. Copy (or rewrite), phase by phase.
+        if plan.action == Some(Action::Rewrite) {
+            match self.rewrite_table(plan, &metadata, &mut run).await? {
+                Some(Stop::Blocked(reason)) => {
+                    run.register = None;
+                    return Ok(run.blocked(reason));
+                }
+                Some(Stop::Failed(reason)) => {
+                    if let Some(journal) = &self.journal {
+                        journal.record(json!({
+                            "event": "rewrite-failed",
+                            "table": plan.qualified_name(),
+                            "reason": reason,
+                        }))?;
+                    }
+                    run.register = None;
+                    run.status = RunStatus::Failed;
+                    run.reason = Some(reason);
+                    return Ok(run);
+                }
+                None => {}
+            }
+            return self
+                .finish(
+                    plan,
+                    target,
+                    &warehouse,
+                    mapped_location,
+                    &metadata_log,
+                    &uuid,
+                    register,
+                    run,
+                )
+                .await;
+        }
         let conflict = AtomicBool::new(false);
         let phases: BTreeSet<u8> = plan.objects.iter().map(|o| o.kind.phase()).collect();
         for phase in phases {
@@ -484,6 +635,13 @@ impl Runner<'_> {
                     }
                     ObjectOutcome::Conflict(found) => run.conflicts.push(found),
                     ObjectOutcome::NotAttempted => {}
+                    other => {
+                        return Err(MigrateError::InvalidArgument(format!(
+                            "{}: unexpected rewrite outcome in a copy table ({})",
+                            plan.qualified_name(),
+                            outcome_name(&other)
+                        )));
+                    }
                 }
             }
             if !run.conflicts.is_empty() {
@@ -500,6 +658,33 @@ impl Runner<'_> {
             }
         }
 
+        self.finish(
+            plan,
+            target,
+            &warehouse,
+            mapped_location,
+            &metadata_log,
+            &uuid,
+            register,
+            run,
+        )
+        .await
+    }
+
+    /// Register the table once every object is in place (step 9).
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &self,
+        plan: &TablePlan,
+        target: &TargetRef,
+        warehouse: &Option<crate::target::WarehouseInfo>,
+        mapped_location: &str,
+        metadata_log: &[String],
+        uuid: &str,
+        register: Option<bool>,
+        mut run: TableRun,
+    ) -> Result<TableRun> {
+        let ctx = self.ctx;
         if self.options.dry_run {
             return Ok(run);
         }
@@ -532,7 +717,7 @@ impl Runner<'_> {
                         }
                     }
                 }
-                let warehouse_id = match &warehouse {
+                let warehouse_id = match warehouse {
                     Some(info) => info.id.clone(),
                     None => ctx
                         .catalog
@@ -685,8 +870,9 @@ impl Runner<'_> {
         conflict: &AtomicBool,
     ) -> Result<ObjectOutcome> {
         let ctx = self.ctx;
+        let (bucket, key) = object.target_bucket_key();
         let target_error = |error: crate::error::StoreError| {
-            MigrateError::Target(format!("{}: {error}", object.path))
+            MigrateError::Target(format!("{}: {error}", object.target_location()))
         };
         let source_error = |error: crate::error::StoreError| {
             MigrateError::Source(format!("{}: {error}", object.path))
@@ -698,12 +884,14 @@ impl Runner<'_> {
                 source_size: object.size,
                 target_size,
                 checksum_mismatch,
+                target_path: object.target_path.clone(),
+                foreign_object: false,
             })
         };
 
         if let Some(existing) = ctx
             .target_store
-            .head(&object.bucket, &object.key)
+            .head(&bucket, &key)
             .await
             .map_err(target_error)?
         {
@@ -739,14 +927,14 @@ impl Runner<'_> {
                 )));
             }
             ctx.target_store
-                .put_if_absent(&object.bucket, &object.key, body)
+                .put_if_absent(&bucket, &key, body)
                 .await
                 .map_err(target_error)?
         };
 
         let written = ctx
             .target_store
-            .head(&object.bucket, &object.key)
+            .head(&bucket, &key)
             .await
             .map_err(target_error)?;
         if outcome == PutOutcome::AlreadyExists {
@@ -774,13 +962,17 @@ impl Runner<'_> {
             }
         }
         if let Some(journal) = &self.journal {
-            journal.record(json!({
+            let mut event = json!({
                 "event": "copy",
                 "table": plan.qualified_name(),
                 "path": object.path,
                 "kind": object.kind,
                 "bytes": object.size,
-            }))?;
+            });
+            if let Some(target) = &object.target_path {
+                event["target_path"] = json!(target);
+            }
+            journal.record(event)?;
         }
         let copied = self.copied.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(limit) = self.options.fail_after_objects
@@ -793,12 +985,14 @@ impl Runner<'_> {
 
     async fn copy_multipart(&self, object: &PlannedObject) -> Result<PutOutcome> {
         let ctx = self.ctx;
+        let (bucket, key) = object.target_bucket_key();
+        let (bucket, key) = (bucket.as_str(), key.as_str());
         let target_error = |error: crate::error::StoreError| {
-            MigrateError::Target(format!("{}: {error}", object.path))
+            MigrateError::Target(format!("{}: {error}", object.target_location()))
         };
         let upload_id = ctx
             .target_store
-            .create_multipart(&object.bucket, &object.key)
+            .create_multipart(bucket, key)
             .await
             .map_err(target_error)?;
         let result: Result<PutOutcome> = async {
@@ -821,7 +1015,7 @@ impl Runner<'_> {
                 }
                 let etag = ctx
                     .target_store
-                    .upload_part(&object.bucket, &object.key, &upload_id, number, body)
+                    .upload_part(bucket, key, &upload_id, number, body)
                     .await
                     .map_err(target_error)?;
                 parts.push((number, etag));
@@ -829,7 +1023,7 @@ impl Runner<'_> {
                 number += 1;
             }
             ctx.target_store
-                .complete_multipart_if_absent(&object.bucket, &object.key, &upload_id, parts)
+                .complete_multipart_if_absent(bucket, key, &upload_id, parts)
                 .await
                 .map_err(target_error)
         }
@@ -840,7 +1034,7 @@ impl Runner<'_> {
                 // S3 semantics: abort the upload on failure (no retry).
                 if let Err(error) = ctx
                     .target_store
-                    .abort_multipart(&object.bucket, &object.key, &upload_id)
+                    .abort_multipart(bucket, key, &upload_id)
                     .await
                 {
                     tracing::warn!(path = %object.path, %error, "aborting the multipart upload failed");
@@ -848,5 +1042,397 @@ impl Runner<'_> {
                 other
             }
         }
+    }
+
+    /// Rewrite a table (T31): byte copies, position deletes, manifests, manifest
+    /// lists, previous metadata, current metadata.json, phase by phase. `None` when
+    /// every object is in place.
+    async fn rewrite_table(
+        &self,
+        plan: &TablePlan,
+        metadata: &TableMetadata,
+        run: &mut TableRun,
+    ) -> Result<Option<Stop>> {
+        let uuid = metadata.uuid().to_string();
+        let conflict = AtomicBool::new(false);
+        let timers = Timers::default();
+        let mut inputs = RewriteInputs {
+            snapshots: metadata
+                .snapshots()
+                .map(|snapshot| {
+                    (
+                        snapshot.manifest_list().to_owned(),
+                        SnapshotIds {
+                            snapshot_id: snapshot.snapshot_id(),
+                            parent_snapshot_id: snapshot.parent_snapshot_id(),
+                            sequence_number: snapshot.sequence_number(),
+                        },
+                    )
+                })
+                .collect(),
+            version: metadata.format_version(),
+            manifests: HashMap::new(),
+            position_delete_sizes: HashMap::new(),
+            manifest_lengths: HashMap::new(),
+        };
+        let phases: BTreeSet<u8> = plan
+            .objects
+            .iter()
+            .map(PlannedObject::rewrite_phase)
+            .collect();
+        let mut stop = None;
+        for phase in phases {
+            if phase == 2 && !self.options.dry_run {
+                inputs.manifests = self.source_manifest_entries(plan, metadata).await?;
+            }
+            let objects: Vec<&PlannedObject> = plan
+                .objects
+                .iter()
+                .filter(|object| object.rewrite_phase() == phase)
+                .collect();
+            let inputs_ref = &inputs;
+            let (uuid_ref, conflict_ref, timers_ref) = (&uuid, &conflict, &timers);
+            let outcomes: Vec<(&PlannedObject, ObjectOutcome)> = stream::iter(objects)
+                .map(|object| async move {
+                    let outcome = if object.rewrite {
+                        self.rewrite_object(
+                            plan,
+                            object,
+                            uuid_ref,
+                            conflict_ref,
+                            inputs_ref,
+                            timers_ref,
+                        )
+                        .await?
+                    } else {
+                        self.copy_object(plan, object, conflict_ref).await?
+                    };
+                    Ok::<_, MigrateError>((object, outcome))
+                })
+                .buffer_unordered(self.options.concurrency.max(1))
+                .try_collect()
+                .await?;
+            let mut failures = Vec::new();
+            for (object, outcome) in outcomes {
+                let mut target_size = None;
+                match outcome {
+                    ObjectOutcome::Present => run.objects_present += 1,
+                    ObjectOutcome::Copied(size) => {
+                        run.objects_copied += 1;
+                        run.bytes_copied += size;
+                    }
+                    ObjectOutcome::WouldCopy(size) => {
+                        run.objects_to_copy += 1;
+                        run.bytes_to_copy += size;
+                    }
+                    ObjectOutcome::Conflict(found) => run.conflicts.push(found),
+                    ObjectOutcome::NotAttempted => {}
+                    ObjectOutcome::RewrittenPresent(size) => {
+                        run.rewritten_present += 1;
+                        target_size = Some(size);
+                    }
+                    ObjectOutcome::Rewritten(size) => {
+                        run.objects_rewritten += 1;
+                        run.bytes_rewritten += size;
+                        target_size = Some(size);
+                    }
+                    ObjectOutcome::WouldRewrite => run.objects_to_rewrite += 1,
+                    ObjectOutcome::Failed(reason) => {
+                        failures.push(format!("{}: {reason}", object.path))
+                    }
+                    ObjectOutcome::Skipped(warning) => run.warnings.push(warning),
+                }
+                if let Some(size) = target_size {
+                    match object.kind {
+                        ObjectKind::DeleteFile => {
+                            inputs
+                                .position_delete_sizes
+                                .insert(object.path.clone(), size);
+                        }
+                        ObjectKind::Manifest => {
+                            let length = i64::try_from(size).map_err(|_| {
+                                MigrateError::Target(format!("{}: length overflow", object.path))
+                            })?;
+                            inputs.manifest_lengths.insert(object.path.clone(), length);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !run.conflicts.is_empty() {
+                run.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+                if let Some(journal) = &self.journal {
+                    journal.record(json!({
+                        "event": "conflict",
+                        "table": plan.qualified_name(),
+                        "conflicts": run.conflicts,
+                    }))?;
+                }
+                stop = Some(Stop::Blocked("target-object-conflict"));
+                break;
+            }
+            if !failures.is_empty() {
+                failures.sort();
+                stop = Some(Stop::Failed(failures.join("; ")));
+                break;
+            }
+        }
+        run.rewrite_ms = timers.rewrite_us.load(Ordering::SeqCst) / 1000;
+        run.readback_ms = timers.readback_us.load(Ordering::SeqCst) / 1000;
+        Ok(stop)
+    }
+
+    /// Source manifest-list entries of every manifest, read from the planned manifest
+    /// lists (first occurrence wins: a manifest has the same entry in every list).
+    async fn source_manifest_entries(
+        &self,
+        plan: &TablePlan,
+        metadata: &TableMetadata,
+    ) -> Result<HashMap<String, ManifestFile>> {
+        let version = metadata.format_version();
+        let lists: Vec<ManifestList> = stream::iter(
+            plan.objects
+                .iter()
+                .filter(|object| object.kind == ObjectKind::ManifestList),
+        )
+        .map(|object| async move {
+            let bytes = self
+                .ctx
+                .store
+                .get(&object.bucket, &object.key)
+                .await
+                .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))?;
+            ManifestList::parse_with_version(&bytes, version)
+                .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))
+        })
+        .buffer_unordered(self.options.concurrency.max(1))
+        .try_collect()
+        .await?;
+        let mut entries = HashMap::new();
+        for list in lists {
+            for manifest in list.consume_entries() {
+                entries
+                    .entry(manifest.manifest_path.clone())
+                    .or_insert(manifest);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Rewrite one object and write it with the D6 markers, unless an object with this
+    /// table's markers is already there.
+    async fn rewrite_object(
+        &self,
+        plan: &TablePlan,
+        object: &PlannedObject,
+        uuid: &str,
+        conflict: &AtomicBool,
+        inputs: &RewriteInputs,
+        timers: &Timers,
+    ) -> Result<ObjectOutcome> {
+        let ctx = self.ctx;
+        let (bucket, key) = object.target_bucket_key();
+        let target_location = object.target_location();
+        let target_error = |error: crate::error::StoreError| {
+            MigrateError::Target(format!("{target_location}: {error}"))
+        };
+        let conflict_with = |target_size: u64| {
+            conflict.store(true, Ordering::SeqCst);
+            ObjectOutcome::Conflict(ObjectConflict {
+                path: object.path.clone(),
+                source_size: object.size,
+                target_size,
+                checksum_mismatch: false,
+                target_path: object.target_path.clone(),
+                foreign_object: true,
+            })
+        };
+        if let Some(existing) = ctx
+            .target_store
+            .head(&bucket, &key)
+            .await
+            .map_err(target_error)?
+        {
+            return Ok(if markers_match(&existing.metadata, &object.path, uuid) {
+                ObjectOutcome::RewrittenPresent(existing.size)
+            } else {
+                conflict_with(existing.size)
+            });
+        }
+        if self.options.dry_run {
+            return Ok(ObjectOutcome::WouldRewrite);
+        }
+        if conflict.load(Ordering::SeqCst) {
+            return Ok(ObjectOutcome::NotAttempted);
+        }
+
+        let source = ctx
+            .store
+            .get(&object.bucket, &object.key)
+            .await
+            .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))?;
+        if source.len() as u64 != object.size {
+            return Err(MigrateError::Source(format!(
+                "{}: read {} bytes, planned {}",
+                object.path,
+                source.len(),
+                object.size
+            )));
+        }
+        let started = Instant::now();
+        let produced = self
+            .produce(object, source, target_location, inputs, timers)
+            .await;
+        timers
+            .rewrite_us
+            .fetch_add(elapsed_us(started), Ordering::SeqCst);
+        let body = match produced {
+            Ok(body) => body,
+            Err(error) if object.kind == ObjectKind::PreviousMetadata => {
+                return Ok(ObjectOutcome::Skipped(format!(
+                    "previous metadata file not rewritten: {}: {error}",
+                    object.path
+                )));
+            }
+            Err(error) => return Ok(ObjectOutcome::Failed(error.to_string())),
+        };
+        let size = body.len() as u64;
+        let outcome = ctx
+            .target_store
+            .put_if_absent_with_metadata(&bucket, &key, body, &markers(&object.path, uuid))
+            .await
+            .map_err(target_error)?;
+        let written = ctx
+            .target_store
+            .head(&bucket, &key)
+            .await
+            .map_err(target_error)?;
+        if outcome == PutOutcome::AlreadyExists {
+            // Someone else wrote this key between our HEAD and PUT.
+            return Ok(match written {
+                Some(meta) if markers_match(&meta.metadata, &object.path, uuid) => {
+                    ObjectOutcome::RewrittenPresent(meta.size)
+                }
+                Some(meta) => conflict_with(meta.size),
+                None => {
+                    return Err(MigrateError::Target(format!(
+                        "{target_location}: conditional write refused but no object exists"
+                    )));
+                }
+            });
+        }
+        match written {
+            Some(meta)
+                if meta.size == size && markers_match(&meta.metadata, &object.path, uuid) => {}
+            other => {
+                return Err(MigrateError::Target(format!(
+                    "{target_location}: after writing, size is {:?} (expected {size}) or the markers are missing",
+                    other.map(|meta| meta.size)
+                )));
+            }
+        }
+        if let Some(journal) = &self.journal {
+            journal.record(json!({
+                "event": "rewrite",
+                "table": plan.qualified_name(),
+                "path": object.path,
+                "target_path": target_location,
+                "kind": object.kind,
+                "source_bytes": object.size,
+                "bytes": size,
+            }))?;
+        }
+        let copied = self.copied.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(limit) = self.options.fail_after_objects
+            && copied >= limit
+        {
+            return Err(MigrateError::InjectedFailure(limit));
+        }
+        Ok(ObjectOutcome::Rewritten(size))
+    }
+
+    /// The rewritten bytes of `object`, read-back checked where D8 requires it.
+    async fn produce(
+        &self,
+        object: &PlannedObject,
+        source: Bytes,
+        target_location: &str,
+        inputs: &RewriteInputs,
+        timers: &Timers,
+    ) -> std::result::Result<Bytes, RewriteError> {
+        let mapping = &self.mapping;
+        match object.kind {
+            ObjectKind::DeleteFile | ObjectKind::DataFile => {
+                rewrite_position_delete(source, mapping).map(Bytes::from)
+            }
+            ObjectKind::Manifest => {
+                let entry = inputs.manifests.get(&object.path).ok_or_else(|| {
+                    RewriteError::Invalid("manifest is in no planned manifest list".into())
+                })?;
+                let body = rewrite_manifest(
+                    &source,
+                    entry,
+                    target_location,
+                    mapping,
+                    &inputs.position_delete_sizes,
+                )
+                .await?;
+                let started = Instant::now();
+                let checked = check_manifest(
+                    &source,
+                    &body,
+                    entry,
+                    mapping,
+                    &inputs.position_delete_sizes,
+                );
+                timers
+                    .readback_us
+                    .fetch_add(elapsed_us(started), Ordering::SeqCst);
+                checked.map(|()| body)
+            }
+            ObjectKind::ManifestList => {
+                let snapshot = inputs.snapshots.get(&object.path).ok_or_else(|| {
+                    RewriteError::Invalid("manifest list belongs to no snapshot".into())
+                })?;
+                let version = inputs.version;
+                let body = rewrite_manifest_list(
+                    &source,
+                    version,
+                    *snapshot,
+                    target_location,
+                    mapping,
+                    &inputs.manifest_lengths,
+                )
+                .await?;
+                let started = Instant::now();
+                let checked =
+                    check_manifest_list(&source, &body, version, mapping, &inputs.manifest_lengths);
+                timers
+                    .readback_us
+                    .fetch_add(elapsed_us(started), Ordering::SeqCst);
+                checked.map(|()| body)
+            }
+            ObjectKind::PreviousMetadata | ObjectKind::CurrentMetadata => {
+                rewrite_metadata_json(&source, mapping).map(Bytes::from)
+            }
+            ObjectKind::Statistics | ObjectKind::PartitionStatistics => Err(RewriteError::Invalid(
+                "statistics files are copied, not rewritten".into(),
+            )),
+        }
+    }
+}
+
+fn outcome_name(outcome: &ObjectOutcome) -> &'static str {
+    match outcome {
+        ObjectOutcome::Present => "present",
+        ObjectOutcome::Copied(_) => "copied",
+        ObjectOutcome::WouldCopy(_) => "would-copy",
+        ObjectOutcome::Conflict(_) => "conflict",
+        ObjectOutcome::NotAttempted => "not-attempted",
+        ObjectOutcome::RewrittenPresent(_) => "rewritten-present",
+        ObjectOutcome::Rewritten(_) => "rewritten",
+        ObjectOutcome::WouldRewrite => "would-rewrite",
+        ObjectOutcome::Failed(_) => "failed",
+        ObjectOutcome::Skipped(_) => "skipped",
     }
 }

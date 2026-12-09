@@ -14,7 +14,7 @@ use iceberg::spec::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{location::ObjectUri, plan::PrefixMapping, store::SourceStore};
+use crate::{location::ObjectUri, store::SourceStore};
 
 const READ_CONCURRENCY: usize = 16;
 /// At most this many per-file differences are listed; the rest are counted.
@@ -28,45 +28,7 @@ pub const SUMMARY_COUNTS: [&str; 5] = [
     "total-equality-deletes",
 ];
 
-/// Prefix mapping from the plan. No rules means identity.
-#[derive(Clone, Debug, Default)]
-pub struct PathMapping {
-    /// Longest source prefix first.
-    rules: Vec<(String, String)>,
-}
-
-impl PathMapping {
-    pub fn new(rules: &[PrefixMapping]) -> Self {
-        let mut rules: Vec<(String, String)> = rules
-            .iter()
-            .map(|rule| {
-                (
-                    rule.source.trim_end_matches('/').to_owned(),
-                    rule.target.trim_end_matches('/').to_owned(),
-                )
-            })
-            .collect();
-        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        Self { rules }
-    }
-
-    pub fn is_identity(&self) -> bool {
-        self.rules.is_empty()
-    }
-
-    /// The target path of `path`: longest matching prefix, compared by path segment
-    /// (`s3://a/b` matches `s3://a/b/x` but not `s3://a/bc`). `None` when no rule
-    /// covers the path.
-    pub fn map(&self, path: &str) -> Option<String> {
-        if self.rules.is_empty() {
-            return Some(path.to_owned());
-        }
-        self.rules.iter().find_map(|(source, target)| {
-            let rest = path.strip_prefix(source.as_str())?;
-            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{target}{rest}"))
-        })
-    }
-}
+pub use crate::mapping::PathMapping;
 
 /// One data or delete file reachable from the current snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

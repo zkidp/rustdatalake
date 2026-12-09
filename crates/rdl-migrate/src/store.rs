@@ -4,7 +4,7 @@
 //! S3 implementation; T32 adds HDFS behind the same trait. [`TargetStore`] is the
 //! RustFS side and only writes with `If-None-Match: *`, so it never overwrites.
 
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use async_trait::async_trait;
 use aws_sdk_s3::{
@@ -23,11 +23,13 @@ pub const ENV_ACCESS_KEY_ID: &str = "RDL_MIGRATE_SOURCE_ACCESS_KEY_ID";
 pub const ENV_SECRET_ACCESS_KEY: &str = "RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY";
 pub const ENV_SESSION_TOKEN: &str = "RDL_MIGRATE_SOURCE_SESSION_TOKEN";
 
-/// Size and ETag of an object.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Size, ETag and user metadata of an object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectMeta {
     pub size: u64,
     pub etag: Option<String>,
+    /// User metadata (`x-amz-meta-*`), keys lower-cased and without the prefix.
+    pub metadata: BTreeMap<String, String>,
 }
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
@@ -60,6 +62,15 @@ pub trait TargetStore: Send + Sync {
     async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes>;
     /// Write only if no object with this key exists.
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome>;
+    /// Like [`Self::put_if_absent`], with user metadata (`x-amz-meta-*`). Used for
+    /// objects produced by path rewriting, which carry the D6 resume markers.
+    async fn put_if_absent_with_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+        metadata: &BTreeMap<String, String>,
+    ) -> StoreResult<PutOutcome>;
     async fn create_multipart(&self, bucket: &str, key: &str) -> StoreResult<String>;
     async fn upload_part(
         &self,
@@ -263,13 +274,24 @@ fn store_error<E: ProvideErrorMetadata>(error: &SdkError<E>) -> StoreError {
     }
 }
 
-fn meta(size: Option<i64>, etag: Option<&str>) -> StoreResult<ObjectMeta> {
+fn meta(
+    size: Option<i64>,
+    etag: Option<&str>,
+    metadata: Option<&std::collections::HashMap<String, String>>,
+) -> StoreResult<ObjectMeta> {
     let size = size
         .and_then(|size| u64::try_from(size).ok())
         .ok_or_else(|| StoreError::Other("response has no valid Content-Length".into()))?;
     Ok(ObjectMeta {
         size,
         etag: etag.map(str::to_owned),
+        metadata: metadata
+            .map(|map| {
+                map.iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -282,7 +304,7 @@ async fn collect(body: ByteStream) -> StoreResult<Bytes> {
 
 async fn head(client: &Client, bucket: &str, key: &str) -> StoreResult<Option<ObjectMeta>> {
     match client.head_object().bucket(bucket).key(key).send().await {
-        Ok(output) => meta(output.content_length(), output.e_tag()).map(Some),
+        Ok(output) => meta(output.content_length(), output.e_tag(), output.metadata()).map(Some),
         Err(error) => match store_error(&error) {
             StoreError::NotFound => Ok(None),
             other => Err(other),
@@ -432,16 +454,28 @@ impl TargetStore for S3Target {
     }
 
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome> {
-        match self
+        self.put_if_absent_with_metadata(bucket, key, body, &BTreeMap::new())
+            .await
+    }
+
+    async fn put_if_absent_with_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+        metadata: &BTreeMap<String, String>,
+    ) -> StoreResult<PutOutcome> {
+        let mut request = self
             .client
             .put_object()
             .bucket(bucket)
             .key(key)
             .if_none_match("*")
-            .body(ByteStream::from(body))
-            .send()
-            .await
-        {
+            .body(ByteStream::from(body));
+        for (name, value) in metadata {
+            request = request.metadata(name, value);
+        }
+        match request.send().await {
             Ok(_) => Ok(PutOutcome::Written),
             Err(error) => match store_error(&error) {
                 StoreError::PreconditionFailed => Ok(PutOutcome::AlreadyExists),

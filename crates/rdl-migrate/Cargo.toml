@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# T31 position delete rewriting; same versions as iceberg 0.11 (one copy in the tree).
+arrow-array = "58.4.2"
+arrow-schema = "58.4.2"
 async-trait = "0.1"
 aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 bytes = "1"
@@ -18,6 +21,8 @@ hive_metastore = "0.4.0"
 iceberg = "=0.11.0"
 iceberg-datafusion = "=0.11.0"
 iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
+# T31 position delete rewriting (Parquet); same version as iceberg 0.11 uses.
+parquet = "58.4.2"
 # T08 result comparator (`rdl_bench::compare`) for `validate --level sample`.
 rdl-bench = { path = "../rdl-bench" }
 rdl-common = { path = "../rdl-common" }

@@ -4555,6 +4555,8 @@ dependencies = [
 name = "rdl-migrate"
 version = "1.0.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "aws-sdk-s3",
  "bytes",
@@ -4565,6 +4567,7 @@ dependencies = [
  "iceberg",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
+ "parquet",
  "rdl-bench",
  "rdl-common",
  "rdl-init",

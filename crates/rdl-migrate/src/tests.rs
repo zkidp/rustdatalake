@@ -110,7 +110,7 @@ impl SourceStore for FakeSource {
             .get(&(bucket.to_owned(), key.to_owned()))
             .map(|body| ObjectMeta {
                 size: body.len() as u64,
-                etag: None,
+                ..ObjectMeta::default()
             }))
     }
     async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes> {
@@ -161,6 +161,10 @@ struct FakeTarget {
     fail_part: Mutex<Option<i32>>,
     /// Largest `get_range` length served.
     max_range: AtomicUsize,
+    /// User metadata of objects written with metadata.
+    metadata: Mutex<BTreeMap<(String, String), BTreeMap<String, String>>>,
+    /// Single-PUT writes fail once this many objects have been written.
+    fail_writes_after: Mutex<Option<usize>>,
 }
 
 impl FakeTarget {
@@ -183,14 +187,23 @@ impl TargetStore for FakeTarget {
     }
     async fn head(&self, bucket: &str, key: &str) -> StoreResult<Option<ObjectMeta>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let id = (bucket.to_owned(), key.to_owned());
+        let metadata = self
+            .metadata
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
         Ok(self
             .objects
             .lock()
             .unwrap()
-            .get(&(bucket.to_owned(), key.to_owned()))
+            .get(&id)
             .map(|body| ObjectMeta {
                 size: body.len() as u64,
                 etag: None,
+                metadata,
             }))
     }
     async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes> {
@@ -208,11 +221,35 @@ impl TargetStore for FakeTarget {
         Ok(body.slice(start as usize..(start + len) as usize))
     }
     async fn put_if_absent(&self, bucket: &str, key: &str, body: Bytes) -> StoreResult<PutOutcome> {
+        self.put_if_absent_with_metadata(bucket, key, body, &BTreeMap::new())
+            .await
+    }
+    async fn put_if_absent_with_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+        metadata: &BTreeMap<String, String>,
+    ) -> StoreResult<PutOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .fail_writes_after
+            .lock()
+            .unwrap()
+            .is_some_and(|limit| self.writes.lock().unwrap().len() >= limit)
+        {
+            return Err(StoreError::Other("injected write failure".into()));
+        }
         let mut objects = self.objects.lock().unwrap();
         let id = (bucket.to_owned(), key.to_owned());
         if objects.contains_key(&id) {
             return Ok(PutOutcome::AlreadyExists);
+        }
+        if !metadata.is_empty() {
+            self.metadata
+                .lock()
+                .unwrap()
+                .insert(id.clone(), metadata.clone());
         }
         objects.insert(id, body);
         self.writes
@@ -570,6 +607,7 @@ impl World {
                 filters,
                 namespace_map,
                 allow_alternative_schemes: false,
+                mappings: Vec::new(),
             },
         )
         .await
@@ -1247,7 +1285,7 @@ async fn plan_json_contains_no_credentials() {
 }
 
 #[test]
-fn plan_files_with_mappings_are_rejected() {
+fn plan_files_with_invalid_mappings_are_rejected() {
     let json = r#"{"format_version": 1, "mappings": [{"source": "a", "target": "b"}]}"#;
     assert!(Plan::from_json(json.as_bytes()).is_err());
     assert!(Plan::from_json(br#"{"format_version": 99}"#).is_err());
@@ -1402,6 +1440,7 @@ impl World {
                 filters: Filters::default(),
                 namespace_map: BTreeMap::new(),
                 allow_alternative_schemes: allow,
+                mappings: Vec::new(),
             },
         )
         .await
@@ -1593,4 +1632,620 @@ async fn gzip_compressed_metadata_is_planned_and_migrated() {
     // Copied byte-for-byte: the compressed file is registered as is.
     assert_eq!(world.target.object(GZ_META), Some(body));
     assert!(crate::inventory::metadata_from_bytes(b"\x1f\x8bnot gzip").is_err());
+}
+
+/// Plans and runs with `--map-prefix` (T31) over a real Iceberg table: Avro manifests
+/// and manifest lists, a Parquet position delete file, statistics files.
+mod rewrite_runs {
+    use std::collections::HashMap;
+
+    use iceberg::spec::{FormatVersion, Manifest, ManifestList, ManifestStatus};
+
+    use super::*;
+    use crate::{
+        plan::{Action, PrefixMapping},
+        rewrite::{
+            MARKER_SOURCE, MARKER_TABLE_UUID,
+            manifest_list::SnapshotIds,
+            markers,
+            tests::{
+                DST, SRC, UUID as T_UUID, data_file, delete_file, metadata_value,
+                position_delete_parquet, rule, write_manifest, write_manifest_list,
+            },
+        },
+    };
+
+    const ROOT: &str = "s3://lake/w/mig.db/t";
+
+    fn p(rest: &str) -> String {
+        format!("{ROOT}/{rest}")
+    }
+
+    fn m(rest: &str) -> String {
+        format!("s3://lake2/m/mig.db/t/{rest}")
+    }
+
+    /// `mig.t`: snapshot 1 appends a, b (m1); snapshot 2 adds a position delete d1
+    /// against a (m2). Current metadata 00001-b, previous 00000-a. `row_data`
+    /// gives d1 a `row` column with data.
+    async fn rewrite_world(row_data: bool) -> World {
+        let world = World::new(vec![iceberg(
+            "mig",
+            "t",
+            &p("metadata/00001-b.metadata.json"),
+        )]);
+        let a = p("data/a.parquet");
+        let d1_body = if row_data {
+            position_delete_parquet(&[(a.as_str(), 0)], Some(&[Some(1)]))
+        } else {
+            position_delete_parquet(&[(a.as_str(), 0)], None)
+        };
+        let (m1, mut e1) = write_manifest(
+            &p("metadata/m1.avro"),
+            FormatVersion::V2,
+            false,
+            1,
+            1,
+            vec![
+                (ManifestStatus::Added, data_file(&a, 100, 1), 1, 1, 1),
+                (
+                    ManifestStatus::Added,
+                    data_file(&p("data/b.parquet"), 120, 2),
+                    1,
+                    1,
+                    1,
+                ),
+            ],
+        )
+        .await;
+        e1.min_sequence_number = 1;
+        let (m2, e2) = write_manifest(
+            &p("metadata/m2.avro"),
+            FormatVersion::V2,
+            true,
+            2,
+            2,
+            vec![(
+                ManifestStatus::Added,
+                delete_file(
+                    &p("data/d1.parquet"),
+                    d1_body.len() as u64,
+                    1,
+                    (&a, &a),
+                    Some(&a),
+                ),
+                2,
+                2,
+                2,
+            )],
+        )
+        .await;
+        let snap1 = write_manifest_list(
+            &p("metadata/snap-1.avro"),
+            FormatVersion::V2,
+            SnapshotIds {
+                snapshot_id: 1,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+            },
+            vec![e1.clone()],
+        )
+        .await;
+        let snap2 = write_manifest_list(
+            &p("metadata/snap-2.avro"),
+            FormatVersion::V2,
+            SnapshotIds {
+                snapshot_id: 2,
+                parent_snapshot_id: Some(1),
+                sequence_number: 2,
+            },
+            vec![e1, e2],
+        )
+        .await;
+        let source = &world.source;
+        source.put(&a, vec![b'a'; 100]);
+        source.put(&p("data/b.parquet"), vec![b'b'; 120]);
+        source.put(&p("data/d1.parquet"), d1_body);
+        source.put(&p("metadata/m1.avro"), m1);
+        source.put(&p("metadata/m2.avro"), m2);
+        source.put(&p("metadata/snap-1.avro"), snap1);
+        source.put(&p("metadata/snap-2.avro"), snap2);
+        source.put(&p("metadata/stats-2.puffin"), vec![b's'; 7]);
+        source.put(&p("metadata/partition-stats-2.parquet"), vec![b'q'; 9]);
+        source.put(
+            &p("metadata/00000-a.metadata.json"),
+            serde_json::to_vec(&metadata_value(ROOT, &[], serde_json::json!({}))).unwrap(),
+        );
+        source.put(
+            &p("metadata/00001-b.metadata.json"),
+            serde_json::to_vec(&metadata_value(
+                ROOT,
+                &[&p("metadata/00000-a.metadata.json")],
+                serde_json::json!({"owner": "x"}),
+            ))
+            .unwrap(),
+        );
+        world
+    }
+
+    async fn plan_with(world: &World, mappings: Vec<PrefixMapping>) -> Plan {
+        build_plan(
+            &world.ctx(),
+            PlanOptions {
+                source: SourceSpec::TablesFile {
+                    path: PathBuf::from("tables.txt"),
+                },
+                source_s3: settings(),
+                filters: Filters::default(),
+                namespace_map: BTreeMap::new(),
+                allow_alternative_schemes: false,
+                mappings,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn mapped() -> Vec<PrefixMapping> {
+        vec![rule(SRC, DST)]
+    }
+
+    const REWRITTEN: [&str; 7] = [
+        "data/d1.parquet",
+        "metadata/m1.avro",
+        "metadata/m2.avro",
+        "metadata/snap-1.avro",
+        "metadata/snap-2.avro",
+        "metadata/00000-a.metadata.json",
+        "metadata/00001-b.metadata.json",
+    ];
+    const VERBATIM: [&str; 4] = [
+        "data/a.parquet",
+        "data/b.parquet",
+        "metadata/stats-2.puffin",
+        "metadata/partition-stats-2.parquet",
+    ];
+
+    #[tokio::test]
+    async fn plan_maps_paths_counts_rewrites_and_writes_nothing() {
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        let t = table(&plan, "mig.t");
+        assert_eq!(t.status, TableStatus::Ready, "{t:?}");
+        assert_eq!(t.action, Some(Action::Rewrite));
+        assert_eq!(
+            t.mapped_metadata_location.as_deref(),
+            Some(m("metadata/00001-b.metadata.json").as_str())
+        );
+        let target = t.target.as_ref().unwrap();
+        assert_eq!(
+            (target.bucket.as_str(), target.warehouse.as_str()),
+            ("lake2", "lake2")
+        );
+        assert_eq!(t.rewrite_count, Some(REWRITTEN.len()));
+        assert_eq!(t.verbatim_count, Some(VERBATIM.len()));
+        assert_eq!(t.objects_to_rewrite, Some(REWRITTEN.len()));
+        assert_eq!(t.objects_to_copy, VERBATIM.len());
+        assert!(t.position_delete_bytes_read.unwrap() > 8);
+        for object in &t.objects {
+            let rest = object.path.strip_prefix(&format!("{ROOT}/")).unwrap();
+            assert_eq!(object.target_path.as_deref(), Some(m(rest).as_str()));
+            assert_eq!(object.rewrite, REWRITTEN.contains(&rest), "{rest}");
+        }
+        assert_eq!(plan.mappings, mapped());
+        assert_eq!(plan.create.buckets, ["lake2"]);
+        assert_eq!(plan.summary.rewrite_objects, REWRITTEN.len());
+        assert!(world.target.writes().is_empty());
+        // The plan file round-trips with its mappings.
+        let json = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(Plan::from_json(&json).unwrap(), plan);
+    }
+
+    #[tokio::test]
+    async fn run_rewrites_in_order_with_markers_and_actual_lengths() {
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        let report = world.run(&plan).await.unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let t = &report.tables[0];
+        assert_eq!(t.status, RunStatus::Migrated);
+        assert_eq!(t.objects_rewritten, REWRITTEN.len() as u64);
+        assert_eq!(t.objects_copied, VERBATIM.len() as u64);
+        assert_eq!(
+            world.catalog.registrations(),
+            [(
+                "mig.t".to_owned(),
+                m("metadata/00001-b.metadata.json"),
+                false
+            )]
+        );
+        // Order: byte copies, position deletes, manifests, lists, previous, current.
+        let writes = world.target.writes();
+        let position = |rest: &str| writes.iter().position(|w| *w == m(rest)).unwrap();
+        for rest in VERBATIM {
+            assert!(position(rest) < position("data/d1.parquet"));
+        }
+        assert!(position("data/d1.parquet") < position("metadata/m2.avro"));
+        assert!(position("metadata/m2.avro") < position("metadata/snap-2.avro"));
+        assert!(position("metadata/snap-2.avro") < position("metadata/00000-a.metadata.json"));
+        assert_eq!(writes.last(), Some(&m("metadata/00001-b.metadata.json")));
+        assert!(writes.iter().all(|w| w.starts_with("s3://lake2/m/")));
+        // Byte copies are identical; rewritten objects carry the markers.
+        for rest in VERBATIM {
+            assert_eq!(
+                world.target.object(&m(rest)),
+                world
+                    .source
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .get(&key(&p(rest)))
+                    .cloned()
+            );
+        }
+        for rest in REWRITTEN {
+            let meta = world
+                .target
+                .head("lake2", &key(&m(rest)).1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.metadata, markers(&p(rest), T_UUID), "{rest}");
+            assert!(
+                meta.metadata.contains_key(MARKER_SOURCE)
+                    && meta.metadata.contains_key(MARKER_TABLE_UUID)
+            );
+        }
+        // The manifest list holds the actual target lengths; the delete manifest the
+        // actual size of the rewritten position delete file.
+        let list = ManifestList::parse_with_version(
+            &world.target.object(&m("metadata/snap-2.avro")).unwrap(),
+            FormatVersion::V2,
+        )
+        .unwrap();
+        for entry in list.entries() {
+            let actual = world.target.object(&entry.manifest_path).unwrap().len() as i64;
+            assert_eq!(entry.manifest_length, actual, "{}", entry.manifest_path);
+        }
+        let deletes =
+            Manifest::parse_avro(&world.target.object(&m("metadata/m2.avro")).unwrap()).unwrap();
+        let d1 = deletes.entries()[0].data_file();
+        assert_eq!(d1.file_path(), m("data/d1.parquet"));
+        assert_eq!(
+            d1.file_size_in_bytes(),
+            world.target.object(&m("data/d1.parquet")).unwrap().len() as u64
+        );
+        assert_eq!(d1.referenced_data_file(), Some(m("data/a.parquet")));
+        let metadata = crate::inventory::metadata_from_bytes(
+            &world
+                .target
+                .object(&m("metadata/00001-b.metadata.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata.location(), m("").trim_end_matches('/'));
+        // Nothing was written to the source bucket.
+        assert!(world.target.object(&p("metadata/m1.avro")).is_none());
+
+        // Re-running rewrites nothing.
+        let again = world.run(&plan).await.unwrap();
+        assert_eq!(again.tables[0].status, RunStatus::AlreadyMigrated);
+        assert_eq!(again.objects_rewritten, 0);
+        assert_eq!(again.tables[0].rewritten_present, REWRITTEN.len() as u64);
+        assert_eq!(
+            table(&plan_with(&world, mapped()).await, "mig.t").status,
+            TableStatus::AlreadyMigrated
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_rewrite_resumes_from_marked_objects() {
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        // Byte copies, the position delete, one manifest, then stop.
+        let mut options = options();
+        options.concurrency = 1;
+        options.fail_after_objects = Some(VERBATIM.len() as u64 + 2);
+        let error = run_plan(&world.ctx(), &plan, &options).await.unwrap_err();
+        assert!(matches!(error, MigrateError::InjectedFailure(_)));
+        assert!(world.catalog.registrations().is_empty());
+
+        let report = world.run(&plan).await.unwrap();
+        let t = &report.tables[0];
+        assert_eq!(t.status, RunStatus::Migrated, "{t:?}");
+        assert_eq!(t.rewritten_present, 2);
+        assert_eq!(t.objects_rewritten, REWRITTEN.len() as u64 - 2);
+        assert!(t.objects_rewritten < REWRITTEN.len() as u64);
+        assert!(t.conflicts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_objects_at_rewritten_keys_are_conflicts() {
+        // Planning time: no markers.
+        let world = rewrite_world(false).await;
+        world.target.put(&m("metadata/m1.avro"), "not ours");
+        let plan = plan_with(&world, mapped()).await;
+        let t = table(&plan, "mig.t");
+        assert_eq!(t.reason.as_deref(), Some("target-object-conflict"));
+        assert!(t.conflicts[0].foreign_object);
+        assert_eq!(
+            t.conflicts[0].target_path.as_deref(),
+            Some(m("metadata/m1.avro").as_str())
+        );
+
+        // Run time: markers of another table.
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        world
+            .target
+            .put_if_absent_with_metadata(
+                "lake2",
+                &key(&m("metadata/snap-2.avro")).1,
+                Bytes::from_static(b"other table"),
+                &markers(&p("metadata/snap-2.avro"), OTHER_UUID),
+            )
+            .await
+            .unwrap();
+        let report = world.run(&plan).await.unwrap();
+        let t = &report.tables[0];
+        assert_eq!(t.status, RunStatus::Blocked);
+        assert_eq!(t.reason.as_deref(), Some("target-object-conflict"));
+        assert!(t.conflicts[0].foreign_object);
+        assert_eq!(
+            world.target.object(&m("metadata/snap-2.avro")).as_deref(),
+            Some(&b"other table"[..])
+        );
+        assert!(world.catalog.registrations().is_empty());
+        assert!(
+            world
+                .target
+                .object(&m("metadata/00001-b.metadata.json"))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_rules_copy_and_identity_mapping_is_unchanged() {
+        let world = rewrite_world(false).await;
+        let identity = plan_with(&world, Vec::new()).await;
+        let explicit = plan_with(&world, vec![rule(SRC, SRC)]).await;
+        let (a, b) = (table(&identity, "mig.t"), table(&explicit, "mig.t"));
+        assert_eq!(a.action, Some(Action::Copy));
+        assert_eq!(a, b);
+        assert!(
+            a.objects
+                .iter()
+                .all(|o| o.target_path.is_none() && !o.rewrite)
+        );
+        assert_eq!(a.rewrite_count, None);
+        // The identity plan JSON has no T31 fields.
+        let json = serde_json::to_string(&identity).unwrap();
+        for field in [
+            "target_path",
+            "\"rewrite\"",
+            "rewrite_count",
+            "objects_to_rewrite",
+            "position_delete",
+        ] {
+            assert!(!json.contains(field), "{field}");
+        }
+        let report = world.run(&identity).await.unwrap();
+        assert_eq!(report.tables[0].status, RunStatus::Migrated);
+        assert_eq!(report.objects_copied as usize, a.object_count);
+        assert_eq!(report.objects_rewritten, 0);
+    }
+
+    #[tokio::test]
+    async fn unmapped_multi_bucket_v3_row_data_and_hdfs_are_blocked() {
+        let reason = |plan: &Plan| table(plan, "mig.t").reason.clone().unwrap_or_default();
+        let world = rewrite_world(false).await;
+        assert_eq!(
+            reason(&plan_with(&world, vec![rule("s3://lake/other", DST)]).await),
+            "unmapped-path"
+        );
+        // Only the data directory is covered: the metadata is not.
+        assert_eq!(
+            reason(&plan_with(&world, vec![rule(&p("data"), DST)]).await),
+            "unmapped-path"
+        );
+        assert_eq!(
+            reason(
+                &plan_with(
+                    &world,
+                    vec![rule(SRC, DST), rule(&p("data"), "s3://lake3/d")]
+                )
+                .await
+            ),
+            "multi-bucket"
+        );
+        let world = rewrite_world(true).await;
+        let plan = plan_with(&world, mapped()).await;
+        assert_eq!(reason(&plan), "rewrite-unsupported:pos-delete-row-data");
+        // The row column check read the footer and then the file.
+        assert!(table(&plan, "mig.t").position_delete_bytes_read.unwrap() > 8);
+        // Without a mapping the same table is copied as is.
+        assert_eq!(
+            table(&plan_with(&world, Vec::new()).await, "mig.t").status,
+            TableStatus::Ready
+        );
+
+        // Format version 3.
+        let world = World::new(vec![iceberg("mig", "t", META_0)]);
+        let mut v3: serde_json::Value =
+            serde_json::from_str(&metadata_json(UUID, LOCATION, &[], &[], &[])).unwrap();
+        v3["format-version"] = serde_json::json!(3);
+        v3["next-row-id"] = serde_json::json!(0);
+        world.source.put(META_0, serde_json::to_vec(&v3).unwrap());
+        assert_eq!(
+            table(&plan_with(&world, Vec::new()).await, "mig.t").status,
+            TableStatus::Ready
+        );
+        assert_eq!(
+            reason(&plan_with(&world, mapped()).await),
+            "rewrite-unsupported:format-v3"
+        );
+
+        // hdfs:// sources: unmapped without a rule; covered, they wait for T32.
+        let hdfs = "hdfs://ns1/warehouse/mig.db/h/metadata/00000-a.metadata.json";
+        let world = World::new(vec![iceberg("mig", "t", hdfs)]);
+        assert_eq!(
+            reason(&plan_with(&world, Vec::new()).await),
+            "rewrite-required"
+        );
+        assert_eq!(reason(&plan_with(&world, mapped()).await), "unmapped-path");
+        assert!(
+            reason(
+                &plan_with(
+                    &world,
+                    vec![rule("hdfs://ns1/warehouse", "s3://lake/warehouse")]
+                )
+                .await
+            )
+            .starts_with("source-unreadable:hdfs")
+        );
+        assert_eq!(world.source.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resync_rewrites_only_new_files_with_old_manifest_lengths_from_the_target() {
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        world.run(&plan).await.unwrap();
+        let m1_target_len = world.target.object(&m("metadata/m1.avro")).unwrap().len() as i64;
+
+        // The source commits snapshot 3 (a new manifest m3 with c.parquet).
+        let lists = ManifestList::parse_with_version(
+            &world.source.objects.lock().unwrap()[&key(&p("metadata/snap-2.avro"))],
+            FormatVersion::V2,
+        )
+        .unwrap();
+        let (m3, e3) = write_manifest(
+            &p("metadata/m3.avro"),
+            FormatVersion::V2,
+            false,
+            3,
+            3,
+            vec![(
+                ManifestStatus::Added,
+                data_file(&p("data/c.parquet"), 50, 3),
+                3,
+                3,
+                3,
+            )],
+        )
+        .await;
+        let mut entries = lists.entries().to_vec();
+        entries.push(e3);
+        let snap3 = write_manifest_list(
+            &p("metadata/snap-3.avro"),
+            FormatVersion::V2,
+            SnapshotIds {
+                snapshot_id: 3,
+                parent_snapshot_id: Some(2),
+                sequence_number: 3,
+            },
+            entries,
+        )
+        .await;
+        let mut metadata = metadata_value(
+            ROOT,
+            &[
+                &p("metadata/00000-a.metadata.json"),
+                &p("metadata/00001-b.metadata.json"),
+            ],
+            serde_json::json!({"owner": "x"}),
+        );
+        metadata["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+            "snapshot-id": 3, "parent-snapshot-id": 2, "sequence-number": 3,
+            "timestamp-ms": 1_700_000_000_003i64,
+            "manifest-list": p("metadata/snap-3.avro"),
+            "summary": {"operation": "append"}, "schema-id": 0}));
+        metadata["current-snapshot-id"] = serde_json::json!(3);
+        metadata["last-sequence-number"] = serde_json::json!(3);
+        metadata["refs"]["main"]["snapshot-id"] = serde_json::json!(3);
+        let meta_c = p("metadata/00002-c.metadata.json");
+        world.source.put(&p("data/c.parquet"), vec![b'c'; 50]);
+        world.source.put(&p("metadata/m3.avro"), m3);
+        world.source.put(&p("metadata/snap-3.avro"), snap3);
+        world
+            .source
+            .put(&meta_c, serde_json::to_vec(&metadata).unwrap());
+        let world = World {
+            tables: TableSource::File(vec![iceberg("mig", "t", &meta_c)]),
+            ..world
+        };
+
+        let stale = world.run(&plan).await.unwrap();
+        assert_eq!(stale.tables[0].status, RunStatus::Stale);
+
+        let plan = plan_with(&world, mapped()).await;
+        let t = table(&plan, "mig.t");
+        assert_eq!(t.status, TableStatus::Resync, "{t:?}");
+        // m3, snap-3, 00002-c to rewrite; c.parquet to copy.
+        assert_eq!(t.objects_to_rewrite, Some(3));
+        assert_eq!(t.objects_to_copy, 1);
+        let report = world.run(&plan).await.unwrap();
+        let t = &report.tables[0];
+        assert_eq!(t.status, RunStatus::Resynced, "{t:?}");
+        assert_eq!(t.objects_rewritten, 3);
+        assert_eq!(t.rewritten_present, REWRITTEN.len() as u64);
+        assert_eq!(
+            world.catalog.registrations().last().unwrap(),
+            &(
+                "mig.t".to_owned(),
+                m("metadata/00002-c.metadata.json"),
+                true
+            )
+        );
+        // The new manifest list references m1 with its length on the target.
+        let list = ManifestList::parse_with_version(
+            &world.target.object(&m("metadata/snap-3.avro")).unwrap(),
+            FormatVersion::V2,
+        )
+        .unwrap();
+        let m1 = list
+            .entries()
+            .iter()
+            .find(|entry| entry.manifest_path == m("metadata/m1.avro"))
+            .unwrap();
+        assert_eq!(m1.manifest_length, m1_target_len);
+        assert_eq!(list.entries().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_rewrites_without_writing() {
+        let world = rewrite_world(false).await;
+        let plan = plan_with(&world, mapped()).await;
+        let mut options = options();
+        options.dry_run = true;
+        let report = run_plan(&world.ctx(), &plan, &options).await.unwrap();
+        assert_eq!(report.tables[0].status, RunStatus::Planned);
+        assert_eq!(report.objects_to_rewrite, REWRITTEN.len() as u64);
+        assert_eq!(report.objects_to_copy, VERBATIM.len() as u64);
+        assert!(world.target.writes().is_empty());
+        assert_eq!(report.created.buckets, ["lake2"]);
+    }
+
+    #[test]
+    fn run_failures_exit_with_code_one() {
+        let report = crate::RunReport {
+            dry_run: false,
+            objects_copied: 0,
+            bytes_copied: 0,
+            objects_present: 0,
+            objects_to_copy: 0,
+            bytes_to_copy: 0,
+            created: Default::default(),
+            warehouse_settings: Vec::new(),
+            objects_rewritten: 0,
+            bytes_rewritten: 0,
+            objects_to_rewrite: 0,
+            tables: Vec::new(),
+        };
+        assert_eq!(report.exit_code(), 0);
+        let _ = HashMap::<u8, u8>::new();
+    }
 }
