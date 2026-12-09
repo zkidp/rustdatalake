@@ -43,6 +43,12 @@
 |  | T35 Spark 基线 | T33 | 代理 | `j/default`、`j/tuned`、`j/tuned-kafka` |
 |  | T36 Flink 基线 | T33 | 代理 | `f/default`、`f/tuned`、`f/tuned-kafka` |
 |  | T37 正式运行与报告 | T34、T35、T36 | 代理在 `rdl-dev2` 上运行 | 卡待写 |
+|  | T38 银行批量 SF10 关联修复 | T29 | 代理在 `rdl-dev` 上运行 | 扫描算子统计信息、`r/joins` 组、`bank_jobs.csv` 修复；SF10 下 R 跑完 12/12 并与 J 对比 |
+| **M10 企业平台对标** | E 企业平台对标设计 | 无 | 协调者写设计 | [`docs/ENTERPRISE.md`](ENTERPRISE.md)：与 Databricks、Snowflake、AWS、Fabric 的 Iceberg 互通（E1）和托管服务成本对比（E2）；拆为 T39–T42 |
+|  | T39 通用 Iceberg REST catalog 连接 | 无 | 代理 | OAuth2/token/请求头、凭据下发不改写地址、ADLS 与 GCS、SigV4 查重与方案 |
+|  | T40 互通矩阵 | T39 | 代理，需平台账号 | Databricks、Snowflake 优先，三个方向 × 八类用例 |
+|  | T41 托管服务批量成本对比 | T38、T40 | 代理，花钱 | 银行作业 SF10/SF100，按账单比每次作业花费 |
+|  | T42 托管服务实时对照 | T37、T41 | 代理，花钱 | 托管 Flink、Databricks 实时模式 |
 
 ## 依赖与并行
 
@@ -133,16 +139,19 @@ graph LR
 | T24 | 已合并：`purge_delay=100/1000` 在读取后空闲 60–90 秒随 `allocator_reclaim` 回到基线（+2–2.5 MiB），关闭回收则不回落；推荐方案 B 回到 mimalloc 默认 `1000 ms`。1.0.7 阶段汇总无缺页字段，方案 A 列出 4 处候选分配点 | `task/T24-rustfs-idle-reclaim` | #24 `bff3281` |
 | T25 | 已合并：`release.yml` 构建 5 个平台预编译包（Linux/macOS 约 49–57 MiB，Windows 101 MiB）与原生双架构 compactor 镜像；打标签只创建草稿 Release，复用并校验已固定的镜像；`rdl --version` 可用。发布第 1–4 步已完成（2026-12-08）：compactor 镜像 `1.0.0` 已发布并公开，digest 固定于 #27 `dd38c14`；rdl-dev 上用 1.0.0 Linux 包从空目录 `rdl up --stream risingwave --compaction --seed tpch-sf1` 92.9 s 就绪（G2 复核通过，compactor 从 GHCR 拉取）。全新 Ubuntu 26.04 x86_64 云主机（4 核 16 GB，仅装 Ubuntu 源 `docker.io` 29.1.3 + `docker-compose-v2`）用同一 1.0.0 包冷启动：349.9 s 就绪，超出 5 分钟，其中 `stream-compose` 255.5 s（首次拉取 RisingWave 镜像，解压后 11.1 GB）；镜像已缓存后再次 `rdl up` 94.0 s 就绪；SF1 Q1 聚合结果正确（2026-12-08）。`v1.0.0` 已发布（2026-12-08，[Release](https://github.com/zkidp/rustdatalake/releases/tag/v1.0.0)；打标签那次的 `release` job 因缺 `GH_REPO` 失败，草稿由该次运行校验过的产物手动创建，工作流已在 #30 修复） | [#25](https://github.com/zkidp/rustdatalake/pull/25) `1546e8d` | [T25](reports/T25.md) |
 | T26 | 已合并：README 改为英文为主（附基准结论表、已知限制、上游贡献），新增 `README_ZH.md`、`CHANGELOG.md`，版本 1.0.0。发现 `rdl --version` 不可用，已转入 T25 | [#26](https://github.com/zkidp/rustdatalake/pull/26) `9349ae6` | [T26](reports/T26.md) |
-| T29 | 已合并（本机 SF1）：五组 360 次比对全部 MATCH；每日作业热轮中位数 R 22.1 s、M 20.1 s、J tuned 76.6 s、J default 114.4 s，CPU 约为 J tuned 的 20%；P9（大表关联）占作业 41–51%，DataFusion hash join 内存涨约 3 GiB，DataFusion 54 的 hash join 不能落盘（apache/datafusion#24768），SF1 未触及 `r/spill` 上限。本机 SF10 待跑（预计 R 在 P9 有 OOM 风险） | [#32](https://github.com/zkidp/rustdatalake/pull/32) `a699882` | [T29](reports/T29.md) |
+| T29 | 已合并（本机 SF1）：五组 360 次比对全部 MATCH；每日作业热轮中位数 R 22.1 s、M 20.1 s、J tuned 76.6 s、J default 114.4 s，CPU 约为 J tuned 的 20%；P9（大表关联）占作业 41–51%，DataFusion hash join 内存涨约 3 GiB，DataFusion 54 的 hash join 不能落盘（apache/datafusion#24768），SF1 未触及 `r/spill` 上限。本机 SF10 已跑（#33）：J 两组 84/84 MATCH，J tuned 热作业 481.7 s；R default、M 在 P2、P9 被 cgroup OOM 杀掉，`r/spill` 在 P2、P9、P12 报 `ResourcesExhausted`（21 次中 3 次卡到 600 s 超时），根因是 hash join 构建侧不能落盘；能跑完的 10 条 R 为 J tuned 的 0.82 倍（SF1 为 0.26 倍）；datafusion#24768 评论草稿就绪未发 | [#32](https://github.com/zkidp/rustdatalake/pull/32) `a699882`、[#33](https://github.com/zkidp/rustdatalake/pull/33) `31bd648` | [T29](reports/T29.md) |
 | T30 | 设计已写（[FRAUD.md](FRAUD.md)，2026-12-09）。已定：消息队列 Redpanda 为主、Kafka 整栈对照；JVM 基线含 Spark 与 Flink；数据用自带发生器加 Sparkov（反欺诈）、IBM AML（反洗钱）回放。正式结果在新测试机 `rdl-dev2` 上跑（是否临时升到 8 vCPU 待定）。拆为 T33–T37 | — | — |
-| T33 | 卡已写（[T33](tasks/T33-fraud-harness.md)），待派发 | — | — |
+| T33 | 进行中：代理会话达到额度上限后暂停，本地有 WIP 提交，未推送；Redis 键改为 String JSON + DEL（开发者决定） | — | — |
 | T34 | 卡已写（[T34](tasks/T34-fraud-risingwave.md)），等 T33 | — | — |
 | T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
 | T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
+| T38 | 卡已写（[T38](tasks/T38-bank-sf10-joins.md)），待派发。先核实 `ParallelIcebergScanExec` 缺统计信息是否导致构建侧选错 | — | — |
+| E（企业对标） | 设计已写（[ENTERPRISE.md](ENTERPRISE.md)，2026-12-10），待开发者确定云与区域、账号与预算、是否公开等 7 项；T39 不需要账号 | — | — |
+| T39 | 卡已写（[T39](tasks/T39-rest-catalog.md)），待派发。`local` 模式不变；新增 `rest` 模式（OAuth2/token/请求头），本地用 Polaris 测试；启用 ADLS、GCS；SigV4 只调研 | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
-| T28 | 已写卡（前置 T27） | `task/T28-migrate-validate` |  |
+| T28 | 已合并：`rdl migrate validate`（metadata / count / sample 三级，按映射比较）、`status`（只读，列出未完成分片上传）、`--allow-alternative-schemes`（重传 rdl 凭据，开发者决定）；修复 T27 读不了 gzip metadata.json 的缺陷；`it_migrate_validate` 8 项全过；lakekeeper#843 评论草稿待发 | [#34](https://github.com/zkidp/rustdatalake/pull/34) `d14e56e` | [T28](reports/T28.md) |
 | T31 | 已写卡（前置 T27、T28） | `task/T31-migrate-rewrite` |  |
 | T32 | 已写卡（前置 T31） | `task/T32-migrate-hdfs` |  |
 

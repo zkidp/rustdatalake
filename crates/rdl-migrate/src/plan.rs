@@ -161,6 +161,9 @@ pub struct TablePlan {
     pub missing_objects: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Some path uses `s3a://` or `s3n://` (migratable only with --allow-alternative-schemes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alternative_scheme: bool,
 }
 
 impl TablePlan {
@@ -198,6 +201,7 @@ impl TablePlan {
             conflicts: Vec::new(),
             missing_objects: Vec::new(),
             warnings: Vec::new(),
+            alternative_scheme: false,
         }
     }
 
@@ -206,6 +210,15 @@ impl TablePlan {
         self.reason = Some(reason.into());
         self
     }
+}
+
+/// A warehouse storage-profile change that `run` applies idempotently.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct WarehouseSetting {
+    pub warehouse: String,
+    /// Set `allow-alternative-protocols: true` (accept `s3a://` / `s3n://`).
+    pub allow_alternative_protocols: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +259,13 @@ pub struct Plan {
     pub namespace_map: BTreeMap<String, String>,
     /// Path mappings (T31); empty means identity mapping.
     pub mappings: Vec<PrefixMapping>,
+    /// Planned with --allow-alternative-schemes (T28).
+    #[serde(default)]
+    pub allow_alternative_schemes: bool,
+    /// Warehouse storage settings `run` changes (T28), e.g.
+    /// `allow-alternative-protocols: true` for `s3a://` tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warehouse_settings: Vec<WarehouseSetting>,
     pub create: TargetResources,
     pub summary: Summary,
     pub tables: Vec<TablePlan>,
@@ -276,6 +296,8 @@ pub struct PlanOptions {
     pub source_s3: SourceS3Settings,
     pub filters: Filters,
     pub namespace_map: BTreeMap<String, String>,
+    /// Accept `s3a://` / `s3n://` tables (T28).
+    pub allow_alternative_schemes: bool,
 }
 
 /// Everything planning and running talk to.
@@ -369,7 +391,7 @@ pub(crate) enum SourceClass {
     Iceberg(String),
 }
 
-pub(crate) fn classify_source(table: &SourceTable) -> SourceClass {
+pub(crate) fn classify_source(table: &SourceTable, allow_alternative: bool) -> SourceClass {
     if table.is_view() {
         return SourceClass::SkippedView;
     }
@@ -379,7 +401,7 @@ pub(crate) fn classify_source(table: &SourceTable) -> SourceClass {
     let Some(location) = table.metadata_location() else {
         return SourceClass::Blocked("source-unreadable:no-metadata-location".into());
     };
-    match SchemeClass::of(location).blocked_reason() {
+    match SchemeClass::of(location).blocked_reason_allowing(allow_alternative) {
         Some(reason) => SourceClass::Blocked(reason),
         None => SourceClass::Iceberg(location.to_owned()),
     }
@@ -461,6 +483,7 @@ impl TargetCache {
 pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan> {
     let mut cache = TargetCache::default();
     let mut create = TargetResources::default();
+    let mut warehouse_settings = Vec::new();
     let mut tables = Vec::new();
     for (database, name) in ctx.source.names().await? {
         let qualified = format!("{database}.{name}");
@@ -482,6 +505,22 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
             && let Some(target) = &plan.target
         {
             cache.note_resources(ctx, target, &mut create).await?;
+            if plan.alternative_scheme {
+                let enabled = cache
+                    .warehouse(ctx.catalog, &target.warehouse)
+                    .await?
+                    .is_some_and(|info| info.allow_alternative_protocols);
+                if !enabled
+                    && !warehouse_settings
+                        .iter()
+                        .any(|setting: &WarehouseSetting| setting.warehouse == target.warehouse)
+                {
+                    warehouse_settings.push(WarehouseSetting {
+                        warehouse: target.warehouse.clone(),
+                        allow_alternative_protocols: true,
+                    });
+                }
+            }
         }
         tables.push(plan);
     }
@@ -515,6 +554,8 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
         filters: options.filters,
         namespace_map: options.namespace_map,
         mappings: Vec::new(),
+        allow_alternative_schemes: options.allow_alternative_schemes,
+        warehouse_settings,
         create,
         summary,
         tables,
@@ -536,7 +577,8 @@ async fn plan_table(
     options: &PlanOptions,
     table: &SourceTable,
 ) -> Result<TablePlan> {
-    let metadata_location = match classify_source(table) {
+    let allow_alternative = options.allow_alternative_schemes;
+    let metadata_location = match classify_source(table, allow_alternative) {
         SourceClass::SkippedView => return Ok(TablePlan::new(table, TableStatus::SkippedView)),
         SourceClass::SkippedNonIceberg => {
             return Ok(TablePlan::new(table, TableStatus::SkippedNonIceberg));
@@ -567,7 +609,9 @@ async fn plan_table(
     if let Some(key) = props::first_rejected(metadata.properties().keys()) {
         return Ok(plan.block(format!("unsupported-property:{key}")));
     }
-    if let Some(reason) = SchemeClass::of(metadata.location()).blocked_reason() {
+    if let Some(reason) =
+        SchemeClass::of(metadata.location()).blocked_reason_allowing(allow_alternative)
+    {
         return Ok(plan.block(reason));
     }
 
@@ -575,11 +619,16 @@ async fn plan_table(
         Ok(files) => files,
         Err(error) => return Ok(plan.block(unreadable(error))),
     };
-    if let Some(reason) =
-        SchemeClass::worst(files.iter().map(|file| file.path.as_str())).blocked_reason()
-    {
+    let worst = SchemeClass::worst(
+        files
+            .iter()
+            .map(|file| file.path.as_str())
+            .chain([metadata.location(), metadata_location.as_str()]),
+    );
+    if let Some(reason) = worst.blocked_reason_allowing(allow_alternative) {
         return Ok(plan.block(reason));
     }
+    plan.alternative_scheme = worst == SchemeClass::Alternative;
     let mut buckets = BTreeSet::new();
     let mut parsed = Vec::with_capacity(files.len());
     for file in files {

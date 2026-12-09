@@ -67,6 +67,20 @@ impl SchemeClass {
         }
     }
 
+    /// Like [`Self::blocked_reason`], but `s3a://` / `s3n://` are accepted when
+    /// `allow_alternative` (`--allow-alternative-schemes`, T28).
+    pub fn blocked_reason_allowing(&self, allow_alternative: bool) -> Option<String> {
+        match self {
+            Self::Alternative if allow_alternative => None,
+            other => other.blocked_reason(),
+        }
+    }
+
+    /// S3 or an S3 alternative scheme: readable by the S3 stores.
+    pub fn is_s3_family(&self) -> bool {
+        matches!(self, Self::S3 | Self::Alternative)
+    }
+
     fn rank(&self) -> u8 {
         match self {
             Self::S3 => 0,
@@ -113,6 +127,18 @@ mod tests {
         assert_eq!(
             SchemeClass::worst(["s3://a/b", "hdfs://n/x", "s3a://a/c"]),
             SchemeClass::Hdfs
+        );
+        assert_eq!(
+            SchemeClass::of("s3a://a/b").blocked_reason_allowing(false),
+            Some("alt-scheme".to_owned())
+        );
+        assert_eq!(
+            SchemeClass::of("s3a://a/b").blocked_reason_allowing(true),
+            None
+        );
+        assert_eq!(
+            SchemeClass::of("hdfs://n/x").blocked_reason_allowing(true),
+            Some("rewrite-required".to_owned())
         );
     }
 }

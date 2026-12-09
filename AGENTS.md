@@ -51,6 +51,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   ```
   锁里的最后一步必须是清理，保证释放锁时不留下任何容器或数据卷。不要在锁外启动 compose。
 - **磁盘占用：** 每个任务目录的 `target` 可达 10–20 GB。在 `rdl-dev` 上编译时一律设 `CARGO_PROFILE_DEV_DEBUG=0`（release 构建不受影响）。动手编译前先看 `df -h ~`，剩余不足 25 GB 时停下上报，不要删别人的目录。任务的 PR 合并后，删掉自己目录下的 `target`。
+- **NAS 冷存储 `/mnt/nas`：** 局域网 NAS 通过 SMB 挂在 `/mnt/nas`（约 6 TB 可用，千兆链路，写入约 110 MB/s；NAS 不在线时目录为空或不可访问，脚本要先检查 `mountpoint -q /mnt/nas`）。只放冷数据：原始数据集压缩包、跑完的 `results/` 归档、需要长期保留的日志。**不要**把 Docker 数据目录、cargo `target/`、基准的数据卷（RustFS、Postgres、Iceberg 仓库）或任何被计时的读写路径放到这里：网络 IO 会让测量失真，SMB 对 fsync 和文件锁的支持也不完整。每个任务的归档放在 `/mnt/nas/rustdatalake/Txx/` 下，不要动这个目录之外的内容。
 - **编译缓存：** 这台机器编译很慢（主项目 release 构建 10–25 分钟）。如果 `command -v sccache` 有输出，编译时设 `RUSTC_WRAPPER=sccache` 和 `CARGO_INCREMENTAL=0`，让各任务共享已编译的依赖。**不要**让多个任务共用同一个 `CARGO_TARGET_DIR`：不同分支编出的 `rdl` 二进制同名，会互相覆盖。没装 sccache 时照常编译，不要自行安装。
 - **同时开工的代理不超过 2 个。** 再多只会排队等锁和抢 CPU。长时间占锁的测试（10 分钟以上的浸泡测试、基准）在报告里写明占锁时长。
 - **基准运行期间不要编译。** 开发者跑 `rdl bench`（如 T15）时会持有锁并占满 4 核；此时代理的编译会干扰测量结果。看到 `ps` 里有 `rdl bench` 在跑，就等它结束再编译。
@@ -62,6 +63,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - 完整 10 分钟版 `it_stream_rw`（默认参数；CI 中通过 `RDL_IT_STREAM_RW_MINUTES=3` 与 `RDL_IT_STREAM_RW_INTERVAL_SECS=90` 缩短浸泡时长，仍要求快照数随时间严格增长）；
   - 完整版 `it_e2e`（默认 `rdl up --stream risingwave --compaction --seed tpch-sf1`，验证 G2 ≤ 5 分钟与 compaction 守护进程；CI 中通过 `RDL_IT_E2E_SEED=tpch-sf0.1` 与 `RDL_IT_E2E_COMPACTION=false` 运行快速冒烟）。
   - `it_migrate`（T27 迁移端到端测试：同时运行 J 栈和 R 栈，依赖 J 栈的 HMS/Spark 镜像，约 10–20 分钟，CI 跳过；须在仓库根目录的检出中运行，锁内最后清理 `docker compose -f bench/stacks/j/compose.yaml --profile seed down -v --remove-orphans` 和 `rdl down --volumes --yes`）。
+  - `it_migrate_validate`（T28 迁移校验端到端测试：J 栈灌 TPC-H SF0.1 加 `s3a://` 表和 MoR 表，R 栈 `migrate plan/run/validate/status`，含 22 条 TPC-H 查询两侧比对和故障注入，依赖 J 栈的 HMS/Spark 镜像，CI 跳过；运行位置和锁内清理同 `it_migrate`）。
   - `it_fraud_ref`（T33 实时反欺诈基准公共部分端到端测试：`ref` 组、synthetic 数据源，W1 500 TPS × 60 秒、W2 1000 事件/秒 × 60 秒，约 5 分钟；只在 `rdl-dev2` 上运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml --profile redpanda --profile redis down -v --remove-orphans`）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
@@ -69,7 +71,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 ### 测试机 `rdl-dev2`
 
 - 第二台 Linux 测试机（2026-12-09 加入），用 SSH 别名 `ssh rdl-dev2` 访问，别名和密钥在开发者本机的 `~/.ssh/config` 里。
-- 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。
+- 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。主项目 `cargo build --release -p rdl-cli` 冷编译约 23.5 分钟（2026-12-09 实测）。
 - 用途：
   - T33–T37（实时反欺诈基准）的开发、冒烟和**正式结果**都在这台机器上跑；
   - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
@@ -77,6 +79,18 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
+
+### 临时开发机 `rdl-dev3`
+
+- 第三台 Linux 机器（2026-12-10 加入），**临时使用，到 2026-12-20 为止**，之后会删除。用 SSH 别名 `ssh rdl-dev3` 访问。
+- 规格：8 vCPU、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
+- 用途：
+  - 只做开发、编译和集成测试，用来分担 `rdl-dev`、`rdl-dev2` 的排队；
+  - **不跑任何正式基准结果**：规格与 `rdl-dev`、`rdl-dev2` 不同，结果不可比；
+  - 派到这台机器的任务，卡里写 `rdl-dev` 或 `rdl-dev2` 的地方按 `rdl-dev3` 执行，报告里写明。
+- 规则与 `rdl-dev2` 相同：工作目录 `~/work/rustdatalake-Txx`；所有 Docker 操作在本机 `flock /tmp/rdl-docker.lock` 内进行，锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；同时开工的代理不超过 2 个。
+- 机器到期会被删除，上面不保留任何东西。需要留存的结果在 PR 合并前拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。
+- **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev3`。
 
 ## 上游问题：一律起草 issue
 

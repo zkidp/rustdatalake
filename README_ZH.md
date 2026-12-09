@@ -208,6 +208,86 @@ rdl down
 rdl down --volumes --yes
 ```
 
+## 从 Hive Metastore + Spark 迁移（Migrating from Hive Metastore + Spark）
+
+`rdl migrate` 把注册在 Hive Metastore（HMS）、存放在 S3 兼容存储（MinIO 或任意 S3 端点）上的 Iceberg 表迁到 rustdatalake：按相同的桶名和 key 把表引用的全部文件复制到 RustFS，在 Lakekeeper 中注册并保持快照历史不变，然后校验结果。它从不写源端的 metastore 和存储。设计见 [docs/MIGRATION.md](docs/MIGRATION.md)。
+
+**不迁移的内容：** 非 Iceberg 的 Hive 表（Parquet/ORC/文本表）、Hive 视图和 Iceberg 视图。`rdl migrate plan` 会逐个列出并说明原因，对表还会提示如何先转成 Iceberg 表；全部 blocked 原因见 [docs/MIGRATION.md](docs/MIGRATION.md)。路径改写（把表迁到别的桶或前缀）和 HDFS 源将在后续版本提供（coming in a later release）。
+
+**源凭据**只从环境变量读取，不接受命令行参数，也不会写进计划文件和日志：
+
+| 环境变量 | 含义 |
+| --- | --- |
+| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | 源 S3 access key（必填） |
+| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | 源 S3 secret key（必填） |
+| `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | 源 S3 session token（可选） |
+
+路径为 `s3a://` 或 `s3n://` 的表，`plan` 和 `run` 都要加 `--allow-alternative-schemes`；`run` 会在目标 warehouse 上设 `allow-alternative-protocols: true`。Lakekeeper 只接受连同存储凭据一起提交的这项修改，所以 `rdl` 会重新提交 `deploy/.env` 中它自己的 RustFS 凭据，并且只对使用当前 RustFS 端点的 warehouse 这样做。
+
+**切换流程**（第 8 步之前源端照常服务；把主机名换成你的）：
+
+1. 启动 rustdatalake（不需要 `--seed`）。
+2. 提供源凭据。
+3. 生成计划：审阅非 Iceberg 表清单和每个 `blocked` 原因。`plan` 对两侧都只读。
+4. 复制并注册。源端可以照常运行，大部分数据在这一步复制。
+5. 停止源端所有写入（Spark 作业、流作业、维护任务）。
+6. 再执行一次 plan 和 run：只复制新增文件，表以 `resync` 前移。
+7. 校验（`--level metadata|count|sample`，默认 `sample`；`--queries FILE.sql` 可重复给出），并查看每张表的状态。
+8. 把读写切到 rustdatalake。源端数据保留到你决定删除为止；`rdl migrate` 从不删除源数据。
+
+**bash**
+
+```bash
+# 1
+rdl up
+# 2
+export RDL_MIGRATE_SOURCE_ACCESS_KEY_ID='<source access key>'
+export RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY='<source secret key>'
+# 3
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+# 4
+rdl migrate run migrate-plan.json
+# 5：停止源端所有写入
+# 6
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+rdl migrate run migrate-plan.json
+# 7
+rdl migrate validate migrate-plan.json --queries my-check.sql
+rdl migrate status migrate-plan.json
+```
+
+**PowerShell**
+
+```powershell
+# 1
+rdl up
+# 2
+$env:RDL_MIGRATE_SOURCE_ACCESS_KEY_ID = '<source access key>'
+$env:RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY = '<source secret key>'
+# 3
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+# 4
+rdl migrate run migrate-plan.json
+# 5：停止源端所有写入
+# 6
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+rdl migrate run migrate-plan.json
+# 7
+rdl migrate validate migrate-plan.json --queries my-check.sql
+rdl migrate status migrate-plan.json
+```
+
+`run` 把进度追加到 `migrate-plan.json.journal.jsonl`；`validate` 写出 `migrate-plan.json.validation.json`。metastore 要求 Kerberos 时，用 `--tables-file` 代替 `--hms-uri`（[docs/MIGRATION.md](docs/MIGRATION.md) D2、D10）。回退：第 8 步之前源端未被改动，随时可以退回原栈；第 8 步之后，rustdatalake 上的新提交不会回写到源端。
+
+**退出码：**
+
+| 命令 | `0` | `1` | `2` |
+| --- | --- | --- | --- |
+| `rdl migrate plan` | 计划已写出 | 出错 | 加了 `--fail-on-skipped` 且有非 Iceberg 表或视图 |
+| `rdl migrate run` | 所有 `ready` / `resync` 表都已完成 | 出错 | 部分表为 `blocked`、`stale` 或 `diverged`，其余已完成 |
+| `rdl migrate validate` | 所有已迁移的表和查询都一致 | 有任何不一致或读取失败，或出错 | — |
+| `rdl migrate status` | 已输出状态（只读） | 出错 | — |
+
 ## 已知限制
 
 - **仅限开发环境（鉴权已关闭）：** 默认不启用服务鉴权，宿主机端口仅绑定 `127.0.0.1`，随机凭据写入 `deploy/.env`。高可用、多租户、Kerberos、Hadoop API 兼容与 Helm/K8s 不在 v1 目标范围内（[docs/DESIGN.md](docs/DESIGN.md)、[docs/reports/T05.md](docs/reports/T05.md)）。

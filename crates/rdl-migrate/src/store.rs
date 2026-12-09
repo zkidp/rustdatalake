@@ -78,6 +78,45 @@ pub trait TargetStore: Send + Sync {
         parts: Vec<(i32, String)>,
     ) -> StoreResult<PutOutcome>;
     async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> StoreResult<()>;
+    /// Multipart uploads in `bucket` that were started but neither completed nor
+    /// aborted (read-only: `ListMultipartUploads`).
+    async fn list_multipart_uploads(&self, bucket: &str) -> StoreResult<Vec<MultipartUpload>>;
+}
+
+/// An unfinished multipart upload on the target (`rdl migrate status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartUpload {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: String,
+    /// RFC 3339 start time, when the server reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiated: Option<String>,
+}
+
+/// Read-only view of a [`TargetStore`] as a [`SourceStore`], so the same metadata
+/// readers serve both sides of `rdl migrate validate`.
+pub struct TargetReader<'a>(pub &'a dyn TargetStore);
+
+#[async_trait]
+impl SourceStore for TargetReader<'_> {
+    async fn head(&self, bucket: &str, key: &str) -> StoreResult<Option<ObjectMeta>> {
+        self.0.head(bucket, key).await
+    }
+
+    async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes> {
+        self.0.get(bucket, key).await
+    }
+
+    async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes> {
+        self.0.get_range(bucket, key, start, len).await
+    }
+
+    async fn list(&self, _bucket: &str, _prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        Err(StoreError::Other(
+            "listing is not available on the target reader".into(),
+        ))
+    }
 }
 
 /// Connection settings for the source S3 endpoint. Stored in the plan; holds no secrets.
@@ -162,6 +201,21 @@ impl SourceCredentials {
             secret_access_key: read(ENV_SECRET_ACCESS_KEY)?,
             session_token: read(ENV_SESSION_TOKEN).ok(),
         })
+    }
+
+    /// Iceberg FileIO properties for these credentials (never logged).
+    pub(crate) fn file_io_props(&self) -> Vec<(&'static str, String)> {
+        let mut props = vec![
+            (iceberg::io::S3_ACCESS_KEY_ID, self.access_key_id.clone()),
+            (
+                iceberg::io::S3_SECRET_ACCESS_KEY,
+                self.secret_access_key.clone(),
+            ),
+        ];
+        if let Some(token) = &self.session_token {
+            props.push((iceberg::io::S3_SESSION_TOKEN, token.clone()));
+        }
+        props
     }
 }
 
@@ -485,6 +539,43 @@ impl TargetStore for S3Target {
             .await
             .map(|_| ())
             .map_err(|error| store_error(&error))
+    }
+
+    async fn list_multipart_uploads(&self, bucket: &str) -> StoreResult<Vec<MultipartUpload>> {
+        let mut uploads = Vec::new();
+        let (mut key_marker, mut upload_marker) = (None, None);
+        loop {
+            let output = self
+                .client
+                .list_multipart_uploads()
+                .bucket(bucket)
+                .set_key_marker(key_marker)
+                .set_upload_id_marker(upload_marker)
+                .send()
+                .await
+                .map_err(|error| store_error(&error))?;
+            for upload in output.uploads() {
+                if let (Some(key), Some(upload_id)) = (upload.key(), upload.upload_id()) {
+                    uploads.push(MultipartUpload {
+                        bucket: bucket.to_owned(),
+                        key: key.to_owned(),
+                        upload_id: upload_id.to_owned(),
+                        initiated: upload.initiated().and_then(|time| {
+                            time.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
+                                .ok()
+                        }),
+                    });
+                }
+            }
+            if output.is_truncated() != Some(true) {
+                return Ok(uploads);
+            }
+            key_marker = output.next_key_marker().map(str::to_owned);
+            upload_marker = output.next_upload_id_marker().map(str::to_owned);
+            if key_marker.is_none() && upload_marker.is_none() {
+                return Ok(uploads);
+            }
+        }
     }
 }
 
