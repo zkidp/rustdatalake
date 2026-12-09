@@ -1,0 +1,106 @@
+# Fraud benchmark profile for rdl-dev3 (8 vCPU = 4 physical cores × 2 threads, 32 GB RAM).
+# `lscpu -e` pairs vCPU i and i+4 on the same physical core:
+#   stack under test: 0,1,4,5 (2 physical cores)
+#   load side:        2,3,6,7 (2 physical cores)
+# Matches the vcpu8 layout reserved in rdl-dev2.toml; shared by T34–T37.
+name = "rdl-dev3"
+description = "rdl-dev3, 8 vCPU / 32 GB RAM test machine for formal fraud benchmark runs (T37)"
+default_layout = "vcpu8"
+
+[layouts.vcpu8]
+stack = "0,1,4,5"
+load = "2,3,6,7"
+
+# Exported to compose as RDL_FRAUD_MEM_<KEY>. Engine groups (T34–T36) split `engine` among
+# their own containers and document the split in their group.toml / compose.yaml.
+[memory]
+broker = "2g"
+redpanda_seastar = "1536M"
+kafka_heap = "-Xms1536m -Xmx1536m"
+redis = "2g"
+engine = "8g"
+# Stack J (T35): splits the 8g engine budget across Spark + HMS + MinIO + Postgres
+# (6g + 1g + 512m + 512m = 8g).
+j_spark = "6g"
+j_hms = "1g"
+j_minio = "512m"
+j_postgres = "512m"
+j_hms_heap = "768m"
+# Spark driver/executor JVM heap limits (local[*] runs driver + executor in one JVM).
+j_spark_default_driver_memory = "1g"
+j_spark_tuned_driver_memory = "3g"
+j_spark_rocksdb_max_mb = "1024"
+
+[j_default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 10
+
+[j_tuned]
+deploy_mode = "local[*]"
+driver_memory = "3g"
+executor_memory = "3g"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 1024
+# 2x stack vCPU (4 vCPU on rdl-dev3 -> 8 partitions).
+shuffle_partitions = 8
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 10
+
+[run]
+rates = [500, 1000, 2000, 5000, 10000]
+warmup_secs = 300
+measure_secs = 600
+settle_timeout_secs = 300
+settle_stable_polls = 3
+alert_drain_secs = 30
+offline_decisions = 10000
+request_timeout_ms = 10000
+serve_port = 18080
+store_pool = 4
+
+[probe]
+accounts = 1000
+interval_ms = 1000
+poll_ms = 5
+timeout_ms = 30000
+
+# W1 rules (CONTRACT.md §10). Only the decision service uses these.
+[w1]
+velocity_1m_min = 5
+big_amount_multiple = 10
+card_testing_min_small = 3
+geo_jump_window_ms = 1800000
+score_review_threshold = 0.8
+
+# W2 alert thresholds (CONTRACT.md §6). Engines receive them as RDL_FRAUD_* environment
+# variables; tests and formal runs use the same values.
+[w2]
+fan_in_min_senders = 10
+fan_out_min_receivers = 10
+structuring_min_cents = 900000
+structuring_max_cents = 1000000
+structuring_min_count = 3
+
+[synthetic]
+seed = 20261209
+accounts = 1000000
+merchants = 50000
+cities = 2000
+banks = 200
+account_zipf_s = 1.0
+account_group_size = 1000
+merchant_zipf_s = 0.9
+scenario_every = 2000
+account_id_base = 1000000
+history_events = 3000000
+# 3 000 000 events over 30 days (the long-term profile window).
+history_rate = 1.1574074074074074

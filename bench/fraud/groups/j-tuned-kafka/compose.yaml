@@ -1,0 +1,211 @@
+# T35 fraud benchmark: Stack J (`j-tuned-kafka`) — identical to `j-tuned`, paired with the
+# shared Apache Kafka (KRaft) service in `bench/fraud/compose.yaml` (`broker = "kafka"`).
+
+services:
+  minio:
+    image: ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
+    user: "0:0"
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${RDL_FRAUD_MINIO_USER:-benchminio}
+      MINIO_ROOT_PASSWORD: ${RDL_FRAUD_MINIO_PASSWORD:-benchminiopass}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_J_MINIO:-384m}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  minio-init:
+    image: ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc --config-dir /tmp/.mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc --config-dir /tmp/.mc mb --ignore-existing local/lake
+    environment:
+      MINIO_ROOT_USER: ${RDL_FRAUD_MINIO_USER:-benchminio}
+      MINIO_ROOT_PASSWORD: ${RDL_FRAUD_MINIO_PASSWORD:-benchminiopass}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: 128m
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_USER: ${RDL_FRAUD_PG_USER:-benchpg}
+      POSTGRES_PASSWORD: ${RDL_FRAUD_PG_PASSWORD:-benchpgpass}
+      POSTGRES_DB: metastore
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_J_POSTGRES:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d metastore"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  hive-metastore:
+    build:
+      context: ../../../stacks/j
+      dockerfile: Dockerfile.hms
+      args:
+        HIVE_METASTORE_IMAGE: apache/hive:3.1.3@sha256:d102ba29ad07e93c303894896203a80b903c0001d80221f1cb9fea92dcac06e4
+    image: rdl-bench-hms:3.1.3
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if ! HADOOP_CLIENT_OPTS="-Xmx$${J_HMS_HEAP} $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -info >/dev/null 2>&1; then
+          HADOOP_CLIENT_OPTS="-Xmx$${J_HMS_HEAP} $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -initSchema
+        fi
+        export IS_RESUME=true
+        export HADOOP_OPTS="-Xmx$${J_HMS_HEAP} $${HADOOP_OPTS:-}"
+        exec /entrypoint.sh
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      J_HMS_HEAP: ${RDL_FRAUD_MEM_J_HMS_HEAP:-512m}
+      AWS_ACCESS_KEY_ID: ${RDL_FRAUD_MINIO_USER:-benchminio}
+      AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_MINIO_PASSWORD:-benchminiopass}
+      AWS_REGION: us-east-1
+      SERVICE_OPTS: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${RDL_FRAUD_PG_USER:-benchpg} -Djavax.jdo.option.ConnectionPassword=${RDL_FRAUD_PG_PASSWORD:-benchpgpass} -Dhive.metastore.warehouse.dir=s3://lake/warehouse -Dhive.metastore.disallow.incompatible.col.type.changes=false"
+    configs:
+      - source: hms-core-site
+        target: /opt/hive/conf/core-site.xml
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_J_HMS:-768m}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9083'"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 15s
+
+  spark:
+    build:
+      context: ../../spark
+      dockerfile: Dockerfile
+    image: rdl-fraud-spark:4.1.4-iceberg-1.12.0
+    user: "0:0"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -eu
+        rm -f /tmp/start-spark /tmp/spark-session-ready /tmp/spark-ready
+        DRIVER_MEM="$${RDL_FRAUD_MEM_J_SPARK_TUNED_DRIVER_MEMORY:-1536m}"
+        ROCKSDB_MB="$${RDL_FRAUD_MEM_J_SPARK_ROCKSDB_MAX_MB:-512}"
+        CPUS=$$(nproc)
+        SHUFFLE_PARTS="$${RDL_SPARK_SHUFFLE_PARTITIONS:-$$((CPUS * 2))}"
+        exec /opt/spark/bin/spark-submit \
+          --master "local[*]" \
+          --class io.rustdatalake.fraud.FraudStreamingApp \
+          --driver-memory "$${DRIVER_MEM}" \
+          --conf "spark.executor.memory=$${DRIVER_MEM}" \
+          --conf "spark.ui.enabled=false" \
+          --conf "spark.serializer=org.apache.spark.serializer.KryoSerializer" \
+          --conf "spark.sql.adaptive.enabled=false" \
+          --conf "spark.sql.shuffle.partitions=$${SHUFFLE_PARTS}" \
+          --conf "spark.sql.streaming.minBatchesToRetain=5" \
+          --conf "spark.sql.streaming.stateStore.providerClass=org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider" \
+          --conf "spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled=true" \
+          --conf "spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage=true" \
+          --conf "spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB=$${ROCKSDB_MB}" \
+          --conf "spark.sql.streaming.stateStore.maintenanceInterval=60s" \
+          --conf "spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions" \
+          --conf "spark.sql.catalog.hms=org.apache.iceberg.spark.SparkCatalog" \
+          --conf "spark.sql.catalog.hms.type=hive" \
+          --conf "spark.sql.catalog.hms.uri=thrift://hive-metastore:9083" \
+          --conf "spark.sql.catalog.hms.warehouse=s3://lake/warehouse" \
+          --conf "spark.sql.catalog.hms.io-impl=org.apache.iceberg.aws.s3.S3FileIO" \
+          --conf "spark.sql.catalog.hms.s3.endpoint=http://minio:9000" \
+          --conf "spark.sql.catalog.hms.s3.path-style-access=true" \
+          --conf "spark.sql.catalog.hms.client.region=us-east-1" \
+          /opt/rdl-fraud/fraud-spark.jar
+    environment:
+      AWS_ACCESS_KEY_ID: ${RDL_FRAUD_MINIO_USER:-benchminio}
+      AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_MINIO_PASSWORD:-benchminiopass}
+      AWS_REGION: us-east-1
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+      RDL_FRAUD_GROUP: ${RDL_FRAUD_GROUP:-j-tuned-kafka}
+      RDL_FRAUD_WORKLOAD: ${RDL_FRAUD_WORKLOAD:-w1}
+      RDL_FRAUD_BROKER: ${RDL_FRAUD_BROKER:-broker:29092}
+      RDL_FRAUD_REDIS_HOST: redis
+      RDL_FRAUD_REDIS_PORT: "6379"
+      RDL_FRAUD_FAN_IN_MIN_SENDERS: ${RDL_FRAUD_FAN_IN_MIN_SENDERS:-10}
+      RDL_FRAUD_FAN_OUT_MIN_RECEIVERS: ${RDL_FRAUD_FAN_OUT_MIN_RECEIVERS:-10}
+      RDL_FRAUD_STRUCTURING_MIN_CENTS: ${RDL_FRAUD_STRUCTURING_MIN_CENTS:-900000}
+      RDL_FRAUD_STRUCTURING_MAX_CENTS: ${RDL_FRAUD_STRUCTURING_MAX_CENTS:-1000000}
+      RDL_FRAUD_STRUCTURING_MIN_COUNT: ${RDL_FRAUD_STRUCTURING_MIN_COUNT:-3}
+      RDL_FRAUD_MEM_J_SPARK_TUNED_DRIVER_MEMORY: ${RDL_FRAUD_MEM_J_SPARK_TUNED_DRIVER_MEMORY:-1536m}
+      RDL_FRAUD_MEM_J_SPARK_ROCKSDB_MAX_MB: ${RDL_FRAUD_MEM_J_SPARK_ROCKSDB_MAX_MB:-512}
+      RDL_SPARK_TRIGGER_MS: ${RDL_SPARK_TRIGGER_MS:-0}
+      RDL_SPARK_MAX_OFFSETS_PER_TRIGGER: ${RDL_SPARK_MAX_OFFSETS_PER_TRIGGER:-10000}
+      RDL_SPARK_LAKE_ENABLED: ${RDL_SPARK_LAKE_ENABLED:-true}
+      RDL_SPARK_LAKE_TRIGGER_SECS: ${RDL_SPARK_LAKE_TRIGGER_SECS:-10}
+      RDL_SPARK_METRICS_DIR: /var/log/rdl-spark
+    volumes:
+      - ${RDL_SPARK_METRICS_DIR:-/tmp/rdl-fraud-spark-metrics}:/var/log/rdl-spark
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_J_SPARK:-2688m}
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/spark-session-ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 90
+      start_period: 10s
+
+configs:
+  hms-core-site:
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <configuration>
+        <property>
+          <name>fs.s3.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.endpoint</name>
+          <value>http://minio:9000</value>
+        </property>
+        <property>
+          <name>fs.s3a.path.style.access</name>
+          <value>true</value>
+        </property>
+        <property>
+          <name>fs.s3a.connection.ssl.enabled</name>
+          <value>false</value>
+        </property>
+        <property>
+          <name>fs.s3a.aws.credentials.provider</name>
+          <value>com.amazonaws.auth.EnvironmentVariableCredentialsProvider</value>
+        </property>
+      </configuration>

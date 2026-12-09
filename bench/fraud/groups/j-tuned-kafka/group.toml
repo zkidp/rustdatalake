@@ -1,0 +1,27 @@
+# Spark 4.1.4 Structured Streaming tuned baseline with Apache Kafka KRaft (Comparison B).
+# Identical Spark/HMS/MinIO/Postgres config to `j-tuned`; switches broker to `kafka`.
+name = "j-tuned-kafka"
+description = "Spark 4.1.4 Structured Streaming tuned config with Apache Kafka KRaft (Comparison B full-stack baseline)"
+workloads = ["w1", "w2"]
+broker = "kafka"
+feature_store = "redis"
+store_url = "redis://127.0.0.1:6379"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+setup = [
+  [
+    "docker", "compose", "-p", "rdl-fraud",
+    "-f", "../../compose.yaml", "-f", "compose.yaml",
+    "--profile", "kafka", "--profile", "redis",
+    "exec", "-T", "spark", "/bin/bash", "-c",
+    "touch /tmp/start-spark && deadline=$((SECONDS+180)); while [ ! -f /tmp/spark-ready ]; do kill -0 1 2>/dev/null || { echo 'spark process exited before ready' >&2; exit 1; }; [ $SECONDS -ge $deadline ] && { echo 'timed out waiting for spark-ready' >&2; exit 1; }; sleep 1; done"
+  ],
+]
+
+[env]
+RDL_FRAUD_GROUP = "j-tuned-kafka"
+RDL_SPARK_MODE = "tuned"
+RDL_SPARK_TRIGGER_MS = "0"
+RDL_SPARK_MAX_OFFSETS_PER_TRIGGER = "10000"
+RDL_SPARK_LAKE_TRIGGER_SECS = "10"

@@ -23,6 +23,42 @@ redpanda_seastar = "1G"
 kafka_heap = "-Xms1g -Xmx1g"
 redis = "1g"
 engine = "4g"
+# Stack J (T35): splits the 4g engine budget across Spark + HMS + MinIO + Postgres
+# (2688m + 768m + 384m + 256m = 4096m = 4g).
+j_spark = "2688m"
+j_hms = "768m"
+j_minio = "384m"
+j_postgres = "256m"
+j_hms_heap = "512m"
+# Spark driver/executor JVM heap limits (local[*] runs driver + executor in one JVM).
+j_spark_default_driver_memory = "1g"
+j_spark_tuned_driver_memory = "1536m"
+j_spark_rocksdb_max_mb = "512"
+
+# Stack J (T35) Spark Structured Streaming configuration summary (referenced by groups/j-*).
+[j_default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 10
+
+[j_tuned]
+deploy_mode = "local[*]"
+driver_memory = "1536m"
+executor_memory = "1536m"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 512
+# 2x stack vCPU (2 vCPU on rdl-dev2 -> 4 partitions; 4 vCPU on rdl-dev3 -> 8 partitions).
+shuffle_partitions = 4
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 10
 
 [run]
 rates = [500, 1000, 2000, 5000, 10000]
