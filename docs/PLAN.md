@@ -44,6 +44,11 @@
 |  | T36 Flink 基线 | T33 | 代理 | `f/default`、`f/tuned`、`f/tuned-kafka` |
 |  | T37 正式运行与报告 | T34、T35、T36 | 代理在 `rdl-dev2` 上运行 | 卡待写 |
 |  | T38 银行批量 SF10 关联修复 | T29 | 代理在 `rdl-dev` 上运行 | 扫描算子统计信息、`r/joins` 组、`bank_jobs.csv` 修复；SF10 下 R 跑完 12/12 并与 J 对比 |
+| **M10 企业平台对标** | E 企业平台对标设计 | 无 | 协调者写设计 | [`docs/ENTERPRISE.md`](ENTERPRISE.md)：与 Databricks、Snowflake、AWS、Fabric 的 Iceberg 互通（E1）和托管服务成本对比（E2）；拆为 T39–T42 |
+|  | T39 通用 Iceberg REST catalog 连接 | 无 | 代理 | OAuth2/token/请求头、凭据下发不改写地址、ADLS 与 GCS、SigV4 查重与方案 |
+|  | T40 互通矩阵 | T39 | 代理，需平台账号 | Databricks、Snowflake 优先，三个方向 × 八类用例 |
+|  | T41 托管服务批量成本对比 | T38、T40 | 代理，花钱 | 银行作业 SF10/SF100，按账单比每次作业花费 |
+|  | T42 托管服务实时对照 | T37、T41 | 代理，花钱 | 托管 Flink、Databricks 实时模式 |
 
 ## 依赖与并行
 
@@ -141,10 +146,12 @@ graph LR
 | T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
 | T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
 | T38 | 卡已写（[T38](tasks/T38-bank-sf10-joins.md)），待派发。先核实 `ParallelIcebergScanExec` 缺统计信息是否导致构建侧选错 | — | — |
+| E（企业对标） | 设计已写（[ENTERPRISE.md](ENTERPRISE.md)，2026-12-10），待开发者确定云与区域、账号与预算、是否公开等 7 项；T39 不需要账号 | — | — |
+| T39 | 卡已写（[T39](tasks/T39-rest-catalog.md)），待派发。`local` 模式不变；新增 `rest` 模式（OAuth2/token/请求头），本地用 Polaris 测试；启用 ADLS、GCS；SigV4 只调研 | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
-| T28 | 已写卡（前置 T27） | `task/T28-migrate-validate` |  |
+| T28 | 已合并：`rdl migrate validate`（metadata / count / sample 三级，按映射比较）、`status`（只读，列出未完成分片上传）、`--allow-alternative-schemes`（重传 rdl 凭据，开发者决定）；修复 T27 读不了 gzip metadata.json 的缺陷；`it_migrate_validate` 8 项全过；lakekeeper#843 评论草稿待发 | [#34](https://github.com/zkidp/rustdatalake/pull/34) `d14e56e` | [T28](reports/T28.md) |
 | T31 | 已写卡（前置 T27、T28） | `task/T31-migrate-rewrite` |  |
 | T32 | 已写卡（前置 T31） | `task/T32-migrate-hdfs` |  |
 

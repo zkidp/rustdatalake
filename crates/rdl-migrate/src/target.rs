@@ -22,6 +22,16 @@ pub struct WarehouseInfo {
     pub id: String,
     pub bucket: Option<String>,
     pub allowed_format_versions: Vec<u8>,
+    /// Storage profile `allow-alternative-protocols` (accepts `s3a://` / `s3n://`).
+    pub allow_alternative_protocols: bool,
+}
+
+/// A table as Lakekeeper `loadTable` returns it (`rdl migrate validate`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedTable {
+    pub metadata_location: Option<String>,
+    /// The `metadata` object of the response.
+    pub metadata: Value,
 }
 
 /// A table that exists in the target catalog.
@@ -64,6 +74,61 @@ pub trait TargetCatalog: Send + Sync {
         metadata_location: &str,
         overwrite: bool,
     ) -> Result<()>;
+    /// The full `loadTable` view of a table (read-only).
+    async fn load_table_metadata(
+        &self,
+        warehouse_id: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<LoadedTable>>;
+    /// Idempotently set `allow-alternative-protocols: true` on the storage profile of
+    /// warehouse `name`, changing nothing else. Returns whether it changed anything.
+    async fn enable_alternative_protocols(&self, name: &str) -> Result<bool>;
+}
+
+const ALLOW_ALTERNATIVE_PROTOCOLS: &str = "allow-alternative-protocols";
+
+/// Storage-profile fields that differ between `before` (with the flag set) and
+/// `after`, treating a missing field and `null` alike.
+pub fn profile_differences(expected: &Value, actual: &Value) -> Vec<String> {
+    let empty = serde_json::Map::new();
+    let expected = expected.as_object().unwrap_or(&empty);
+    let actual = actual.as_object().unwrap_or(&empty);
+    let mut keys: Vec<&String> = expected.keys().chain(actual.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|key| {
+            expected.get(*key).unwrap_or(&Value::Null) != actual.get(*key).unwrap_or(&Value::Null)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a warehouse looks like one `rdl init` / `rdl migrate` created: an S3
+/// profile on the configured RustFS endpoint with an access-key credential. Only
+/// such a warehouse may have its credential re-sent from the `rdl` configuration.
+fn rdl_managed(details: &Value, config: &Config) -> std::result::Result<(), String> {
+    let profile = &details["storage-profile"];
+    if profile["type"].as_str() != Some("s3") {
+        return Err("storage profile is not S3".into());
+    }
+    let endpoint = profile["endpoint"]
+        .as_str()
+        .and_then(|endpoint| Url::parse(endpoint).ok());
+    if endpoint.as_ref() != Some(&config.warehouse_s3_endpoint) {
+        return Err(format!(
+            "storage endpoint {} is not RDL_WAREHOUSE_S3_ENDPOINT",
+            profile["endpoint"]
+        ));
+    }
+    let credential = &details["storage-credential-type"];
+    if credential["type"].as_str() != Some("s3")
+        || credential["credential-type"].as_str() != Some("access-key")
+    {
+        return Err(format!("storage credential type is {credential}"));
+    }
+    Ok(())
 }
 
 /// Lakekeeper reached through the `rdl` project configuration.
@@ -234,6 +299,9 @@ impl TargetCatalog for Lakekeeper {
                 .map(str::to_owned),
             allowed_format_versions: format_versions(&details["allowed-format-versions"])
                 .unwrap_or_else(|| DEFAULT_ALLOWED_FORMAT_VERSIONS.to_vec()),
+            allow_alternative_protocols: details["storage-profile"][ALLOW_ALTERNATIVE_PROTOCOLS]
+                .as_bool()
+                .unwrap_or(false),
             id,
         }))
     }
@@ -421,6 +489,114 @@ impl TargetCatalog for Lakekeeper {
             .map_err(|error| http_error(operation, error))?;
         json(operation, response).await.map(|_| ())
     }
+
+    async fn load_table_metadata(
+        &self,
+        warehouse_id: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<LoadedTable>> {
+        let Some(table) = self
+            .get_json(
+                "load table",
+                self.url(&[
+                    "catalog",
+                    "v1",
+                    warehouse_id,
+                    "namespaces",
+                    namespace,
+                    "tables",
+                    name,
+                ])?,
+                &[],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(LoadedTable {
+            metadata_location: table["metadata-location"].as_str().map(str::to_owned),
+            metadata: table["metadata"].clone(),
+        }))
+    }
+
+    /// `POST /management/v1/warehouse/{id}/storage` replaces the whole storage
+    /// profile and the stored credential (Lakekeeper v0.15.1 does not keep the old
+    /// credential when none is sent). So the current profile is sent back unchanged
+    /// except for the flag, with the `rdl` RustFS credential, and only for a
+    /// warehouse that uses exactly that endpoint and credential type. The profile is
+    /// read back and compared afterwards. Developer decision, T28 report.
+    async fn enable_alternative_protocols(&self, name: &str) -> Result<bool> {
+        let catalog_error =
+            |operation: &'static str, message: String| MigrateError::Catalog { operation, message };
+        let info = self.warehouse(name).await?.ok_or_else(|| {
+            catalog_error("find warehouse", format!("warehouse {name} does not exist"))
+        })?;
+        let url = self.url(&["management", "v1", "warehouse", &info.id])?;
+        let before = self
+            .get_json("get warehouse", url.clone(), &[])
+            .await?
+            .ok_or_else(|| catalog_error("get warehouse", format!("{name} disappeared")))?;
+        if before["storage-profile"][ALLOW_ALTERNATIVE_PROTOCOLS].as_bool() == Some(true) {
+            return Ok(false);
+        }
+        rdl_managed(&before, &self.config).map_err(|reason| {
+            catalog_error(
+                "update warehouse storage",
+                format!(
+                    "warehouse {name} is not managed by rdl ({reason}); set \
+                     {ALLOW_ALTERNATIVE_PROTOCOLS}: true on it yourself"
+                ),
+            )
+        })?;
+        let mut profile = before["storage-profile"].clone();
+        profile[ALLOW_ALTERNATIVE_PROTOCOLS] = Value::Bool(true);
+        let (access, secret) = self.config.s3_credentials();
+        let body = serde_json::json!({
+            "storage-profile": profile,
+            "storage-credential": {
+                "type": "s3",
+                "credential-type": "access-key",
+                "aws-access-key-id": access,
+                "aws-secret-access-key": secret,
+            },
+        });
+        let operation = "update warehouse storage";
+        let mut storage = url.clone();
+        storage
+            .path_segments_mut()
+            .map_err(|_| catalog_error(operation, "invalid RDL_LAKEKEEPER_URL".into()))?
+            .push("storage");
+        let response = self
+            .config
+            .http()
+            .post(storage)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| http_error(operation, error))?;
+        json(operation, response).await?;
+
+        let after = self
+            .get_json("get warehouse", url, &[])
+            .await?
+            .ok_or_else(|| catalog_error("get warehouse", format!("{name} disappeared")))?;
+        let mut changed = profile_differences(&profile, &after["storage-profile"]);
+        if after["storage-credential-type"] != before["storage-credential-type"] {
+            changed.push("storage-credential-type".into());
+        }
+        if !changed.is_empty() {
+            return Err(catalog_error(
+                operation,
+                format!(
+                    "warehouse {name}: after the update these fields differ from the \
+                     expected profile: {}",
+                    changed.join(", ")
+                ),
+            ));
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -442,5 +618,20 @@ mod tests {
         let body = r#"{"error":{"type":"AlreadyExistsException","message":"taken","code":409}}"#;
         assert_eq!(error_summary(body), "AlreadyExistsException: taken");
         assert_eq!(error_summary("plain"), "plain");
+    }
+
+    #[test]
+    fn profile_differences_ignore_null_versus_missing() {
+        let expected = serde_json::json!({"bucket": "lake", "allow-alternative-protocols": true, "sts-role-arn": null});
+        let same = serde_json::json!({"bucket": "lake", "allow-alternative-protocols": true});
+        assert!(profile_differences(&expected, &same).is_empty());
+        let changed = serde_json::json!({"bucket": "lake", "region": "eu"});
+        assert_eq!(
+            profile_differences(&expected, &changed),
+            vec![
+                "allow-alternative-protocols".to_owned(),
+                "region".to_owned()
+            ]
+        );
     }
 }

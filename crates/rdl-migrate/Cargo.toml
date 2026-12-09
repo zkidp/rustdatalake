@@ -8,12 +8,22 @@ license.workspace = true
 async-trait = "0.1"
 aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 bytes = "1"
+# T28 validation: the same DataFusion as `rdl sql`, on both sides (docs/MIGRATION.md D5).
+datafusion = "=54.2.0"
+# Gzip-compressed metadata.json (`*.gz.metadata.json`, as `rdl seed` writes); already in the tree via iceberg.
+flate2 = "1.1"
 futures = "0.3"
 # Pure-Rust Hive Metastore client (docs/research.md M12); Kerberos companion crate deliberately not used (D10).
 hive_metastore = "0.4.0"
 iceberg = "=0.11.0"
+iceberg-datafusion = "=0.11.0"
+iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
+# T08 result comparator (`rdl_bench::compare`) for `validate --level sample`.
+rdl-bench = { path = "../rdl-bench" }
 rdl-common = { path = "../rdl-common" }
 rdl-init = { path = "../rdl-init" }
+# Target side of `validate`: the `rdl sql` Lakekeeper catalog and session.
+rdl-sql = { path = "../rdl-sql" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.154"

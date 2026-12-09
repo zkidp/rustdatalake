@@ -63,6 +63,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - 完整 10 分钟版 `it_stream_rw`（默认参数；CI 中通过 `RDL_IT_STREAM_RW_MINUTES=3` 与 `RDL_IT_STREAM_RW_INTERVAL_SECS=90` 缩短浸泡时长，仍要求快照数随时间严格增长）；
   - 完整版 `it_e2e`（默认 `rdl up --stream risingwave --compaction --seed tpch-sf1`，验证 G2 ≤ 5 分钟与 compaction 守护进程；CI 中通过 `RDL_IT_E2E_SEED=tpch-sf0.1` 与 `RDL_IT_E2E_COMPACTION=false` 运行快速冒烟）。
   - `it_migrate`（T27 迁移端到端测试：同时运行 J 栈和 R 栈，依赖 J 栈的 HMS/Spark 镜像，约 10–20 分钟，CI 跳过；须在仓库根目录的检出中运行，锁内最后清理 `docker compose -f bench/stacks/j/compose.yaml --profile seed down -v --remove-orphans` 和 `rdl down --volumes --yes`）。
+  - `it_migrate_validate`（T28 迁移校验端到端测试：J 栈灌 TPC-H SF0.1 加 `s3a://` 表和 MoR 表，R 栈 `migrate plan/run/validate/status`，含 22 条 TPC-H 查询两侧比对和故障注入，依赖 J 栈的 HMS/Spark 镜像，CI 跳过；运行位置和锁内清理同 `it_migrate`）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
@@ -77,6 +78,18 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
+
+### 临时开发机 `rdl-dev3`
+
+- 第三台 Linux 机器（2026-12-10 加入），**临时使用，到 2026-12-20 为止**，之后会删除。用 SSH 别名 `ssh rdl-dev3` 访问。
+- 规格：8 vCPU、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
+- 用途：
+  - 只做开发、编译和集成测试，用来分担 `rdl-dev`、`rdl-dev2` 的排队；
+  - **不跑任何正式基准结果**：规格与 `rdl-dev`、`rdl-dev2` 不同，结果不可比；
+  - 派到这台机器的任务，卡里写 `rdl-dev` 或 `rdl-dev2` 的地方按 `rdl-dev3` 执行，报告里写明。
+- 规则与 `rdl-dev2` 相同：工作目录 `~/work/rustdatalake-Txx`；所有 Docker 操作在本机 `flock /tmp/rdl-docker.lock` 内进行，锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；同时开工的代理不超过 2 个。
+- 机器到期会被删除，上面不保留任何东西。需要留存的结果在 PR 合并前拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。
+- **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev3`。
 
 ## 上游问题：一律起草 issue
 

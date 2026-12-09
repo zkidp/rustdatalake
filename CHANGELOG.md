@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `rdl migrate` (T27, T28): move Iceberg tables from Hive Metastore + S3 to rustdatalake with `plan`, `run`, `validate` (metadata, count and sample levels) and `status`, including `--allow-alternative-schemes` for `s3a://` / `s3n://` tables ([docs/MIGRATION.md](docs/MIGRATION.md)).
+
 ## [1.0.0] - 2026-12-08
 
 ### Added
