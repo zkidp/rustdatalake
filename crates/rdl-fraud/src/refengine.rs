@@ -140,7 +140,12 @@ async fn run_w2(
         // Alerts first: they are the latency-critical output.
         let records = fired
             .iter()
-            .map(|a| Ok(kafka::record(a.account_id.to_string(), serde_json::to_vec(a)?)))
+            .map(|a| {
+                Ok(kafka::record(
+                    a.account_id.to_string(),
+                    serde_json::to_vec(a)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         kafka::produce(&alerts, records).await?;
         let mut items = Vec::with_capacity(buckets.len() + days.len() + 1);

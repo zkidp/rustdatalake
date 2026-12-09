@@ -103,7 +103,9 @@ impl WorkloadKind {
         match s {
             "w1" => Ok(Self::W1),
             "w2" => Ok(Self::W2),
-            other => Err(FraudError::Config(format!("unknown workload {other:?} (w1 | w2)"))),
+            other => Err(FraudError::Config(format!(
+                "unknown workload {other:?} (w1 | w2)"
+            ))),
         }
     }
 
@@ -157,7 +159,11 @@ pub struct LoadResult {
 impl LoadResult {
     pub fn achieved_rate(&self) -> f64 {
         let secs = (self.measure_end_ms - self.measure_start_ms) as f64 / 1000.0;
-        if secs > 0.0 { self.completed as f64 / secs } else { 0.0 }
+        if secs > 0.0 {
+            self.completed as f64 / secs
+        } else {
+            0.0
+        }
     }
 }
 
@@ -171,7 +177,13 @@ fn row_key(o: &LoadOptions) -> RowKey {
 }
 
 pub fn tag(o: &LoadOptions) -> String {
-    format!("{}_{}_{}_{}", o.group, o.workload.as_str(), o.source.as_str(), o.rate)
+    format!(
+        "{}_{}_{}_{}",
+        o.group,
+        o.workload.as_str(),
+        o.source.as_str(),
+        o.rate
+    )
 }
 
 pub async fn run(o: &LoadOptions) -> Result<LoadResult> {
@@ -207,7 +219,13 @@ fn write_labels(path: &std::path::Path, labels: &[Label]) -> Result<()> {
 async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
     let duration_us = (o.warmup_secs + o.measure_secs) * 1_000_000;
     let warmup_us = o.warmup_secs * 1_000_000;
-    let events = source::w1_stream(o.source, &o.synthetic, &o.datasets, f64::from(o.rate), duration_us)?;
+    let events = source::w1_stream(
+        o.source,
+        &o.synthetic,
+        &o.datasets,
+        f64::from(o.rate),
+        duration_us,
+    )?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_millis(o.request_timeout_ms))
         .pool_max_idle_per_host(4_096)
@@ -260,61 +278,67 @@ async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
     let worst = {
         let collect = collect.clone();
         let fraud_labels = fraud_labels.clone();
-        open_loop(clock, events, inflight.clone(), move |mut s: Scheduled<Txn>| {
-            s.event.event_time = run_start_ms + (s.offset_us / 1000) as i64;
-            let http = http.clone();
-            let url = decide_url.clone();
-            let collect = collect.clone();
-            let fraud_labels = fraud_labels.clone();
-            async move {
-                let measured = s.offset_us >= warmup_us;
-                let resp = http.post(&url).json(&s.event).send().await;
-                let parsed: Option<DecideResponse> = match resp {
-                    Ok(r) if r.status().is_success() => r.json().await.ok(),
-                    _ => None,
-                };
-                let lat = latency_from_schedule_us(s.offset_us, clock.now_us());
-                let Ok(mut c) = collect.lock() else { return };
-                if !measured {
-                    return;
-                }
-                c.sent += 1;
-                match &parsed {
-                    Some(d) => {
-                        c.completed += 1;
-                        record_us(&mut c.measured, lat);
-                        let flagged = d.decision != Verdict::Approve;
-                        let e = c.by_type.entry(s.label.fraud_type.clone()).or_default();
-                        e.0 += 1;
-                        e.1 += u64::from(flagged);
-                        if s.label.fraud_type == "burst" && s.label.step >= 1 {
-                            let k = s.label.step;
-                            c.burst_seen_sum += d.features.cnt_1m.min(k) as f64 / k as f64;
-                            c.burst_seen_n += 1;
-                            if k >= 5 && !flagged {
-                                c.burst_missed += 1;
+        open_loop(
+            clock,
+            events,
+            inflight.clone(),
+            move |mut s: Scheduled<Txn>| {
+                s.event.event_time = run_start_ms + (s.offset_us / 1000) as i64;
+                let http = http.clone();
+                let url = decide_url.clone();
+                let collect = collect.clone();
+                let fraud_labels = fraud_labels.clone();
+                async move {
+                    let measured = s.offset_us >= warmup_us;
+                    let resp = http.post(&url).json(&s.event).send().await;
+                    let parsed: Option<DecideResponse> = match resp {
+                        Ok(r) if r.status().is_success() => r.json().await.ok(),
+                        _ => None,
+                    };
+                    let lat = latency_from_schedule_us(s.offset_us, clock.now_us());
+                    let Ok(mut c) = collect.lock() else { return };
+                    if !measured {
+                        return;
+                    }
+                    c.sent += 1;
+                    match &parsed {
+                        Some(d) => {
+                            c.completed += 1;
+                            record_us(&mut c.measured, lat);
+                            let flagged = d.decision != Verdict::Approve;
+                            let e = c.by_type.entry(s.label.fraud_type.clone()).or_default();
+                            e.0 += 1;
+                            e.1 += u64::from(flagged);
+                            if s.label.fraud_type == "burst" && s.label.step >= 1 {
+                                let k = s.label.step;
+                                c.burst_seen_sum += d.features.cnt_1m.min(k) as f64 / k as f64;
+                                c.burst_seen_n += 1;
+                                if k >= 5 && !flagged {
+                                    c.burst_missed += 1;
+                                }
                             }
                         }
+                        None => {
+                            c.errors += 1;
+                            // A failed or timed-out request still counts with its latency.
+                            record_us(&mut c.measured, lat);
+                        }
                     }
-                    None => {
-                        c.errors += 1;
-                        // A failed or timed-out request still counts with its latency.
-                        record_us(&mut c.measured, lat);
+                    drop(c);
+                    if s.label.is_fraud
+                        && let Ok(mut l) = fraud_labels.lock()
+                    {
+                        l.push(s.label.clone());
                     }
                 }
-                drop(c);
-                if s.label.is_fraud
-                    && let Ok(mut l) = fraud_labels.lock()
-                {
-                    l.push(s.label.clone());
-                }
-            }
-        })
+            },
+        )
         .await
     };
     let measure_end_us = clock.now_us();
     // Wait for outstanding requests (bounded by the client timeout).
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(o.request_timeout_ms + 5_000);
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(o.request_timeout_ms + 5_000);
     while inflight.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -331,8 +355,20 @@ async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
     let measure_start_ms = run_start_ms + (warmup_us / 1000) as i64;
     let measure_end_ms = run_start_ms + (measure_end_us / 1000) as i64;
     let dur = Duration::from_millis((measure_end_ms - measure_start_ms).max(0) as u64);
-    write_hlog(&o.results_dir.join(format!("{tag}_client.hlog")), "client", &c.measured, measure_start_ms, dur)?;
-    write_hlog(&o.results_dir.join(format!("{tag}_freshness.hlog")), "freshness", &probe_hist, measure_start_ms, dur)?;
+    write_hlog(
+        &o.results_dir.join(format!("{tag}_client.hlog")),
+        "client",
+        &c.measured,
+        measure_start_ms,
+        dur,
+    )?;
+    write_hlog(
+        &o.results_dir.join(format!("{tag}_freshness.hlog")),
+        "freshness",
+        &probe_hist,
+        measure_start_ms,
+        dur,
+    )?;
     if let Ok(l) = fraud_labels.lock() {
         write_labels(&o.results_dir.join("labels_fraud.csv"), &l)?;
     }
@@ -366,7 +402,12 @@ async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
         completed: c.completed,
         errors: c.errors,
         worst_dispatch_lag_ms: worst as f64 / 1000.0,
-        latency: vec![LatencyRow::new(&key, "client", &Percentiles::of(&c.measured), c.errors)],
+        latency: vec![LatencyRow::new(
+            &key,
+            "client",
+            &Percentiles::of(&c.measured),
+            c.errors,
+        )],
         freshness: Some(FreshnessRow {
             group: key.group.clone(),
             source: key.source.clone(),
@@ -467,7 +508,10 @@ async fn probe_loop(
     for t in tasks {
         let _ = t.await;
     }
-    let h = hist.lock().map(|h| h.clone()).unwrap_or_else(|_| new_hist());
+    let h = hist
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_else(|_| new_hist());
     let (n, to) = counts.lock().map(|c| *c).unwrap_or((0, 0));
     (h, n, to)
 }
@@ -475,7 +519,13 @@ async fn probe_loop(
 async fn run_w2(o: &LoadOptions) -> Result<LoadResult> {
     let duration_us = (o.warmup_secs + o.measure_secs) * 1_000_000;
     let warmup_us = o.warmup_secs * 1_000_000;
-    let events = source::w2_stream(o.source, &o.synthetic, &o.datasets, f64::from(o.rate), duration_us)?;
+    let events = source::w2_stream(
+        o.source,
+        &o.synthetic,
+        &o.datasets,
+        f64::from(o.rate),
+        duration_us,
+    )?;
     let broker = Broker::connect(&o.broker).await?;
     let out = broker.partition(TOPIC_TRANSFER).await?;
     let alerts_pc = broker.partition(TOPIC_ALERTS).await?;
@@ -488,7 +538,12 @@ async fn run_w2(o: &LoadOptions) -> Result<LoadResult> {
     // transfer_id → (actual send time µs, measured?)
     let sent_at: Arc<Mutex<HashMap<i64, (i64, bool)>>> = Arc::new(Mutex::new(HashMap::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let consumer = tokio::spawn(consume_alerts(alerts_pc, alert_start, sent_at.clone(), stop.clone()));
+    let consumer = tokio::spawn(consume_alerts(
+        alerts_pc,
+        alert_start,
+        sent_at.clone(),
+        stop.clone(),
+    ));
 
     let mut labels: Vec<Label> = Vec::new();
     let mut transfers: Vec<(i64, i64, i64, Label)> = Vec::new(); // (from, to, day, label) of fraud
@@ -551,7 +606,8 @@ async fn run_w2(o: &LoadOptions) -> Result<LoadResult> {
     for rule in AlertRule::ALL {
         let h = per_rule.get(&rule).cloned().unwrap_or_else(new_hist);
         write_hlog(
-            &o.results_dir.join(format!("{tag}_alert_{}.hlog", rule.as_str())),
+            &o.results_dir
+                .join(format!("{tag}_alert_{}.hlog", rule.as_str())),
             rule.as_str(),
             &h,
             measure_start_ms,
@@ -614,7 +670,11 @@ async fn run_w2(o: &LoadOptions) -> Result<LoadResult> {
     })
 }
 
-type AlertStats = (HashMap<AlertRule, Histogram<u64>>, HashMap<AlertRule, u64>, Vec<Alert>);
+type AlertStats = (
+    HashMap<AlertRule, Histogram<u64>>,
+    HashMap<AlertRule, u64>,
+    Vec<Alert>,
+);
 
 async fn consume_alerts(
     pc: rskafka::client::partition::PartitionClient,
@@ -631,8 +691,9 @@ async fn consume_alerts(
         let arrival = now_us();
         for f in batch {
             next = f.offset + 1;
-            let alert: Alert = serde_json::from_slice(&f.value)
-                .map_err(|e| FraudError::Data(format!("alert at offset {} is not valid: {e}", f.offset)))?;
+            let alert: Alert = serde_json::from_slice(&f.value).map_err(|e| {
+                FraudError::Data(format!("alert at offset {} is not valid: {e}", f.offset))
+            })?;
             let sent = sent_at
                 .lock()
                 .ok()
@@ -713,7 +774,13 @@ mod tests {
         let clock = RunClock::new(tokio::time::Instant::now());
         tokio::time::sleep(Duration::from_millis(30)).await;
         let inflight = Arc::new(AtomicU64::new(0));
-        let worst = open_loop(clock, [sched(0), sched(10_000)].into_iter(), inflight, |_| async {}).await;
+        let worst = open_loop(
+            clock,
+            [sched(0), sched(10_000)].into_iter(),
+            inflight,
+            |_| async {},
+        )
+        .await;
         assert_eq!(worst, 30_000);
     }
 }

@@ -30,9 +30,10 @@ impl Tree {
                 return Ok(self.split_condition[node]);
             }
             let fidx = self.split_index[node] as usize;
-            let v = x.get(fidx).copied().ok_or_else(|| {
-                FraudError::Model(format!("feature index {fidx} out of range"))
-            })?;
+            let v = x
+                .get(fidx)
+                .copied()
+                .ok_or_else(|| FraudError::Model(format!("feature index {fidx} out of range")))?;
             let go_left = if v.is_nan() {
                 self.default_left[node]
             } else {
@@ -107,21 +108,33 @@ impl XgbModel {
         let param = learner
             .get("learner_model_param")
             .ok_or_else(|| FraudError::Model("missing `learner_model_param`".into()))?;
-        let num_class = param.get("num_class").and_then(as_str_number).unwrap_or(0.0);
-        let num_target = param.get("num_target").and_then(as_str_number).unwrap_or(1.0);
+        let num_class = param
+            .get("num_class")
+            .and_then(as_str_number)
+            .unwrap_or(0.0);
+        let num_target = param
+            .get("num_target")
+            .and_then(as_str_number)
+            .unwrap_or(1.0);
         if num_class > 1.0 || num_target > 1.0 {
-            return Err(FraudError::Model("multi-class / multi-target models are not supported".into()));
+            return Err(FraudError::Model(
+                "multi-class / multi-target models are not supported".into(),
+            ));
         }
         let num_feature = param
             .get("num_feature")
             .and_then(as_str_number)
-            .ok_or_else(|| FraudError::Model("missing num_feature".into()))? as usize;
+            .ok_or_else(|| FraudError::Model("missing num_feature".into()))?
+            as usize;
         let base_score = param
             .get("base_score")
             .and_then(as_str_number)
-            .ok_or_else(|| FraudError::Model("missing base_score".into()))? as f32;
+            .ok_or_else(|| FraudError::Model("missing base_score".into()))?
+            as f32;
         if !(base_score > 0.0 && base_score < 1.0) {
-            return Err(FraudError::Model(format!("base_score {base_score} not in (0,1)")));
+            return Err(FraudError::Model(format!(
+                "base_score {base_score} not in (0,1)"
+            )));
         }
         let base_margin = -((1.0f32 / base_score) - 1.0).ln();
 
@@ -141,7 +154,9 @@ impl XgbModel {
             if let Ok(st) = ints(t, "split_type")
                 && st.iter().any(|v| *v != 0)
             {
-                return Err(FraudError::Model("categorical splits are not supported".into()));
+                return Err(FraudError::Model(
+                    "categorical splits are not supported".into(),
+                ));
             }
             let left = ints(t, "left_children")?;
             let right = ints(t, "right_children")?;

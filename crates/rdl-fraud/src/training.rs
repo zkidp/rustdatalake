@@ -5,8 +5,7 @@
 use std::{fs::File, io::BufWriter, path::Path};
 
 use crate::{
-    FraudError, Result,
-    contract,
+    FraudError, Result, contract,
     event::{Scheduled, Txn},
     features::{BucketRange, MODEL_FEATURES, merge_windows, model_vector},
     history::Profiles,
@@ -29,13 +28,19 @@ impl Split {
         match s {
             "train" => Ok(Self::Train),
             "test" => Ok(Self::Test),
-            o => Err(FraudError::Config(format!("unknown split {o:?} (train | test)"))),
+            o => Err(FraudError::Config(format!(
+                "unknown split {o:?} (train | test)"
+            ))),
         }
     }
 }
 
 /// Profiles for a W1 source, from its history.
-pub fn profiles_for(kind: SourceKind, synthetic: &SyntheticConfig, paths: &DatasetPaths) -> Result<Profiles> {
+pub fn profiles_for(
+    kind: SourceKind,
+    synthetic: &SyntheticConfig,
+    paths: &DatasetPaths,
+) -> Result<Profiles> {
     let hist = source::w1_history(kind, synthetic, paths)?;
     Ok(Profiles::compute(hist.iter().map(|s| &s.event)))
 }
@@ -52,7 +57,12 @@ fn split_events(
         SourceKind::Synthetic => {
             // Train and test use different seeds; 1000 events/s laid out from a fixed epoch.
             let cfg = SyntheticConfig {
-                seed: synthetic.seed ^ if split == Split::Train { 0x7472 } else { 0x7465 },
+                seed: synthetic.seed
+                    ^ if split == Split::Train {
+                        0x7472
+                    } else {
+                        0x7465
+                    },
                 ..synthetic.clone()
             };
             let rate = 1_000.0;
@@ -111,7 +121,12 @@ pub fn write_features(
     for s in events {
         let t = &s.event;
         let range = BucketRange::for_event(t.event_time);
-        let snap = ref_snapshot(&state, t.account_id, range, contract::day_start(t.event_time));
+        let snap = ref_snapshot(
+            &state,
+            t.account_id,
+            range,
+            contract::day_start(t.event_time),
+        );
         let wf = merge_windows(range, &snap);
         let x = model_vector(t, &wf, profiles.get(t.account_id));
         let mut rec: Vec<String> = x.iter().map(|v| format!("{v}")).collect();
@@ -140,7 +155,14 @@ mod tests {
         };
         let dir = tempfile::tempdir().map_err(|e| FraudError::io("tmp", e))?;
         let out = dir.path().join("f.csv");
-        let n = write_features(SourceKind::Synthetic, &cfg, &DatasetPaths::defaults(), Split::Train, 3_000, &out)?;
+        let n = write_features(
+            SourceKind::Synthetic,
+            &cfg,
+            &DatasetPaths::defaults(),
+            Split::Train,
+            3_000,
+            &out,
+        )?;
         assert_eq!(n, 3_000);
         let mut r = csv::Reader::from_path(&out)?;
         assert_eq!(r.headers()?.len(), 21);
@@ -148,7 +170,11 @@ mod tests {
         assert_eq!(rows.len(), 3_000);
         assert!(rows.iter().any(|r| r.get(20) == Some("1")));
         // f32 values printed with Rust's shortest round-trip formatting parse back exactly.
-        let v: f32 = rows[10].get(0).unwrap_or("x").parse().map_err(|_| FraudError::Data("parse".into()))?;
+        let v: f32 = rows[10]
+            .get(0)
+            .unwrap_or("x")
+            .parse()
+            .map_err(|_| FraudError::Data("parse".into()))?;
         assert!(v >= 1.0);
         Ok(())
     }

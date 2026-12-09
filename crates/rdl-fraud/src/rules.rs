@@ -173,11 +173,23 @@ mod tests {
             cnt_1m: 5,
             ..WindowFeatures::default()
         };
-        let d = decide(&txn(1_000, 7, 3, T), &w, Some(&profile()), &Scorer::Logistic, &RuleConfig::default());
+        let d = decide(
+            &txn(1_000, 7, 3, T),
+            &w,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &RuleConfig::default(),
+        );
         assert_eq!(d.decision, Verdict::Review);
         assert_eq!(d.rules, vec!["velocity_1m"]);
         let w4 = WindowFeatures { cnt_1m: 4, ..w };
-        let d4 = decide(&txn(1_000, 7, 3, T), &w4, Some(&profile()), &Scorer::Logistic, &RuleConfig::default());
+        let d4 = decide(
+            &txn(1_000, 7, 3, T),
+            &w4,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &RuleConfig::default(),
+        );
         assert!(!d4.rules.contains(&"velocity_1m".to_string()));
     }
 
@@ -185,15 +197,41 @@ mod tests {
     fn big_amount_needs_new_device_and_profile() {
         let cfg = RuleConfig::default();
         let w = WindowFeatures::default();
-        let known = decide(&txn(10_000, 7, 3, T), &w, Some(&profile()), &Scorer::Logistic, &cfg);
+        let known = decide(
+            &txn(10_000, 7, 3, T),
+            &w,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &cfg,
+        );
         assert!(!known.rules.contains(&"big_amount_new_device".to_string()));
-        let new = decide(&txn(10_000, 8, 3, T), &w, Some(&profile()), &Scorer::Logistic, &cfg);
+        let new = decide(
+            &txn(10_000, 8, 3, T),
+            &w,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &cfg,
+        );
         assert_eq!(new.decision, Verdict::Decline);
         assert!(new.rules.contains(&"big_amount_new_device".to_string()));
-        let just_below = decide(&txn(9_999, 8, 3, T), &w, Some(&profile()), &Scorer::Logistic, &cfg);
-        assert!(!just_below.rules.contains(&"big_amount_new_device".to_string()));
+        let just_below = decide(
+            &txn(9_999, 8, 3, T),
+            &w,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &cfg,
+        );
+        assert!(
+            !just_below
+                .rules
+                .contains(&"big_amount_new_device".to_string())
+        );
         let no_profile = decide(&txn(10_000, 8, 3, T), &w, None, &Scorer::Logistic, &cfg);
-        assert!(!no_profile.rules.contains(&"big_amount_new_device".to_string()));
+        assert!(
+            !no_profile
+                .rules
+                .contains(&"big_amount_new_device".to_string())
+        );
     }
 
     #[test]
@@ -205,15 +243,30 @@ mod tests {
             last_city_id: Some(4),
             ..WindowFeatures::default()
         };
-        let d = decide(&txn(1_000, 7, 3, T), &w, Some(&profile()), &Scorer::Logistic, &cfg);
+        let d = decide(
+            &txn(1_000, 7, 3, T),
+            &w,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &cfg,
+        );
         assert_eq!(d.decision, Verdict::Decline);
-        assert_eq!(d.rules[..2], ["card_testing".to_string(), "geo_jump".to_string()]);
+        assert_eq!(
+            d.rules[..2],
+            ["card_testing".to_string(), "geo_jump".to_string()]
+        );
         let far = WindowFeatures {
             small_10m: 0,
             last_event_time: Some(T - 1_800_000),
             ..w
         };
-        let d2 = decide(&txn(1_000, 7, 3, T), &far, Some(&profile()), &Scorer::Logistic, &cfg);
+        let d2 = decide(
+            &txn(1_000, 7, 3, T),
+            &far,
+            Some(&profile()),
+            &Scorer::Logistic,
+            &cfg,
+        );
         assert!(!d2.rules.contains(&"geo_jump".to_string()));
     }
 
@@ -223,7 +276,13 @@ mod tests {
             score_review_threshold: 0.0,
             ..RuleConfig::default()
         };
-        let d = decide(&txn(1_000, 7, 3, T), &WindowFeatures::default(), None, &Scorer::Logistic, &cfg);
+        let d = decide(
+            &txn(1_000, 7, 3, T),
+            &WindowFeatures::default(),
+            None,
+            &Scorer::Logistic,
+            &cfg,
+        );
         assert_eq!(d.decision, Verdict::Review);
         assert_eq!(d.rules, vec!["model_score"]);
     }

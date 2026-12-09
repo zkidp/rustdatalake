@@ -58,7 +58,13 @@ impl Percentiles {
 }
 
 /// Write one histogram as an HdrHistogram interval log (V2, deflate, base64).
-pub fn write_hlog(path: &Path, tag: &str, h: &Histogram<u64>, start_unix_ms: i64, duration: Duration) -> Result<()> {
+pub fn write_hlog(
+    path: &Path,
+    tag: &str,
+    h: &Histogram<u64>,
+    start_unix_ms: i64,
+    duration: Duration,
+) -> Result<()> {
     let file = File::create(path).map_err(|e| FraudError::io(path, e))?;
     let mut w = BufWriter::new(file);
     let mut ser = V2DeflateSerializer::new();
@@ -249,7 +255,13 @@ mod tests {
         assert!((p.max_ms - 1000.0).abs() < 1.0);
         let dir = tempfile::tempdir().map_err(|e| FraudError::io("tmp", e))?;
         let hlog = dir.path().join("x.hlog");
-        write_hlog(&hlog, "client", &h, 1_765_238_400_000, Duration::from_secs(60))?;
+        write_hlog(
+            &hlog,
+            "client",
+            &h,
+            1_765_238_400_000,
+            Duration::from_secs(60),
+        )?;
         let text = std::fs::read_to_string(&hlog).map_err(|e| FraudError::io(&hlog, e))?;
         assert!(text.contains("Tag=client"));
         let csvp = dir.path().join("a.csv");

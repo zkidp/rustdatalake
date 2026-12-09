@@ -101,9 +101,15 @@ pub fn parse<R: Read>(r: R) -> Result<Vec<ReplayRow<Transfer>>> {
 /// Two passes over a possibly large file: the first finds the row count and time span (which
 /// define the native rate), the second keeps only rows whose compressed offset falls inside
 /// the run. Memory is bounded by the replayed prefix, not the file.
-pub fn read_for_replay(path: &Path, rate: f64, duration_us: u64) -> Result<Vec<Scheduled<Transfer>>> {
+pub fn read_for_replay(
+    path: &Path,
+    rate: f64,
+    duration_us: u64,
+) -> Result<Vec<Scheduled<Transfer>>> {
     let open = || -> Result<BufReader<File>> {
-        Ok(BufReader::new(File::open(path).map_err(|e| FraudError::io(path, e))?))
+        Ok(BufReader::new(
+            File::open(path).map_err(|e| FraudError::io(path, e))?,
+        ))
     };
     let (mut n, mut t0, mut t1) = (0u64, i64::MAX, i64::MIN);
     for (i, rec) in reader(open()?).records().enumerate() {

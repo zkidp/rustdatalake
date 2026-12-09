@@ -134,9 +134,7 @@ impl<S: FeatureStore> ServeState<S> {
         let profile = self.profiles.get(txn.account_id);
         let d = decide(txn, &w, profile, &self.scorer, &self.rules);
         let t2 = Instant::now();
-        if !dry_run
-            && let (Some(txn_out), Some(dec_out)) = (&self.txn_out, &self.dec_out)
-        {
+        if !dry_run && let (Some(txn_out), Some(dec_out)) = (&self.txn_out, &self.dec_out) {
             let key = txn.account_id.to_string();
             txn_out.send(key.clone(), serde_json::to_vec(txn)?);
             let ev = DecisionEvent {
@@ -233,7 +231,9 @@ async fn h_stats<S: FeatureStore>(State(st): State<Shared<S>>) -> Json<StatsRepo
 }
 
 fn safe_prefix(p: &str) -> bool {
-    !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !p.is_empty()
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 async fn h_dump<S: FeatureStore>(
@@ -241,7 +241,10 @@ async fn h_dump<S: FeatureStore>(
     Query(q): Query<DumpQuery>,
 ) -> std::result::Result<Json<StatsReport>, (StatusCode, String)> {
     let Some(dir) = &st.results_dir else {
-        return Err((StatusCode::BAD_REQUEST, "service has no --results-dir".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "service has no --results-dir".into(),
+        ));
     };
     if !safe_prefix(&q.prefix) {
         return Err((StatusCode::BAD_REQUEST, "invalid prefix".into()));
@@ -249,7 +252,12 @@ async fn h_dump<S: FeatureStore>(
     let report = st.stats_report();
     let snapshot: Vec<Histogram<u64>> = match st.stats.lock() {
         Ok(s) => s.hists.to_vec(),
-        Err(_) => return Err((StatusCode::INTERNAL_SERVER_ERROR, "stats lock poisoned".into())),
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stats lock poisoned".into(),
+            ));
+        }
     };
     let dur = Duration::from_millis((now_ms() - report.since_ms).max(0) as u64);
     for (name, h) in STAGES.iter().zip(snapshot.iter()) {
@@ -304,7 +312,11 @@ pub async fn run(opts: ServeOptions) -> Result<()> {
         None => Profiles::default(),
     };
     let scorer = load_scorer(opts.model_file.as_deref())?;
-    tracing::info!(profiles = profiles.len(), scorer = scorer.name(), "decision service starting");
+    tracing::info!(
+        profiles = profiles.len(),
+        scorer = scorer.name(),
+        "decision service starting"
+    );
     let mut joins = Vec::new();
     let producers = match &opts.broker {
         Some(b) => {
@@ -346,7 +358,9 @@ pub async fn run(opts: ServeOptions) -> Result<()> {
         failed += j.await.unwrap_or(0);
     }
     if failed > 0 {
-        return Err(FraudError::Kafka(format!("{failed} records failed to produce")));
+        return Err(FraudError::Kafka(format!(
+            "{failed} records failed to produce"
+        )));
     }
     Ok(())
 }

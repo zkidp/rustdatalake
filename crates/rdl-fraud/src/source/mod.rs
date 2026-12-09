@@ -63,7 +63,10 @@ impl DatasetPaths {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         Self {
             sparkov_dir: home.join("datasets").join("sparkov"),
-            ibm_aml_file: home.join("datasets").join("ibm-aml").join("HI-Small_Trans.csv"),
+            ibm_aml_file: home
+                .join("datasets")
+                .join("ibm-aml")
+                .join("HI-Small_Trans.csv"),
         }
     }
 
@@ -179,7 +182,9 @@ pub fn parse_cents(raw: &str) -> Result<i64> {
     if int_part.is_empty() && frac_part.is_empty() {
         return Err(bad());
     }
-    if !int_part.chars().all(|c| c.is_ascii_digit()) || !frac_part.chars().all(|c| c.is_ascii_digit()) {
+    if !int_part.chars().all(|c| c.is_ascii_digit())
+        || !frac_part.chars().all(|c| c.is_ascii_digit())
+    {
         return Err(bad());
     }
     let int: i64 = if int_part.is_empty() {
@@ -236,7 +241,10 @@ mod tests {
     #[test]
     fn fnv_is_stable() {
         assert_eq!(fnv63(""), 0x4bf2_9ce4_8422_2325);
-        assert_eq!(fnv63("fraud_Rippin, Kub and Mann"), fnv63("fraud_Rippin, Kub and Mann"));
+        assert_eq!(
+            fnv63("fraud_Rippin, Kub and Mann"),
+            fnv63("fraud_Rippin, Kub and Mann")
+        );
         assert_ne!(fnv63("a"), fnv63("b"));
     }
 }

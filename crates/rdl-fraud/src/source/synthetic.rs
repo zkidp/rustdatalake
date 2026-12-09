@@ -96,7 +96,9 @@ impl SyntheticConfig {
     pub fn attrs(&self, index: u64) -> AccountAttrs {
         let h = |k: u64| splitmix(self.seed ^ splitmix(index.wrapping_mul(8).wrapping_add(k)));
         let account_id = self.account_id_base + index as i64;
-        let mean_cents = (4_000f64.ln() + 0.7 * std_normal(h(2), h(3))).exp().clamp(200.0, 200_000.0);
+        let mean_cents = (4_000f64.ln() + 0.7 * std_normal(h(2), h(3)))
+            .exp()
+            .clamp(200.0, 200_000.0);
         AccountAttrs {
             account_id,
             home_city: (h(1) % self.cities.max(1)) as i64,
@@ -295,7 +297,8 @@ impl W1 {
         let n = core.cfg.merchants.max(1);
         let u: f64 = core.rng.random();
         let m = scatter(power_law_rank(u, n, core.cfg.merchant_zipf_s), n, 49_999) as i64;
-        let category = CATEGORIES[(splitmix(m as u64 ^ core.cfg.seed) % CATEGORIES.len() as u64) as usize];
+        let category =
+            CATEGORIES[(splitmix(m as u64 ^ core.cfg.seed) % CATEGORIES.len() as u64) as usize];
         Txn {
             txn_id: 0,
             event_time: 0,
@@ -395,9 +398,18 @@ const FORMATS: [(&str, u32); 6] = [
 ];
 
 impl W2 {
-    fn transfer(core: &mut Core<Transfer>, from: &AccountAttrs, to: &AccountAttrs, amount: i64) -> Transfer {
+    fn transfer(
+        core: &mut Core<Transfer>,
+        from: &AccountAttrs,
+        to: &AccountAttrs,
+        amount: i64,
+    ) -> Transfer {
         let c = core.rng.random_range(0..100);
-        let currency = if c < 90 { CURRENCIES[0] } else { CURRENCIES[1 + (c % 2) as usize] };
+        let currency = if c < 90 {
+            CURRENCIES[0]
+        } else {
+            CURRENCIES[1 + (c % 2) as usize]
+        };
         let mut pick = core.rng.random_range(0..100u32);
         let mut format = FORMATS[0].0;
         for (name, w) in FORMATS {
@@ -428,7 +440,8 @@ impl Workload for W2 {
         let from = core.account();
         let mut to = core.account();
         if to.account_id == from.account_id {
-            let next = (to.account_id - core.cfg.account_id_base + 1) as u64 % core.cfg.accounts.max(1);
+            let next =
+                (to.account_id - core.cfg.account_id_base + 1) as u64 % core.cfg.accounts.max(1);
             to = core.cfg.attrs(next);
         }
         let amount = lognormal_cents(&mut core.rng, 30_000.0, 1.2);
@@ -547,10 +560,7 @@ mod tests {
         let a: Vec<_> = TxnGenerator::new(small(), 1_000.0, 5_000_000).collect();
         let b: Vec<_> = TxnGenerator::new(small(), 1_000.0, 5_000_000).collect();
         assert_eq!(a, b);
-        let other = SyntheticConfig {
-            seed: 1,
-            ..small()
-        };
+        let other = SyntheticConfig { seed: 1, ..small() };
         let c: Vec<_> = TxnGenerator::new(other, 1_000.0, 5_000_000).collect();
         assert_ne!(a, c);
     }
@@ -561,8 +571,15 @@ mod tests {
         // ~20k events (plus scenario extras); allow ±5 %.
         assert!((19_000..=22_500).contains(&ev.len()), "len {}", ev.len());
         assert!(ev.windows(2).all(|w| w[0].offset_us <= w[1].offset_us));
-        assert!(ev.iter().enumerate().all(|(i, s)| s.event.txn_id == i as i64 + 1));
-        assert!(ev.iter().all(|s| s.event.event_time == (s.offset_us / 1000) as i64));
+        assert!(
+            ev.iter()
+                .enumerate()
+                .all(|(i, s)| s.event.txn_id == i as i64 + 1)
+        );
+        assert!(
+            ev.iter()
+                .all(|s| s.event.event_time == (s.offset_us / 1000) as i64)
+        );
         assert!(ev.iter().all(|s| s.offset_us < 10_000_000));
     }
 
@@ -585,15 +602,19 @@ mod tests {
         assert!(!complete.is_empty());
         for b in complete {
             assert!(b.len() <= 10);
-            assert!(b.iter().all(|s| s.event.account_id == b[0].event.account_id));
+            assert!(
+                b.iter()
+                    .all(|s| s.event.account_id == b[0].event.account_id)
+            );
             let span = b[b.len() - 1].offset_us - b[0].offset_us;
             assert!(span < 10_000_000, "burst span {span}");
         }
         // Card testing: the small ones are <= 100 cents.
-        assert!(ev
-            .iter()
-            .filter(|s| s.label.fraud_type == "card_test")
-            .all(|s| s.event.amount_cents <= 100 || s.event.amount_cents >= 20_000));
+        assert!(
+            ev.iter()
+                .filter(|s| s.label.fraud_type == "card_test")
+                .all(|s| s.event.amount_cents <= 100 || s.event.amount_cents >= 20_000)
+        );
     }
 
     #[test]

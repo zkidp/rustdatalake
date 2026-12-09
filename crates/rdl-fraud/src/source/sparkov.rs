@@ -65,7 +65,8 @@ pub fn parse<R: std::io::Read>(reader: R) -> Result<Vec<ReplayRow<Txn>>> {
     for (line, rec) in r.records().enumerate() {
         let rec = rec?;
         let field = |i: usize| rec.get(i).unwrap_or("").trim();
-        let err = |what: &str| FraudError::Data(format!("Sparkov row {}: invalid {what}", line + 2));
+        let err =
+            |what: &str| FraudError::Data(format!("Sparkov row {}: invalid {what}", line + 2));
         let t = NaiveDateTime::parse_from_str(field(c_time), "%Y-%m-%d %H:%M:%S")
             .map_err(|_| err("trans_date_trans_time"))?
             .and_utc()

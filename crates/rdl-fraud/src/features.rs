@@ -4,9 +4,7 @@ use chrono::{DateTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    contract::{
-        self, BUCKET_MS, WINDOW_1H_BUCKETS, WINDOW_1M_BUCKETS, WINDOW_10M_BUCKETS,
-    },
+    contract::{self, BUCKET_MS, WINDOW_1H_BUCKETS, WINDOW_1M_BUCKETS, WINDOW_10M_BUCKETS},
     event::Txn,
     history::AccountProfile,
     reference::W1BucketRow,
@@ -158,11 +156,7 @@ pub const MODEL_FEATURES: [&str; 20] = [
 
 /// Build the model input vector. Values are computed in f64 and rounded once to f32, which is
 /// what XGBoost does with its input matrix.
-pub fn model_vector(
-    txn: &Txn,
-    w: &WindowFeatures,
-    profile: Option<&AccountProfile>,
-) -> [f32; 20] {
+pub fn model_vector(txn: &Txn, w: &WindowFeatures, profile: Option<&AccountProfile>) -> [f32; 20] {
     let secs_since_last = w
         .last_event_time
         .map_or(-1.0, |t| (txn.event_time - t) as f64 / 1000.0);
@@ -178,8 +172,16 @@ pub fn model_vector(
             } else {
                 0.0
             };
-            let new_device = if p.devices.contains(&txn.device_id) { 0.0 } else { 1.0 };
-            let new_city = if p.cities.contains(&txn.city_id) { 0.0 } else { 1.0 };
+            let new_device = if p.devices.contains(&txn.device_id) {
+                0.0
+            } else {
+                1.0
+            };
+            let new_city = if p.cities.contains(&txn.city_id) {
+                0.0
+            } else {
+                1.0
+            };
             (avg, ratio, new_device, new_city)
         }
         None => (0.0, 0.0, 0.0, 0.0),
@@ -236,14 +238,14 @@ mod tests {
         assert_eq!(range.from, B - 359 * BUCKET_MS);
         let snap = W1Snapshot {
             buckets: vec![
-                row(B, 2, 500, 1, B + 900, 3),                       // 1m
-                row(B - 5 * BUCKET_MS, 1, 900, 0, B - 49_000, 4),     // 1m (oldest)
-                row(B - 6 * BUCKET_MS, 4, 9_000, 2, B - 59_000, 5),   // 10m only
-                row(B - 59 * BUCKET_MS, 1, 1, 1, B - 589_000, 6),     // 10m (oldest)
-                row(B - 60 * BUCKET_MS, 3, 20_000, 3, B - 599_000, 7), // 1h only
-                row(B - 359 * BUCKET_MS, 1, 1, 1, B - 3_589_000, 8),  // 1h (oldest)
+                row(B, 2, 500, 1, B + 900, 3),                            // 1m
+                row(B - 5 * BUCKET_MS, 1, 900, 0, B - 49_000, 4),         // 1m (oldest)
+                row(B - 6 * BUCKET_MS, 4, 9_000, 2, B - 59_000, 5),       // 10m only
+                row(B - 59 * BUCKET_MS, 1, 1, 1, B - 589_000, 6),         // 10m (oldest)
+                row(B - 60 * BUCKET_MS, 3, 20_000, 3, B - 599_000, 7),    // 1h only
+                row(B - 359 * BUCKET_MS, 1, 1, 1, B - 3_589_000, 8),      // 1h (oldest)
                 row(B - 360 * BUCKET_MS, 9, 99_999, 9, B - 3_599_000, 9), // outside
-                row(B + BUCKET_MS, 9, 99_999, 9, B + 10_500, 9),       // outside (future)
+                row(B + BUCKET_MS, 9, 99_999, 9, B + 10_500, 9),          // outside (future)
             ],
             distinct_merchants_day: 4,
         };

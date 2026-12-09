@@ -520,7 +520,13 @@ impl PhaseSamplingHandle {
         phase: String,
         interval_dur: Duration,
     ) -> Self {
-        Self::start_labeled(sampler, stack.as_str().to_owned(), scale, phase, interval_dur)
+        Self::start_labeled(
+            sampler,
+            stack.as_str().to_owned(),
+            scale,
+            phase,
+            interval_dur,
+        )
     }
 
     /// Like [`Self::start`] with a free-form stack label.

@@ -50,7 +50,9 @@ pub fn offset_us(orig_ms: i64, t0: i64, n_total: u64, span_ms: i64, rate: f64) -
     let native_per_ms = n_total as f64 / span_ms as f64;
     let target_per_ms = rate / 1000.0;
     let speedup = target_per_ms / native_per_ms;
-    (((orig_ms - t0) as f64) * 1000.0 / speedup).round().max(0.0) as u64
+    (((orig_ms - t0) as f64) * 1000.0 / speedup)
+        .round()
+        .max(0.0) as u64
 }
 
 /// Compress a full dataset (all rows in memory). Event times are set to the offset in ms

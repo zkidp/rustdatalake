@@ -5,6 +5,7 @@ use thiserror::Error;
 pub mod adapter;
 pub mod bank;
 pub mod compare;
+pub mod fraud_report;
 pub mod manifest;
 pub mod plan;
 pub mod profile;

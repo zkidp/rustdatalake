@@ -222,7 +222,8 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn load_profile(root: &Path, name: &str) -> Result<(PathBuf, FraudProfile)> {
     let path = FraudProfile::path_for(root, name);
-    let p = FraudProfile::load(&path).with_context(|| format!("load fraud profile {}", path.display()))?;
+    let p = FraudProfile::load(&path)
+        .with_context(|| format!("load fraud profile {}", path.display()))?;
     Ok((path, p))
 }
 
@@ -248,9 +249,17 @@ pub(crate) fn run(root: &Path, args: FraudArgs) -> Result<()> {
         }
         FraudCommand::Profiles(a) => {
             let (_, p) = load_profile(root, &a.profile)?;
-            let profiles = training::profiles_for(SourceKind::parse(&a.source)?, &p.synthetic, &a.datasets.paths())?;
+            let profiles = training::profiles_for(
+                SourceKind::parse(&a.source)?,
+                &p.synthetic,
+                &a.datasets.paths(),
+            )?;
             profiles.save(&a.out)?;
-            println!("Wrote {} account profiles to {}", profiles.len(), a.out.display());
+            println!(
+                "Wrote {} account profiles to {}",
+                profiles.len(),
+                a.out.display()
+            );
             Ok(())
         }
     }
@@ -269,7 +278,11 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
         group: a.group,
         workload: WorkloadKind::parse(&a.workload)?,
         source: SourceKind::parse(&a.source)?,
-        rates: if a.rates.is_empty() { profile.run.rates.clone() } else { a.rates },
+        rates: if a.rates.is_empty() {
+            profile.run.rates.clone()
+        } else {
+            a.rates
+        },
         profile_path,
         layout: a.layout,
         output_dir,
@@ -295,7 +308,8 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
             t.check,
             t.offline_decisions,
             t.ref_late,
-            t.engine_late.map_or_else(|| "n/a".into(), |v| v.to_string())
+            t.engine_late
+                .map_or_else(|| "n/a".into(), |v| v.to_string())
         );
         if let Some(e) = &t.error {
             println!("    error: {e}");
@@ -410,7 +424,8 @@ fn print_outcome(o: &CheckOutcome) {
         "  reference events {} (late {}), engine-reported late {}",
         o.ref_events,
         o.ref_late,
-        o.engine_late.map_or_else(|| "n/a".into(), |v| v.to_string())
+        o.engine_late
+            .map_or_else(|| "n/a".into(), |v| v.to_string())
     );
 }
 

@@ -212,7 +212,11 @@ fn default_ready_timeout() -> u64 {
 
 impl GroupConfig {
     pub fn dir(repo_root: &Path, name: &str) -> PathBuf {
-        repo_root.join("bench").join("fraud").join("groups").join(name)
+        repo_root
+            .join("bench")
+            .join("fraud")
+            .join("groups")
+            .join(name)
     }
 
     pub fn load(repo_root: &Path, name: &str) -> Result<(Self, PathBuf)> {
@@ -232,10 +236,12 @@ impl GroupConfig {
     }
 
     pub fn store_url(&self) -> String {
-        self.store_url.clone().unwrap_or_else(|| match self.feature_store {
-            StoreKind::Redis => "redis://127.0.0.1:6379".into(),
-            StoreKind::Pg => "pg://root@127.0.0.1:4566/dev".into(),
-        })
+        self.store_url
+            .clone()
+            .unwrap_or_else(|| match self.feature_store {
+                StoreKind::Redis => "redis://127.0.0.1:6379".into(),
+                StoreKind::Pg => "pg://root@127.0.0.1:4566/dev".into(),
+            })
     }
 }
 

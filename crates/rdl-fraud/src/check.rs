@@ -70,7 +70,11 @@ impl CheckOutcome {
     }
 
     pub fn status(&self) -> &'static str {
-        if self.tables_match() { "MATCH" } else { "MISMATCH" }
+        if self.tables_match() {
+            "MATCH"
+        } else {
+            "MISMATCH"
+        }
     }
 
     pub fn offline_status(&self) -> String {
@@ -79,7 +83,10 @@ impl CheckOutcome {
         } else if self.offline_mismatches == 0 {
             format!("MATCH ({})", self.offline_checked)
         } else {
-            format!("MISMATCH ({}/{})", self.offline_mismatches, self.offline_checked)
+            format!(
+                "MISMATCH ({}/{})",
+                self.offline_mismatches, self.offline_checked
+            )
         }
     }
 }
@@ -106,7 +113,14 @@ where
         }
     };
     if act.len() != actual.len() {
-        note(format!("{table}: duplicate keys in the engine output ({} rows, {} keys)", actual.len(), act.len()), diffs);
+        note(
+            format!(
+                "{table}: duplicate keys in the engine output ({} rows, {} keys)",
+                actual.len(),
+                act.len()
+            ),
+            diffs,
+        );
     }
     for (k, e) in &exp {
         match act.get(k) {
@@ -138,7 +152,11 @@ fn row(o: &CheckOptions, table: &str, expected: usize, actual: usize, mismatches
 }
 
 /// Fold a topic through the reference implementation.
-pub async fn reference_from_topics(broker: &Broker, workload: WorkloadKind, th: AlertThresholds) -> Result<(RefState, Vec<Txn>)> {
+pub async fn reference_from_topics(
+    broker: &Broker,
+    workload: WorkloadKind,
+    th: AlertThresholds,
+) -> Result<(RefState, Vec<Txn>)> {
     let mut state = RefState::new(th);
     let mut txns = Vec::new();
     match workload {
@@ -171,9 +189,9 @@ pub fn compare(
 ) {
     match o.workload {
         WorkloadKind::W1 => {
-            let horizon = reference
-                .w1_max_event_time()
-                .map_or(i64::MIN, |m| contract::bucket_start(m) - RETAIN_W1_BUCKET_MS);
+            let horizon = reference.w1_max_event_time().map_or(i64::MIN, |m| {
+                contract::bucket_start(m) - RETAIN_W1_BUCKET_MS
+            });
             let keep = |b: i64| b >= horizon;
             let exp: Vec<_> = reference
                 .w1_bucket_rows()
@@ -186,16 +204,41 @@ pub fn compare(
                 .filter(|r| keep(r.bucket_start))
                 .cloned()
                 .collect();
-            let n = diff_rows("w1_bucket", &exp, &act, |r| (r.account_id, r.bucket_start), &mut out.diffs);
+            let n = diff_rows(
+                "w1_bucket",
+                &exp,
+                &act,
+                |r| (r.account_id, r.bucket_start),
+                &mut out.diffs,
+            );
             out.rows.push(row(o, "w1_bucket", exp.len(), act.len(), n));
             let exp = reference.w1_day_rows();
-            let n = diff_rows("w1_day_merchants", &exp, &export.w1_days, |r| (r.account_id, r.day), &mut out.diffs);
-            out.rows.push(row(o, "w1_day_merchants", exp.len(), export.w1_days.len(), n));
+            let n = diff_rows(
+                "w1_day_merchants",
+                &exp,
+                &export.w1_days,
+                |r| (r.account_id, r.day),
+                &mut out.diffs,
+            );
+            out.rows.push(row(
+                o,
+                "w1_day_merchants",
+                exp.len(),
+                export.w1_days.len(),
+                n,
+            ));
         }
         WorkloadKind::W2 => {
             let exp = reference.w2_bucket_rows();
-            let n = diff_rows("w2_bucket", &exp, &export.w2_buckets, |r| (r.account_id, r.hour_start), &mut out.diffs);
-            out.rows.push(row(o, "w2_bucket", exp.len(), export.w2_buckets.len(), n));
+            let n = diff_rows(
+                "w2_bucket",
+                &exp,
+                &export.w2_buckets,
+                |r| (r.account_id, r.hour_start),
+                &mut out.diffs,
+            );
+            out.rows
+                .push(row(o, "w2_bucket", exp.len(), export.w2_buckets.len(), n));
             let exp = reference.w2_day_rows();
             let n = diff_rows(
                 "w2_day_counterparties",
@@ -204,12 +247,24 @@ pub fn compare(
                 |r| (r.account_id, r.day),
                 &mut out.diffs,
             );
-            out.rows.push(row(o, "w2_day_counterparties", exp.len(), export.w2_days.len(), n));
+            out.rows.push(row(
+                o,
+                "w2_day_counterparties",
+                exp.len(),
+                export.w2_days.len(),
+                n,
+            ));
             let mut exp = reference.alerts().to_vec();
             exp.sort();
             let mut act = engine_alerts.to_vec();
             act.sort();
-            let n = diff_rows("w2_alert", &exp, &act, |a| (a.account_id, a.day, a.rule), &mut out.diffs);
+            let n = diff_rows(
+                "w2_alert",
+                &exp,
+                &act,
+                |a| (a.account_id, a.day, a.rule),
+                &mut out.diffs,
+            );
             out.rows.push(row(o, "w2_alert", exp.len(), act.len(), n));
         }
     }
@@ -259,7 +314,9 @@ pub fn offline_sample(txns: &[Txn], n: usize) -> Vec<Txn> {
         return Vec::new();
     }
     let take = n.min(pool.len());
-    (0..take).map(|i| pool[i * pool.len() / take].clone()).collect()
+    (0..take)
+        .map(|i| pool[i * pool.len() / take].clone())
+        .collect()
 }
 
 /// Full check against a running stack (the store is assumed settled).
@@ -314,7 +371,9 @@ async fn offline_decisions(
         None => Profiles::default(),
     });
     let scorer = crate::serve::load_scorer(o.model_file.as_deref())?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
     let url = format!("{}/decide?dry_run=true", serve_url.trim_end_matches('/'));
     for chunk in sample.chunks(64) {
         let mut set = tokio::task::JoinSet::new();
@@ -323,7 +382,10 @@ async fn offline_decisions(
             set.spawn(async move {
                 let r = http.post(&url).json(&t).send().await;
                 let parsed = match r {
-                    Ok(resp) if resp.status().is_success() => resp.json::<DecideResponse>().await.map_err(|e| e.to_string()),
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<DecideResponse>()
+                        .await
+                        .map_err(|e| e.to_string()),
                     Ok(resp) => Err(format!("HTTP {}", resp.status())),
                     Err(e) => Err(e.to_string()),
                 };
@@ -331,9 +393,15 @@ async fn offline_decisions(
             });
         }
         while let Some(joined) = set.join_next().await {
-            let (t, got) = joined.map_err(|e| FraudError::Data(format!("offline decision task: {e}")))?;
+            let (t, got) =
+                joined.map_err(|e| FraudError::Data(format!("offline decision task: {e}")))?;
             let range = BucketRange::for_event(t.event_time);
-            let snap = ref_snapshot(reference, t.account_id, range, contract::day_start(t.event_time));
+            let snap = ref_snapshot(
+                reference,
+                t.account_id,
+                range,
+                contract::day_start(t.event_time),
+            );
             let w = merge_windows(range, &snap);
             let d = decide(&t, &w, profiles.get(t.account_id), &scorer, &o.rules);
             out.offline_checked += 1;
@@ -349,7 +417,15 @@ async fn offline_decisions(
                     {
                         Some(format!(
                             "txn {}: expected {:?} {:?} score {} features {:?}; got {:?} {:?} score {} features {:?}",
-                            t.txn_id, d.decision, d.rules, d.score, w, g.decision, g.rules, g.score, g.features
+                            t.txn_id,
+                            d.decision,
+                            d.rules,
+                            d.score,
+                            w,
+                            g.decision,
+                            g.rules,
+                            g.score,
+                            g.features
                         ))
                     } else {
                         None
@@ -461,7 +537,11 @@ mod tests {
         s.apply_txn(&txn(2, T0 + 2 * 3_600_000, 1));
         // Engine already expired the old bucket.
         let export = StoreExport {
-            w1_buckets: s.w1_bucket_rows().into_iter().filter(|r| r.bucket_start > T0).collect(),
+            w1_buckets: s
+                .w1_bucket_rows()
+                .into_iter()
+                .filter(|r| r.bucket_start > T0)
+                .collect(),
             w1_days: s.w1_day_rows(),
             ..StoreExport::default()
         };

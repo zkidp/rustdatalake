@@ -61,7 +61,11 @@ pub trait FeatureStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<W1Snapshot>> + Send;
 
     /// `cnt` of one bucket (0 when absent); used by the freshness probe.
-    fn probe_cnt(&self, account_id: i64, bucket_start: i64) -> impl Future<Output = Result<i64>> + Send;
+    fn probe_cnt(
+        &self,
+        account_id: i64,
+        bucket_start: i64,
+    ) -> impl Future<Output = Result<i64>> + Send;
 
     /// Full export for the consistency check.
     fn export(&self) -> impl Future<Output = Result<StoreExport>> + Send;
@@ -104,7 +108,9 @@ pub fn ref_snapshot(s: &RefState, account_id: i64, range: BucketRange, day: i64)
     }
     W1Snapshot {
         buckets,
-        distinct_merchants_day: s.w1_day(account_id, day).map_or(0, |d| d.distinct_merchants),
+        distinct_merchants_day: s
+            .w1_day(account_id, day)
+            .map_or(0, |d| d.distinct_merchants),
     }
 }
 
@@ -190,7 +196,8 @@ impl RedisStore {
         let mut out = Vec::with_capacity(keys.len());
         let mut con = self.conn();
         for chunk in keys.chunks(1_000) {
-            let vals: Vec<Option<String>> = redis::cmd("MGET").arg(chunk).query_async(&mut con).await?;
+            let vals: Vec<Option<String>> =
+                redis::cmd("MGET").arg(chunk).query_async(&mut con).await?;
             out.extend(vals);
         }
         Ok(out)
@@ -245,7 +252,8 @@ impl FeatureStore for RedisStore {
         }
         keys.push(contract::w1_day_key(account_id, day));
         let mut con = self.conn();
-        let mut vals: Vec<Option<String>> = redis::cmd("MGET").arg(&keys).query_async(&mut con).await?;
+        let mut vals: Vec<Option<String>> =
+            redis::cmd("MGET").arg(&keys).query_async(&mut con).await?;
         let day_raw = vals.pop().flatten();
         let mut buckets = Vec::new();
         for v in vals {
@@ -253,7 +261,8 @@ impl FeatureStore for RedisStore {
                 buckets.push(row);
             }
         }
-        let distinct = parse_json(day_raw, W1DayRow::from_json)?.map_or(0, |d| d.distinct_merchants);
+        let distinct =
+            parse_json(day_raw, W1DayRow::from_json)?.map_or(0, |d| d.distinct_merchants);
         Ok(W1Snapshot {
             buckets,
             distinct_merchants_day: distinct,
@@ -272,13 +281,17 @@ impl FeatureStore for RedisStore {
     async fn export(&self) -> Result<StoreExport> {
         let mut e = StoreExport {
             w1_buckets: self
-                .export_prefix("w1", W1BucketRow::from_json, |r| (r.account_id, r.bucket_start))
+                .export_prefix("w1", W1BucketRow::from_json, |r| {
+                    (r.account_id, r.bucket_start)
+                })
                 .await?,
             w1_days: self
                 .export_prefix("w1d", W1DayRow::from_json, |r| (r.account_id, r.day))
                 .await?,
             w2_buckets: self
-                .export_prefix("w2", W2BucketRow::from_json, |r| (r.account_id, r.hour_start))
+                .export_prefix("w2", W2BucketRow::from_json, |r| {
+                    (r.account_id, r.hour_start)
+                })
                 .await?,
             w2_days: self
                 .export_prefix("w2d", W2DayRow::from_json, |r| (r.account_id, r.day))
@@ -295,16 +308,19 @@ impl FeatureStore for RedisStore {
             .query_async(&mut con)
             .await?;
         v.map(|s| {
-            s.trim()
-                .parse::<i64>()
-                .map_err(|_| FraudError::Data(format!("late-dropped counter is not an integer: {s:?}")))
+            s.trim().parse::<i64>().map_err(|_| {
+                FraudError::Data(format!("late-dropped counter is not an integer: {s:?}"))
+            })
         })
         .transpose()
     }
 }
 
 /// Pipelined upsert of full rows (the write pattern every Redis-writing engine follows).
-pub async fn redis_upsert(con: &mut MultiplexedConnection, items: &[(String, String, u64)]) -> Result<()> {
+pub async fn redis_upsert(
+    con: &mut MultiplexedConnection,
+    items: &[(String, String, u64)],
+) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -372,9 +388,11 @@ impl PgStore {
 impl FeatureStore for PgStore {
     async fn fetch_w1(&self, account_id: i64, range: BucketRange, day: i64) -> Result<W1Snapshot> {
         let c = self.conn();
-        let wp: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&account_id, &range.from, &range.to];
+        let wp: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+            [&account_id, &range.from, &range.to];
         let dp: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&account_id, &day];
-        let (rows, day_rows) = tokio::try_join!(c.client.query(&c.window, &wp), c.client.query(&c.day, &dp))?;
+        let (rows, day_rows) =
+            tokio::try_join!(c.client.query(&c.window, &wp), c.client.query(&c.day, &dp))?;
         let mut buckets = Vec::with_capacity(rows.len());
         for r in rows {
             buckets.push(W1BucketRow {
@@ -400,7 +418,10 @@ impl FeatureStore for PgStore {
 
     async fn probe_cnt(&self, account_id: i64, bucket_start: i64) -> Result<i64> {
         let c = self.conn();
-        let rows = c.client.query(&c.probe, &[&account_id, &bucket_start]).await?;
+        let rows = c
+            .client
+            .query(&c.probe, &[&account_id, &bucket_start])
+            .await?;
         Ok(match rows.first() {
             Some(r) => r.try_get(0)?,
             None => 0,
@@ -458,7 +479,11 @@ impl FeatureStore for PgStore {
     async fn late_dropped(&self, workload: &str) -> Result<Option<i64>> {
         let c = self.conn();
         // The relation is optional; a missing table means "not reported".
-        match c.client.query(contract::SQL_LATE_DROPPED, &[&workload]).await {
+        match c
+            .client
+            .query(contract::SQL_LATE_DROPPED, &[&workload])
+            .await
+        {
             Ok(rows) => Ok(rows.first().map(|r| r.try_get(0)).transpose()?),
             Err(_) => Ok(None),
         }
@@ -478,10 +503,15 @@ impl AnyStore {
     pub async fn connect(url: &str, pool: usize) -> Result<Self> {
         if url.starts_with("redis://") {
             Ok(Self::Redis(RedisStore::connect(url, pool).await?))
-        } else if url.starts_with("pg://") || url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        } else if url.starts_with("pg://")
+            || url.starts_with("postgres://")
+            || url.starts_with("postgresql://")
+        {
             Ok(Self::Pg(PgStore::connect(url, pool).await?))
         } else if url == "memory:" {
-            Ok(Self::Memory(MemoryStore::new(RefState::new(Default::default()))))
+            Ok(Self::Memory(MemoryStore::new(RefState::new(
+                Default::default(),
+            ))))
         } else {
             Err(FraudError::Config(format!(
                 "unsupported feature store URL {url:?} (redis://… or pg://…)"
@@ -560,7 +590,10 @@ mod tests {
 
     #[test]
     fn pg_url_normalization() {
-        assert_eq!(normalize_pg_url("pg://root@localhost:4566/dev"), "postgres://root@localhost:4566/dev");
+        assert_eq!(
+            normalize_pg_url("pg://root@localhost:4566/dev"),
+            "postgres://root@localhost:4566/dev"
+        );
         assert_eq!(normalize_pg_url("postgres://x"), "postgres://x");
     }
 }

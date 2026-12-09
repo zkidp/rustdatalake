@@ -28,9 +28,7 @@ use crate::{
     event::now_ms,
     kafka::Broker,
     load::{LoadOptions, LoadResult, WorkloadKind},
-    results::{
-        CheckRow, LatencyRow, RowKey, ThroughputRow, append_csv, read_json, write_json,
-    },
+    results::{CheckRow, LatencyRow, RowKey, ThroughputRow, append_csv, read_json, write_json},
     serve::StatsReport,
     source::{DatasetPaths, SourceKind},
     store::AnyStore,
@@ -169,7 +167,13 @@ impl Stack<'_> {
             .arg("-p")
             .arg(COMPOSE_PROJECT)
             .arg("-f")
-            .arg(self.o.repo_root.join("bench").join("fraud").join("compose.yaml"));
+            .arg(
+                self.o
+                    .repo_root
+                    .join("bench")
+                    .join("fraud")
+                    .join("compose.yaml"),
+            );
         if let Some(f) = &self.group.compose {
             c.arg("-f").arg(self.group_dir.join(f));
         }
@@ -215,8 +219,12 @@ impl Stack<'_> {
         for check in &self.group.ready {
             loop {
                 let ok = match check {
-                    ReadyCheck::Tcp { address } => tokio::net::TcpStream::connect(address).await.is_ok(),
-                    ReadyCheck::Http { url } => reqwest::get(url).await.is_ok_and(|r| r.status().is_success()),
+                    ReadyCheck::Tcp { address } => {
+                        tokio::net::TcpStream::connect(address).await.is_ok()
+                    }
+                    ReadyCheck::Http { url } => reqwest::get(url)
+                        .await
+                        .is_ok_and(|r| r.status().is_success()),
                     ReadyCheck::Command { argv } => match argv.split_first() {
                         Some((p, args)) => {
                             let mut c = Command::new(p);
@@ -231,7 +239,9 @@ impl Stack<'_> {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    return Err(FraudError::Config(format!("readiness check {check:?} timed out")));
+                    return Err(FraudError::Config(format!(
+                        "readiness check {check:?} timed out"
+                    )));
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
@@ -241,7 +251,9 @@ impl Stack<'_> {
 
     async fn setup(&self) -> Result<()> {
         for argv in &self.group.setup {
-            let Some((p, args)) = argv.split_first() else { continue };
+            let Some((p, args)) = argv.split_first() else {
+                continue;
+            };
             let mut c = Command::new(p);
             c.args(args).current_dir(self.group_dir).envs(&self.env);
             run_checked(c, &argv.join(" ")).await?;
@@ -258,13 +270,17 @@ struct ProcSampler {
 
 impl ProcSampler {
     fn sample(&self, group: &str, scale: &str) -> Vec<ResourceSample> {
-        let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let ts = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         let mut out = Vec::new();
         for (name, pid) in &self.procs {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
             let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
             // Fields after the parenthesised command name; utime/stime are fields 14/15.
-            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { continue };
+            let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+                continue;
+            };
             let f: Vec<&str> = rest.split_whitespace().collect();
             let ticks = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
                 + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -314,11 +330,16 @@ fn label_phases(samples: &mut [ResourceSample], measure_start_ms: i64, measure_e
 async fn wait_http_ok(url: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if reqwest::get(url).await.is_ok_and(|r| r.status().is_success()) {
+        if reqwest::get(url)
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(FraudError::Http(format!("{url} not ready after {timeout:?}")));
+            return Err(FraudError::Http(format!(
+                "{url} not ready after {timeout:?}"
+            )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -333,7 +354,10 @@ async fn stop_child(child: &mut Child, name: &str) {
 
 pub async fn run(o: &RunOptions) -> Result<RunSummary> {
     let profile = FraudProfile::load(&o.profile_path)?;
-    let layout_name = o.layout.clone().unwrap_or_else(|| profile.default_layout.clone());
+    let layout_name = o
+        .layout
+        .clone()
+        .unwrap_or_else(|| profile.default_layout.clone());
     let layout = profile.layout(Some(&layout_name))?.clone();
     let (group, group_dir) = GroupConfig::load(&o.repo_root, &o.group)?;
     if !group.workloads.iter().any(|w| w == o.workload.as_str()) {
@@ -357,11 +381,26 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
     }
     env.insert("RDL_FRAUD_WORKLOAD".into(), o.workload.as_str().into());
     env.insert("RDL_FRAUD_BROKER".into(), BROKER_INTERNAL.into());
-    env.insert("RDL_FRAUD_FAN_IN_MIN_SENDERS".into(), profile.w2.fan_in_min_senders.to_string());
-    env.insert("RDL_FRAUD_FAN_OUT_MIN_RECEIVERS".into(), profile.w2.fan_out_min_receivers.to_string());
-    env.insert("RDL_FRAUD_STRUCTURING_MIN_CENTS".into(), profile.w2.structuring_min_cents.to_string());
-    env.insert("RDL_FRAUD_STRUCTURING_MAX_CENTS".into(), profile.w2.structuring_max_cents.to_string());
-    env.insert("RDL_FRAUD_STRUCTURING_MIN_COUNT".into(), profile.w2.structuring_min_count.to_string());
+    env.insert(
+        "RDL_FRAUD_FAN_IN_MIN_SENDERS".into(),
+        profile.w2.fan_in_min_senders.to_string(),
+    );
+    env.insert(
+        "RDL_FRAUD_FAN_OUT_MIN_RECEIVERS".into(),
+        profile.w2.fan_out_min_receivers.to_string(),
+    );
+    env.insert(
+        "RDL_FRAUD_STRUCTURING_MIN_CENTS".into(),
+        profile.w2.structuring_min_cents.to_string(),
+    );
+    env.insert(
+        "RDL_FRAUD_STRUCTURING_MAX_CENTS".into(),
+        profile.w2.structuring_max_cents.to_string(),
+    );
+    env.insert(
+        "RDL_FRAUD_STRUCTURING_MIN_COUNT".into(),
+        profile.w2.structuring_min_count.to_string(),
+    );
     env.extend(group.env.clone());
     let stack = Stack {
         o,
@@ -385,7 +424,12 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
     let mut all_samples = Vec::new();
     let mut sampler_kind = String::from("none");
     for &rate in &o.rates {
-        let tier_dir = o.output_dir.join(format!("{}_{}_{}_{rate}", group.name, o.workload.as_str(), o.source.as_str()));
+        let tier_dir = o.output_dir.join(format!(
+            "{}_{}_{}_{rate}",
+            group.name,
+            o.workload.as_str(),
+            o.source.as_str()
+        ));
         std::fs::create_dir_all(&tier_dir).map_err(|e| FraudError::io(&tier_dir, e))?;
         let ctx = TierCtx {
             o,
@@ -407,7 +451,11 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
         let mut tier_samples = samples.lock().map(|s| s.clone()).unwrap_or_default();
         let tier = match outcome {
             Ok((t, load)) => {
-                label_phases(&mut tier_samples, load.measure_start_ms, load.measure_end_ms);
+                label_phases(
+                    &mut tier_samples,
+                    load.measure_start_ms,
+                    load.measure_end_ms,
+                );
                 t
             }
             Err(e) => TierSummary {
@@ -493,10 +541,22 @@ async fn run_tier(
     let result = async {
         if group.builtin_engine.as_deref() == Some("ref") {
             if group.feature_store != StoreKind::Redis {
-                return Err(FraudError::Config("the ref engine needs feature_store = \"redis\"".into()));
+                return Err(FraudError::Config(
+                    "the ref engine needs feature_store = \"redis\"".into(),
+                ));
             }
             let mut cmd = pinned(&o.rdl_exe, c.layout_stack, c.use_taskset);
-            cmd.args(["bench", "fraud", "ref-engine", "--broker", BROKER_HOST, "--redis", &store_url, "--profile", &profile_arg]);
+            cmd.args([
+                "bench",
+                "fraud",
+                "ref-engine",
+                "--broker",
+                BROKER_HOST,
+                "--redis",
+                &store_url,
+                "--profile",
+                &profile_arg,
+            ]);
             cmd.kill_on_drop(true).stdin(Stdio::null());
             let child = cmd.spawn().map_err(|e| FraudError::Command {
                 command: "ref-engine".into(),
@@ -510,7 +570,14 @@ async fn run_tier(
             cmd.args(["bench", "fraud", "serve"])
                 .arg("--listen")
                 .arg(format!("127.0.0.1:{}", c.profile.run.serve_port))
-                .args(["--feature-store", &store_url, "--broker", BROKER_HOST, "--profile", &profile_arg])
+                .args([
+                    "--feature-store",
+                    &store_url,
+                    "--broker",
+                    BROKER_HOST,
+                    "--profile",
+                    &profile_arg,
+                ])
                 .arg("--profiles-file")
                 .arg(c.profiles_file)
                 .arg("--results-dir")
@@ -561,7 +628,8 @@ async fn run_tier(
         let opts_file = c.tier_dir.join("load_options.json");
         write_json(&opts_file, &load_opts)?;
         let mut cmd = pinned(&o.rdl_exe, c.layout_load, c.use_taskset);
-        cmd.args(["bench", "fraud", "load", "--options-file"]).arg(&opts_file);
+        cmd.args(["bench", "fraud", "load", "--options-file"])
+            .arg(&opts_file);
         cmd.kill_on_drop(true).stdin(Stdio::null());
         let mut load_child = cmd.spawn().map_err(|e| FraudError::Command {
             command: "load".into(),
@@ -575,10 +643,18 @@ async fn run_tier(
         if let Some(p) = load_child.id() {
             procs.push(("load".into(), p));
         }
-        let ps = ProcSampler { procs, clk_tck: clk_tck() };
+        let ps = ProcSampler {
+            procs,
+            clk_tck: clk_tck(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let proc_task = {
-            let (stop, samples, gname, rate) = (stop.clone(), samples.clone(), group.name.clone(), c.rate.to_string());
+            let (stop, samples, gname, rate) = (
+                stop.clone(),
+                samples.clone(),
+                group.name.clone(),
+                c.rate.to_string(),
+            );
             tokio::spawn(async move {
                 while !stop.load(Ordering::SeqCst) {
                     let batch = ps.sample(&gname, &rate);
@@ -697,7 +773,10 @@ async fn run_tier(
 
     // Stop the service (lets it flush its producers) and the engine.
     if o.workload == WorkloadKind::W1 {
-        let url = format!("http://127.0.0.1:{}/admin/shutdown", c.profile.run.serve_port);
+        let url = format!(
+            "http://127.0.0.1:{}/admin/shutdown",
+            c.profile.run.serve_port
+        );
         let _ = reqwest::Client::new().post(url).send().await;
     }
     for (name, child) in &mut children {
@@ -736,7 +815,8 @@ mod tests {
             mk("2025-12-09T00:00:10.000Z"),
             mk("2025-12-09T00:00:20.000Z"),
         ];
-        let start = chrono::DateTime::parse_from_rfc3339("2025-12-09T00:00:05Z").map_or(0, |d| d.timestamp_millis());
+        let start = chrono::DateTime::parse_from_rfc3339("2025-12-09T00:00:05Z")
+            .map_or(0, |d| d.timestamp_millis());
         label_phases(&mut s, start, start + 10_000);
         let phases: Vec<_> = s.iter().map(|x| x.phase.as_str()).collect();
         assert_eq!(phases, ["warmup", "measure", "drain"]);

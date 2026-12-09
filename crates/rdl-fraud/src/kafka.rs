@@ -98,7 +98,11 @@ pub struct Fetched {
 }
 
 /// Fetch records starting at `offset`; waits up to `max_wait_ms` when there is nothing new.
-pub async fn fetch(pc: &PartitionClient, offset: i64, max_wait_ms: i32) -> Result<(Vec<Fetched>, i64)> {
+pub async fn fetch(
+    pc: &PartitionClient,
+    offset: i64,
+    max_wait_ms: i32,
+) -> Result<(Vec<Fetched>, i64)> {
     let (records, hw) = pc.fetch_records(offset, 1..8_000_000, max_wait_ms).await?;
     let out = records
         .into_iter()

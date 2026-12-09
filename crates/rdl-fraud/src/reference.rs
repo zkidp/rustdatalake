@@ -311,7 +311,14 @@ impl RefState {
         Some(touch)
     }
 
-    fn fire(&mut self, account_id: i64, day: i64, rule: AlertRule, t: &Transfer, touch: &mut W2Touch) {
+    fn fire(
+        &mut self,
+        account_id: i64,
+        day: i64,
+        rule: AlertRule,
+        t: &Transfer,
+        touch: &mut W2Touch,
+    ) {
         if self.emitted.insert((account_id, day, rule)) {
             let alert = Alert {
                 account_id,
@@ -625,7 +632,10 @@ mod tests {
         assert_eq!(structuring.len(), 2);
         assert_eq!(structuring[0].trigger_transfer_id, 3);
         assert_eq!(structuring[1].trigger_transfer_id, 102);
-        let fan_out: Vec<_> = alerts.iter().filter(|a| a.rule == AlertRule::FanOut).collect();
+        let fan_out: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.rule == AlertRule::FanOut)
+            .collect();
         assert_eq!(fan_out.len(), 1);
         assert_eq!(fan_out[0].trigger_transfer_id, 10);
         assert_eq!(fan_out[0].trigger_event_time, T0 + 9);
@@ -639,7 +649,10 @@ mod tests {
         };
         let mut s = RefState::new(th);
         s.apply_transfer(&xfer(1, T0 + 10_000, 5, 1, 950_000));
-        assert!(s.apply_transfer(&xfer(2, T0 + 1_000, 5, 1, 950_000)).is_none());
+        assert!(
+            s.apply_transfer(&xfer(2, T0 + 1_000, 5, 1, 950_000))
+                .is_none()
+        );
         assert!(s.alerts().is_empty());
         assert_eq!(s.w2_late(), 1);
     }

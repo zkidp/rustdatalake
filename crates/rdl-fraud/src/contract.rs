@@ -101,7 +101,8 @@ pub const SQL_W1_PROBE: &str =
     "SELECT cnt FROM w1_bucket WHERE account_id = $1 AND bucket_start = $2";
 /// Full exports used by the checker.
 pub const SQL_EXPORT_W1_BUCKET: &str = "SELECT account_id, bucket_start, cnt, sum_cents, max_cents, small_cnt, last_event_time, last_city_id FROM w1_bucket";
-pub const SQL_EXPORT_W1_DAY: &str = "SELECT account_id, day, distinct_merchants FROM w1_day_merchants";
+pub const SQL_EXPORT_W1_DAY: &str =
+    "SELECT account_id, day, distinct_merchants FROM w1_day_merchants";
 pub const SQL_EXPORT_W2_BUCKET: &str =
     "SELECT account_id, hour_start, out_cnt, out_cents, in_cnt, in_cents FROM w2_bucket";
 pub const SQL_EXPORT_W2_DAY: &str =
