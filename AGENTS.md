@@ -77,7 +77,9 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - **不跑正式结果**：正式结果在测试机 `rdl-dev3` 上跑（见下节），本机不升级规格；
   - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
 - 规则与 `rdl-dev` 相同：工作目录 `~/work/rustdatalake-Txx`，所有 Docker 操作在本机的 `flock /tmp/rdl-docker.lock` 内进行（两台机器的锁互相独立），锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；剩余空间不足 25 GB 时停下上报。
-- **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
+- **开发者下载的数据集放在 `~/datasets/` 下**，只读使用，不要修改、移动或提交进仓库。`rdl-dev2` 和 `rdl-dev3` 上的内容完全相同（2026-12-10 上传，两台逐文件 SHA-256 一致）：
+  - `~/datasets/sparkov/`：`fraudTrain.csv`（`fd713920…3e75d`）、`fraudTest.csv`（`12d553ab…545f0`）；
+  - `~/datasets/ibm-aml/`：IBM AML 的 HI-Small 与 HI-Medium 两组，各含 `_Trans.csv`、`_accounts.csv`、`_Patterns.txt`（`HI-Small_Trans.csv` `b19d39f5…c5b040`，`HI-Medium_Trans.csv` `3126afb8…a3d7ff5`）。LI-* 和 HI-Large、LI-Large（单个 CSV 约 17 GB）没有上传，需要时找开发者。
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
 
