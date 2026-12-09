@@ -8,21 +8,24 @@ use std::{
 use async_trait::async_trait;
 use datafusion::{
     arrow::{
-        array::{ArrayRef, RecordBatch, RecordBatchOptions},
-        datatypes::SchemaRef as ArrowSchemaRef,
+        array::{Array, ArrayRef, RecordBatch, RecordBatchOptions},
+        datatypes::{Field, SchemaRef as ArrowSchemaRef},
     },
     catalog::{CatalogProvider, SchemaProvider, Session},
-    common::{DataFusionError, Statistics, stats::Precision},
+    common::{ColumnStatistics, DataFusionError, Statistics, stats::Precision},
     datasource::{TableProvider, TableType},
     error::Result as DFResult,
     execution::{SendableRecordBatchStream, TaskContext},
-    logical_expr::{Expr, TableProviderFilterPushDown, dml::InsertOp},
+    functions_aggregate::min_max::{MaxAccumulator, MinAccumulator},
+    logical_expr::{Accumulator, Expr, TableProviderFilterPushDown, dml::InsertOp},
     parquet::{
         arrow::{
             PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder, ProjectionMask,
-            arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions},
+            arrow_reader::{
+                ArrowReaderMetadata, ArrowReaderOptions, statistics::StatisticsConverter,
+            },
         },
-        file::metadata::ParquetMetaData,
+        file::metadata::{ParquetMetaData, RowGroupMetaData},
     },
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -512,6 +515,83 @@ fn even_share(stats: &Statistics, partitions: usize) -> Statistics {
     }
 }
 
+/// Per-column `min` / `max` / `null_count` over the row groups of `slices`, from the Parquet
+/// footers the scan already holds. Bounds and null counts are reported as inexact; a column
+/// whose bounds are missing in any row group (no statistics, or an all-null row group) gets no
+/// bounds. Without bounds DataFusion takes every join key as all-distinct and estimates the
+/// output of a join with a large input at a handful of rows, which then lands on a build side.
+fn column_statistics_of(
+    slices: &[PartitionFileSlice],
+    schema: &ArrowSchemaRef,
+) -> Vec<ColumnStatistics> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            column_statistics_for(field, slices).unwrap_or_else(ColumnStatistics::new_unknown)
+        })
+        .collect()
+}
+
+fn column_statistics_for(field: &Field, slices: &[PartitionFileSlice]) -> Option<ColumnStatistics> {
+    let mut min_acc = MinAccumulator::try_new(field.data_type()).ok()?;
+    let mut max_acc = MaxAccumulator::try_new(field.data_type()).ok()?;
+    let mut bounds_known = true;
+    let mut nulls = 0u64;
+    let mut nulls_known = true;
+    for slice in slices {
+        let meta = slice.metadata.metadata();
+        let converter = StatisticsConverter::try_new(
+            field.name(),
+            slice.metadata.schema(),
+            meta.file_metadata().schema_descr(),
+        )
+        .ok()?;
+        let row_groups: Vec<&RowGroupMetaData> = slice
+            .row_groups
+            .iter()
+            .filter_map(|&i| meta.row_groups().get(i))
+            .collect();
+        if row_groups.len() != slice.row_groups.len() {
+            return None;
+        }
+        let mins = converter.row_group_mins(row_groups.iter().copied()).ok()?;
+        let maxes = converter.row_group_maxes(row_groups.iter().copied()).ok()?;
+        if mins.null_count() > 0 || maxes.null_count() > 0 {
+            bounds_known = false;
+        } else if bounds_known {
+            min_acc.update_batch(&[mins]).ok()?;
+            max_acc.update_batch(&[maxes]).ok()?;
+        }
+        let null_counts = converter
+            .row_group_null_counts(row_groups.iter().copied())
+            .ok()?;
+        if null_counts.null_count() > 0 {
+            nulls_known = false;
+        } else {
+            nulls = nulls.saturating_add(null_counts.values().iter().sum::<u64>());
+        }
+    }
+    let (min_value, max_value) = match (bounds_known, min_acc.evaluate(), max_acc.evaluate()) {
+        (true, Ok(min), Ok(max)) if !min.is_null() && !max.is_null() => {
+            (Precision::Inexact(min), Precision::Inexact(max))
+        }
+        _ => (Precision::Absent, Precision::Absent),
+    };
+    Some(ColumnStatistics {
+        null_count: if nulls_known {
+            Precision::Inexact(to_usize(nulls))
+        } else {
+            Precision::Absent
+        },
+        min_value,
+        max_value,
+        sum_value: Precision::Absent,
+        distinct_count: Precision::Absent,
+        byte_size: Precision::Absent,
+    })
+}
+
 /// Statistics of one output partition, summed over the row groups assigned to it
 /// (footer `num_rows` and `compressed_size`).
 fn partition_statistics_of(
@@ -535,7 +615,9 @@ fn partition_statistics_of(
             bytes = bytes.saturating_add(u64::try_from(rg.compressed_size()).unwrap_or(0));
         }
     }
-    cap_statistics_at_limit(rows_bytes_statistics(rows, bytes, exact, schema), limit, 1)
+    let mut stats = rows_bytes_statistics(rows, bytes, exact, schema);
+    stats.column_statistics = column_statistics_of(slices, schema);
+    cap_statistics_at_limit(stats, limit, 1)
 }
 
 impl fmt::Debug for PartitionFileSlice {
@@ -711,12 +793,11 @@ impl ParallelIcebergScanExec {
         limit: Option<usize>,
     ) -> Self {
         let num_partitions = partitions.len().max(1);
-        let statistics = Arc::new(table_statistics(
-            files,
-            &output_schema,
-            limit,
-            num_partitions,
-        ));
+        let mut table_stats = table_statistics(files, &output_schema, limit, num_partitions);
+        // Every planned row group is assigned to exactly one partition.
+        let all_slices: Vec<PartitionFileSlice> = partitions.iter().flatten().cloned().collect();
+        table_stats.column_statistics = column_statistics_of(&all_slices, &output_schema);
+        let statistics = Arc::new(table_stats);
         let partition_stats = partitions
             .iter()
             .map(|slices| Arc::new(partition_statistics_of(slices, &output_schema, limit)))
@@ -997,6 +1078,7 @@ fn to_df_err(err: iceberg::Error) -> DataFusionError {
 mod tests {
     use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
+    use datafusion::common::ScalarValue;
     use datafusion::{
         arrow::{
             array::{Int64Array, RecordBatch, StringArray},
@@ -1344,6 +1426,24 @@ mod tests {
         assert!(p0.total_byte_size.get_value().is_some_and(|b| *b > 0));
         assert!(!p0.total_byte_size.is_exact().unwrap_or(true));
 
+        // Column bounds and null counts from the Parquet footers (inexact).
+        let id = &whole.column_statistics[0];
+        assert_eq!(
+            id.min_value,
+            Precision::Inexact(ScalarValue::Int64(Some(1)))
+        );
+        assert_eq!(
+            id.max_value,
+            Precision::Inexact(ScalarValue::Int64(Some(20)))
+        );
+        assert_eq!(id.null_count, Precision::Inexact(0));
+        assert_eq!(
+            p1.column_statistics[0].min_value,
+            Precision::Inexact(ScalarValue::Int64(Some(11)))
+        );
+        let label = &whole.column_statistics[1];
+        assert!(label.min_value.get_value().is_some());
+
         // A partition the scan does not have: an inexact even share, not an error.
         let missing = scan.partition_statistics(Some(7)).unwrap();
         assert_eq!(missing.num_rows, Precision::Inexact(10));
@@ -1440,6 +1540,57 @@ mod tests {
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 5);
+    }
+
+    #[tokio::test]
+    async fn column_bounds_keep_a_large_join_output_off_the_build_side() {
+        // P12 pattern: (small dim ⋈ fact) ⋈ mid-sized dim. Without key bounds DataFusion takes the
+        // fact key as all-distinct, estimates the first join's output at |dim| rows and collects
+        // it as the build side of the second join although it has |fact| rows.
+        let temp = TempDir::new().unwrap();
+        let catalog = build_memory_catalog(temp.path()).await;
+        let dim = create_id_label_table(&catalog, "dim_small").await;
+        fill_table(&catalog, &dim, 5, 5).await;
+        let fact = create_id_label_table(&catalog, "fact_rows").await;
+        let ids: Vec<i64> = (0..20_000).map(|i| i % 5 + 1).collect();
+        let labels_owned: Vec<String> = (0..20_000).map(|i| format!("k{}", i % 50)).collect();
+        let labels: Vec<&str> = labels_owned.iter().map(String::as_str).collect();
+        write_rows_to_table(&catalog, &fact, ids, labels, 2_500).await;
+        let mid = create_id_label_table(&catalog, "dim_mid").await;
+        let mid_ids: Vec<i64> = (1..=50).collect();
+        let mid_labels_owned: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+        let mid_labels: Vec<&str> = mid_labels_owned.iter().map(String::as_str).collect();
+        write_rows_to_table(&catalog, &mid, mid_ids, mid_labels, 50).await;
+
+        let ctx = create_session(catalog.clone(), 2, 8_192).await;
+        let plan = ctx
+            .sql(
+                "SELECT COUNT(*) FROM dim_small d \
+                 JOIN fact_rows f ON f.id = d.id \
+                 JOIN dim_mid m ON m.label = f.label",
+            )
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let upper = find_node(&plan, "HashJoinExec").expect("hash join");
+        let build = displayable(upper.children()[0].as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            build.contains("dim_mid") && !build.contains("fact_rows"),
+            "expected dim_mid, not the fact join output, on the upper build side:\n{text}"
+        );
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let cnt = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt, 20_000);
     }
 
     #[tokio::test]
