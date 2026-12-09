@@ -24,7 +24,7 @@ services:
       - --advertise-kafka-addr=internal://broker:29092,external://127.0.0.1:19092
     ports:
       - "127.0.0.1:19092:19092"
-    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
     mem_limit: ${RDL_FRAUD_MEM_BROKER:-1536m}
     networks:
       default:
@@ -55,7 +55,7 @@ services:
       KAFKA_HEAP_OPTS: ${RDL_FRAUD_MEM_KAFKA_HEAP:--Xms1g -Xmx1g}
     ports:
       - "127.0.0.1:19092:19092"
-    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
     mem_limit: ${RDL_FRAUD_MEM_BROKER:-1536m}
     networks:
       default:
@@ -72,7 +72,7 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:6379:6379"
-    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
     mem_limit: ${RDL_FRAUD_MEM_REDIS:-1g}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

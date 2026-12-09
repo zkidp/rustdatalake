@@ -1,18 +1,19 @@
 # Fraud benchmark profile for rdl-dev2 (GCP n2-standard-4: 4 vCPU = 2 cores × 2 threads).
 # The stack under test (engine, broker, Redis; or the built-in ref engine) and the load side
-# (generator + decision service) run on disjoint CPUs. vCPU pairs (0,2) and (1,3) are usually
-# hyper-thread siblings on n2; check `lscpu -e` before formal runs and record it in the report.
+# (generator + decision service) run on disjoint physical cores. On rdl-dev2 `lscpu -e` shows
+# vCPU 0/2 on core 0 and vCPU 1/3 on core 1 (hyper-thread siblings), so the split is by core.
+# For an 8-vCPU upgrade re-check `lscpu -e` (n2 usually pairs i and i+4) before formal runs.
 name = "rdl-dev2"
 description = "rdl-dev2, 4 vCPU today; vcpu8 layout reserved for a temporary 8 vCPU upgrade"
 default_layout = "vcpu4"
 
 [layouts.vcpu4]
-stack = "0,1"
-load = "2,3"
+stack = "0,2"
+load = "1,3"
 
 [layouts.vcpu8]
-stack = "0-3"
-load = "4-7"
+stack = "0,1,4,5"
+load = "2,3,6,7"
 
 # Exported to compose as RDL_FRAUD_MEM_<KEY>. Engine groups (T34–T36) split `engine` among
 # their own containers and document the split in their group.toml / compose.yaml.
