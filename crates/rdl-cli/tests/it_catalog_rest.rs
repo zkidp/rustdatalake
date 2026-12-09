@@ -421,7 +421,8 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
         .as_str()
         .context("missing access_token in Polaris response")?;
 
-    // Try creating catalog with stsUnavailable=true for S3-compatible RustFS without AWS STS.
+    // Configure Polaris with RustFS's STS endpoint (`stsUnavailable: false`) to exercise
+    // real OAuth2 + STS vended credentials end-to-end.
     let create_payload = serde_json::json!({
         "catalog": {
             "name": cfg.catalog_name,
@@ -433,11 +434,13 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
             "storageConfigInfo": {
                 "storageType": "S3",
                 "allowedLocations": [format!("s3://{}", cfg.bucket)],
+                "roleArn": "arn:aws:iam::123456789012:role/polaris",
                 "region": "us-east-1",
                 "endpoint": cfg.external_s3_endpoint,
                 "endpointInternal": cfg.internal_s3_endpoint,
+                "stsEndpoint": cfg.internal_s3_endpoint,
                 "pathStyleAccess": true,
-                "stsUnavailable": true
+                "stsUnavailable": false
             }
         }
     });
@@ -499,8 +502,8 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
         assign_resp.text().await.unwrap_or_default()
     );
 
-    // stsUnavailable=true -> credential vending disabled on local S3-compat RustFS.
-    Ok(false)
+    // stsUnavailable=false + stsEndpoint -> Polaris vends STS temporary credentials via RustFS.
+    Ok(true)
 }
 
 fn query_json(
@@ -558,7 +561,7 @@ async fn it_catalog_rest() -> Result<()> {
     let polaris_secret = creds["POSTGRES_PASSWORD"].clone();
     let polaris_s3_access = creds["RUSTFS_ACCESS_KEY"].clone();
     let polaris_s3_secret = creds["RUSTFS_SECRET_KEY"].clone();
-    let polaris_project = format!("rdl-polaris-{}", &polaris_s3_access[..8].to_lowercase());
+    let polaris_project = format!("rdl-polaris-{}", polaris_s3_access[..8].to_lowercase());
 
     let compose_envs = [
         ("RUSTFS_IMAGE", rustfs_image.as_str()),
@@ -621,7 +624,9 @@ async fn it_catalog_rest() -> Result<()> {
         .await?;
         let delegation = if vended { "vended-credentials" } else { "none" };
         let polaris_cred = format!("root:{polaris_secret}");
-        let polaris_envs = [
+        // When Polaris vends STS credentials (`vended == true`), intentionally pass NO AWS_*
+        // or RUSTFS_* credentials to `rdl` to prove vended credentials work end-to-end.
+        let mut polaris_envs = vec![
             ("RDL_CATALOG_KIND", "rest"),
             ("RDL_CATALOG_URI", "http://127.0.0.1:18181/api/catalog"),
             ("RDL_WAREHOUSE", "polaris_wh"),
@@ -631,11 +636,15 @@ async fn it_catalog_rest() -> Result<()> {
             ("RDL_CATALOG_SCOPE", "PRINCIPAL_ROLE:ALL"),
             ("RDL_CATALOG_HEADER_POLARIS_REALM", "POLARIS"),
             ("RDL_CATALOG_ACCESS_DELEGATION", delegation),
-            ("AWS_ACCESS_KEY_ID", polaris_s3_access.as_str()),
-            ("AWS_SECRET_ACCESS_KEY", polaris_s3_secret.as_str()),
-            ("AWS_REGION", "us-east-1"),
-            ("AWS_ENDPOINT_URL", "http://127.0.0.1:19000"),
         ];
+        if !vended {
+            polaris_envs.extend([
+                ("AWS_ACCESS_KEY_ID", polaris_s3_access.as_str()),
+                ("AWS_SECRET_ACCESS_KEY", polaris_s3_secret.as_str()),
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_ENDPOINT_URL", "http://127.0.0.1:19000"),
+            ]);
+        }
 
         // Seed TPC-H SF0.1 into Polaris.
         let seed_out = run_rdl(&repo, None, &polaris_envs, &["seed", "tpch-sf0.1"])?;
@@ -660,10 +669,35 @@ async fn it_catalog_rest() -> Result<()> {
         ensure!(!status_stdout.contains(&polaris_secret));
         ensure!(!status_stdout.contains(&polaris_s3_secret));
 
-        // Capture query results from Polaris.
+        // Capture query results from Polaris (via vended credentials).
         let mut results = Vec::new();
         for sql in &verification_queries {
             results.push(query_json(&repo, None, &polaris_envs, sql)?);
+        }
+
+        // Also verify `RDL_CATALOG_ACCESS_DELEGATION=none` using standard AWS_* env credentials.
+        if vended {
+            let no_delegation_envs = [
+                ("RDL_CATALOG_KIND", "rest"),
+                ("RDL_CATALOG_URI", "http://127.0.0.1:18181/api/catalog"),
+                ("RDL_WAREHOUSE", "polaris_wh"),
+                ("RDL_NAMESPACE", "demo"),
+                ("RDL_CATALOG_AUTH", "oauth2"),
+                ("RDL_CATALOG_CREDENTIAL", polaris_cred.as_str()),
+                ("RDL_CATALOG_SCOPE", "PRINCIPAL_ROLE:ALL"),
+                ("RDL_CATALOG_HEADER_POLARIS_REALM", "POLARIS"),
+                ("RDL_CATALOG_ACCESS_DELEGATION", "none"),
+                ("AWS_ACCESS_KEY_ID", polaris_s3_access.as_str()),
+                ("AWS_SECRET_ACCESS_KEY", polaris_s3_secret.as_str()),
+                ("AWS_REGION", "us-east-1"),
+            ];
+            let no_del_region =
+                query_json(&repo, None, &no_delegation_envs, verification_queries[0])?;
+            ensure!(
+                no_del_region == results[0],
+                "Polaris access_delegation=none mismatch: {no_del_region} != {}",
+                results[0]
+            );
         }
 
         // INSERT INTO and verify new snapshot is visible on a subsequent read.
