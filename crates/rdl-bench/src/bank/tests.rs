@@ -488,3 +488,146 @@ fn spark_executions_are_attributed_by_sql_text_in_order() -> Result<(), BenchErr
     assert_eq!(incr.joins, "SortMergeJoin[Inner]×1");
     Ok(())
 }
+
+fn job_query(round: u32, qid: u8, status: &str, window: Option<(i64, i64)>) -> BankQueryRecord {
+    BankQueryRecord {
+        stack: "r".into(),
+        config: "default".into(),
+        scale: "10".into(),
+        day: "base".into(),
+        round,
+        query: format!("p{qid:02}"),
+        status: status.into(),
+        wall_ms: window.map(|(s, e)| (e - s) as f64),
+        start_epoch_ms: window.map(|(s, _)| s),
+        end_epoch_ms: window.map(|(_, e)| e),
+        ..BankQueryRecord::default()
+    }
+}
+
+fn cpu_sample(ts: &str, container: &str, mem_bytes: u64, cpu_usec: u64) -> ResourceSample {
+    ResourceSample {
+        stack: "r".into(),
+        scale: "10".into(),
+        phase: "warm".into(),
+        ts: ts.into(),
+        container: container.into(),
+        mem_bytes,
+        cpu_usec,
+    }
+}
+
+#[test]
+fn job_spans_a_worker_restart_and_fails_with_the_killed_query() {
+    // Round 1: P1 and P2 ran in the first worker; P3 was in flight when the cgroup killed the
+    // worker (no wall time, ends when the parent noticed); a new worker ran P4 after a restart
+    // gap. Only the post-restart part used to be counted as the job.
+    let rows = [
+        job_query(1, 1, "MATCH", Some((1_000, 3_000))),
+        job_query(1, 2, "MATCH", Some((3_000, 4_000))),
+        BankQueryRecord {
+            wall_ms: None,
+            ..job_query(1, 3, "FAIL", Some((4_000, 9_000)))
+        },
+        job_query(1, 4, "MATCH", Some((12_000, 13_500))),
+    ];
+    let refs: Vec<&BankQueryRecord> = rows.iter().collect();
+    let samples = [
+        cpu_sample("t1", "worker", 100, 1_000_000),
+        cpu_sample("t2", "worker", 900, 4_000_000),
+        // Restarted container: the cgroup counter starts again.
+        cpu_sample("t3", "worker", 50, 500_000),
+        cpu_sample("t4", "worker", 60, 2_500_000),
+    ];
+    let job = BankJobRecord::from_round(&refs, 4, "warm", &samples).expect("job");
+    assert_eq!(job.status, JOB_FAIL);
+    assert_eq!(job.failed_queries, "p03:FAIL");
+    assert_eq!(job.job_wall_ms, Some(12_500.0));
+    assert_eq!(job.query_wall_sum_ms, Some(4_500.0));
+    assert_eq!((job.match_count, job.fail_count), (3, 1));
+    assert_eq!(job.peak_mem_bytes, Some(900.0));
+    // 3 s before the kill + 0.5 s up to the first sample of the new worker + 2 s after.
+    assert_eq!(job.cpu_secs, Some(5.5));
+}
+
+#[test]
+fn job_with_a_failed_or_missing_query_is_fail_and_complete_job_is_ok() {
+    let ok_rows = [
+        job_query(2, 1, "MATCH", Some((0, 1_000))),
+        job_query(2, 2, "MATCH", Some((1_000, 2_500))),
+    ];
+    let refs: Vec<&BankQueryRecord> = ok_rows.iter().collect();
+    let job = BankJobRecord::from_round(&refs, 2, "warm", &[]).expect("job");
+    assert_eq!(job.status, JOB_OK);
+    assert_eq!(job.failed_queries, "");
+    assert_eq!(job.job_wall_ms, Some(2_500.0));
+    assert_eq!(job.cpu_secs, None);
+
+    // Partial failure: one query errored, one mismatched, one never ran.
+    let rows = [
+        job_query(3, 1, "MATCH", Some((0, 1_000))),
+        job_query(3, 2, "FAIL", Some((1_000, 1_200))),
+        job_query(3, 3, "MISMATCH", Some((1_200, 2_000))),
+    ];
+    let refs: Vec<&BankQueryRecord> = rows.iter().collect();
+    let job = BankJobRecord::from_round(&refs, 4, "warm", &[]).expect("job");
+    assert_eq!(job.status, JOB_FAIL);
+    assert_eq!(job.failed_queries, "p02:FAIL;p03:MISMATCH;missing:1");
+    assert_eq!(job.job_wall_ms, Some(2_000.0));
+
+    // Records without timestamps (older code paths) fall back to the sum of wall times.
+    let rows = [BankQueryRecord {
+        start_epoch_ms: None,
+        end_epoch_ms: None,
+        ..job_query(4, 1, "MATCH", Some((0, 700)))
+    }];
+    let refs: Vec<&BankQueryRecord> = rows.iter().collect();
+    let job = BankJobRecord::from_round(&refs, 1, "warm", &[]).expect("job");
+    assert_eq!(job.job_wall_ms, Some(700.0));
+    assert!(BankJobRecord::from_round(&[], 12, "warm", &[]).is_none());
+}
+
+#[test]
+fn bank_session_options_reach_the_datafusion_config() -> Result<(), BenchError> {
+    let ctx = SessionContext::new();
+    let tuned = with_session_options(
+        &ctx,
+        &SessionOptions {
+            target_partitions: Some(8),
+            prefer_hash_join: Some(false),
+        },
+    )?;
+    let state = tuned.state();
+    assert_eq!(state.config().target_partitions(), 8);
+    assert!(!state.config().options().optimizer.prefer_hash_join);
+    // Empty options keep the session as it is.
+    let same = with_session_options(&ctx, &SessionOptions::default())?;
+    assert_eq!(
+        same.state().config().target_partitions(),
+        ctx.state().config().target_partitions()
+    );
+    assert!(
+        with_session_options(
+            &ctx,
+            &SessionOptions {
+                target_partitions: Some(0),
+                prefer_hash_join: None,
+            },
+        )
+        .is_err()
+    );
+
+    let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+        path: PathBuf::from("<tempdir>"),
+        source,
+    })?;
+    let spill = SpillConfig {
+        memory_pool_bytes: 1 << 20,
+        spill_dir: dir.path().join("spill").to_string_lossy().into_owned(),
+        pool: MemoryPoolKind::Greedy,
+    };
+    let bounded = with_spill(&ctx, &spill)?;
+    let pool = format!("{:?}", bounded.runtime_env().memory_pool);
+    assert!(pool.contains("Greedy"), "{pool}");
+    Ok(())
+}

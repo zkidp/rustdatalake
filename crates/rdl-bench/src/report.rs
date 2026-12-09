@@ -720,6 +720,23 @@ struct BankJobCsvRow {
     cpu_secs: Option<f64>,
     append_ms: Option<f64>,
     register_ms: Option<f64>,
+    /// `OK` / `FAIL` (T38 and later); absent in older results.
+    status: Option<String>,
+}
+
+impl BankJobCsvRow {
+    /// A complete job: every planned query ran and matched. Older results without a status
+    /// column count as complete only with all 12 queries matching.
+    fn complete(&self) -> bool {
+        match self.status.as_deref() {
+            Some(s) if !s.is_empty() => s == crate::bank::JOB_OK,
+            _ => {
+                self.fail_count == 0
+                    && self.mismatch_count == 0
+                    && self.match_count == crate::bank::BANK_QUERIES.len()
+            }
+        }
+    }
 }
 
 fn read_csv_rows<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
@@ -749,9 +766,9 @@ fn render_bank_tables(out: &mut String, run: &LoadedRun) {
     let mib = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |b| format!("{:.1}", b / MIB));
 
     out.push_str("## Bank Daily P&L Job\n\n");
-    out.push_str("Job = P1..P12 in order. Times are sums of per-query wall times; memory is the peak of the summed container memory during the job; CPU is cgroup CPU seconds.\n\n");
-    out.push_str("| SF | Stack/Config | Cold job (s) | Warm job median (s) | Warm peak mem (MiB) | Warm CPU median (s) | Day-91 append (s) | J register (s) | Day-91 job (s) | MATCH/MISMATCH/FAIL (all jobs) |\n");
-    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    out.push_str("Job = P1..P12 in order. Job time runs from the first query's start to the last query's end (failed queries and worker restarts included); only complete jobs (every query ran and matched) count as job times, an incomplete job shows FAIL. Memory is the peak of the summed container memory during the job; CPU is cgroup CPU seconds.\n\n");
+    out.push_str("| SF | Stack/Config | Cold job (s) | Warm job median (s) | Warm peak mem (MiB) | Warm CPU median (s) | Day-91 append (s) | J register (s) | Day-91 job (s) | Complete jobs | MATCH/MISMATCH/FAIL (all jobs) |\n");
+    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for (scale, sk) in &series {
         let mine: Vec<&BankJobCsvRow> = jobs
             .iter()
@@ -764,7 +781,19 @@ fn render_bank_tables(out: &mut String, run: &LoadedRun) {
                 .collect::<Vec<_>>()
         };
         let cold = base(|r| r == 0);
-        let warm = base(|r| r > 0);
+        let warm_all = base(|r| r > 0);
+        let warm: Vec<&BankJobCsvRow> = warm_all.iter().copied().filter(|j| j.complete()).collect();
+        let complete = mine.iter().filter(|j| j.complete()).count();
+        let job_secs = |rows: &[&BankJobCsvRow]| match rows.first() {
+            Some(j) if j.complete() => secs(j.job_wall_ms),
+            Some(_) => "FAIL".to_owned(),
+            None => "-".to_owned(),
+        };
+        let warm_secs = if warm.is_empty() && !warm_all.is_empty() {
+            "FAIL".to_owned()
+        } else {
+            secs(median(warm.iter().filter_map(|j| j.job_wall_ms)))
+        };
         let incr: Vec<&BankJobCsvRow> = mine
             .iter()
             .filter(|j| j.day == "incremental")
@@ -779,10 +808,10 @@ fn render_bank_tables(out: &mut String, run: &LoadedRun) {
         });
         let _ = writeln!(
             out,
-            "| {scale} | {} | {} | {} | {} | {} | {} | {} | {} | {m}/{mm}/{f} |",
+            "| {scale} | {} | {} | {} | {} | {} | {} | {} | {} | {complete}/{} | {m}/{mm}/{f} |",
             sk.label(),
-            secs(cold.first().and_then(|j| j.job_wall_ms)),
-            secs(median(warm.iter().filter_map(|j| j.job_wall_ms))),
+            job_secs(&cold),
+            warm_secs,
             mib(warm
                 .iter()
                 .filter_map(|j| j.peak_mem_bytes)
@@ -791,7 +820,8 @@ fn render_bank_tables(out: &mut String, run: &LoadedRun) {
                 .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
             secs(incr.first().and_then(|j| j.append_ms)),
             secs(incr.first().and_then(|j| j.register_ms)),
-            secs(incr.first().and_then(|j| j.job_wall_ms)),
+            job_secs(&incr),
+            mine.len(),
         );
     }
     out.push('\n');
