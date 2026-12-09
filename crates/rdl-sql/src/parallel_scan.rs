@@ -1216,7 +1216,7 @@ mod tests {
                 ]
             );
 
-            // 2. Empty projection: SELECT COUNT(*)
+            // 2a. SELECT COUNT(*) is answered from the scan's exact row statistics (no scan).
             let count_plan = ctx
                 .sql("SELECT COUNT(*) AS cnt FROM items")
                 .await
@@ -1224,7 +1224,23 @@ mod tests {
                 .create_physical_plan()
                 .await
                 .unwrap();
-            assert!(plan_contains(&count_plan, "ParallelIcebergScanExec"));
+            assert!(!plan_contains(&count_plan, "ParallelIcebergScanExec"));
+            // 2b. Empty projection through the scan: one constant per row.
+            let one_plan = ctx
+                .sql("SELECT 1 AS one FROM items")
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            assert!(
+                plan_contains(&one_plan, "projection=[]"),
+                "expected an empty-projection scan:\n{}",
+                displayable(one_plan.as_ref()).indent(true)
+            );
+            let one_batches = collect(one_plan, ctx.task_ctx()).await.unwrap();
+            let one_rows: usize = one_batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(one_rows, 20);
             let count_batches = collect(count_plan, ctx.task_ctx()).await.unwrap();
             let cnt = count_batches[0]
                 .column(0)
