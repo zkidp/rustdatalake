@@ -57,13 +57,93 @@ pub struct BankSettings {
     pub spill_memory_fraction: f64,
     /// Spill directory inside the DataFusion worker container.
     pub spill_dir: String,
+    /// `r/joins` session (T38). Required only when `r/joins` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joins: Option<BankJoinsSettings>,
+}
+
+/// Memory pool of the `r/joins` session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JoinsMemoryPool {
+    /// No memory pool: unbounded, limited only by the container's cgroup.
+    #[default]
+    None,
+    Fair,
+    Greedy,
+}
+
+/// `[bank.joins]`: DataFusion session options of the `r/joins` configuration. One setting for
+/// every query and every scale; queries are never tuned individually.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BankJoinsSettings {
+    #[serde(default)]
+    pub memory_pool: JoinsMemoryPool,
+    /// Pool size as a fraction of `[limits.stacks.r.datafusion].memory_mb`; required with a pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fraction: Option<f64>,
+    /// `datafusion.execution.target_partitions`; absent = DataFusion default (container CPUs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_partitions: Option<usize>,
+    /// `datafusion.optimizer.prefer_hash_join`; absent = DataFusion default (`true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_hash_join: Option<bool>,
+}
+
+impl BankJoinsSettings {
+    fn validate(&self) -> Result<(), BenchError> {
+        let fraction_ok = |f: f64| f > 0.0 && f <= 1.0;
+        match (self.memory_pool, self.memory_fraction) {
+            (JoinsMemoryPool::None, None) => {}
+            (JoinsMemoryPool::None, Some(_)) => {
+                return Err(BenchError::Config(
+                    "bank.joins.memory_fraction needs memory_pool = \"fair\" or \"greedy\"".into(),
+                ));
+            }
+            (_, Some(f)) if fraction_ok(f) => {}
+            (_, _) => {
+                return Err(BenchError::Config(
+                    "bank.joins.memory_fraction must be in (0, 1] when a memory pool is set".into(),
+                ));
+            }
+        }
+        if self.target_partitions == Some(0) {
+            return Err(BenchError::Config(
+                "bank.joins.target_partitions must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Human-readable summary for the manifest.
+    pub fn describe(&self) -> String {
+        let pool = match (self.memory_pool, self.memory_fraction) {
+            (JoinsMemoryPool::None, _) => "no memory pool".to_owned(),
+            (JoinsMemoryPool::Fair, f) => format!("FairSpillPool {}", f.unwrap_or(0.0)),
+            (JoinsMemoryPool::Greedy, f) => format!("GreedyMemoryPool {}", f.unwrap_or(0.0)),
+        };
+        let tp = self
+            .target_partitions
+            .map_or_else(|| "default".to_owned(), |n| n.to_string());
+        let join = match self.prefer_hash_join {
+            Some(false) => "sort-merge (prefer_hash_join=false)",
+            _ => "hash (prefer_hash_join=true)",
+        };
+        format!("{pool}; target_partitions={tp}; join={join}")
+    }
 }
 
 impl BankSettings {
     /// Memory-pool size in bytes for a DataFusion container limit in MiB.
     pub fn spill_pool_bytes(&self, datafusion_memory_mb: u64) -> u64 {
-        (datafusion_memory_mb as f64 * 1_048_576.0 * self.spill_memory_fraction) as u64
+        fraction_of_mb(datafusion_memory_mb, self.spill_memory_fraction)
     }
+}
+
+/// `fraction` x `memory_mb` MiB in bytes.
+pub fn fraction_of_mb(memory_mb: u64, fraction: f64) -> u64 {
+    (memory_mb as f64 * 1_048_576.0 * fraction) as u64
 }
 
 /// Benchmark execution profile (`bench/profiles/{local,cloud}.toml`).
@@ -197,6 +277,9 @@ impl BenchProfile {
                 "bank.spill_memory_fraction must be in (0, 1]".into(),
             ));
         }
+        if let Some(joins) = self.bank.as_ref().and_then(|b| b.joins.as_ref()) {
+            joins.validate()?;
+        }
         let expected_mem = self.limits.total_memory_mb();
         for stack in ["r", "m", "j"] {
             let services = self.limits.stacks.get(stack).ok_or_else(|| {
@@ -314,5 +397,71 @@ cpus = 4.0
 memory_mb = 16384
 "#;
         assert!(BenchProfile::parse(bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod joins_tests {
+    use super::*;
+
+    #[test]
+    fn bank_joins_section_parses_and_validates() -> Result<(), BenchError> {
+        let parse = |toml_text: &str| -> Result<BankSettings, BenchError> {
+            toml::from_str(toml_text).map_err(|e| BenchError::Config(e.to_string()))
+        };
+        let settings = parse(
+            "spill_memory_fraction = 0.6\nspill_dir = \"/tmp/rdl-spill\"\n\
+             [joins]\nmemory_pool = \"fair\"\nmemory_fraction = 0.75\n\
+             target_partitions = 4\nprefer_hash_join = false\n",
+        )?;
+        let joins = settings.joins.clone().expect("joins");
+        joins.validate()?;
+        assert_eq!(joins.memory_pool, JoinsMemoryPool::Fair);
+        assert_eq!(joins.target_partitions, Some(4));
+        assert_eq!(joins.prefer_hash_join, Some(false));
+        assert!(joins.describe().contains("FairSpillPool 0.75"));
+        assert_eq!(fraction_of_mb(8192, 0.75), 6_442_450_944);
+
+        // No pool: no fraction allowed; a pool needs a fraction in (0, 1].
+        let none = parse("spill_memory_fraction = 0.6\nspill_dir = \"/x\"\n[joins]\n")?;
+        none.joins.expect("joins").validate()?;
+        for bad in [
+            "[joins]\nmemory_fraction = 0.6\n",
+            "[joins]\nmemory_pool = \"greedy\"\n",
+            "[joins]\nmemory_pool = \"fair\"\nmemory_fraction = 1.5\n",
+            "[joins]\ntarget_partitions = 0\n",
+        ] {
+            let s = parse(&format!(
+                "spill_memory_fraction = 0.6\nspill_dir = \"/x\"\n{bad}"
+            ))?;
+            assert!(s.joins.expect("joins").validate().is_err(), "{bad}");
+        }
+        assert!(
+            parse("spill_memory_fraction = 0.6\nspill_dir = \"/x\"\n[joins]\nbogus = 1\n").is_err()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod repo_joins_tests {
+    use super::*;
+
+    #[test]
+    fn repo_profiles_define_the_r_joins_session() -> Result<(), BenchError> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["local", "cloud"] {
+            let profile = BenchProfile::load(&repo.join(format!("bench/profiles/{name}.toml")))?;
+            profile.validate()?;
+            let joins = profile
+                .bank
+                .and_then(|b| b.joins)
+                .ok_or_else(|| BenchError::Config(format!("{name}: no [bank.joins]")))?;
+            assert_eq!(joins.memory_pool, JoinsMemoryPool::Fair, "{name}");
+            assert_eq!(joins.memory_fraction, Some(0.6), "{name}");
+            assert_eq!(joins.target_partitions, Some(4), "{name}");
+            assert_eq!(joins.prefer_hash_join, Some(true), "{name}");
+        }
+        Ok(())
     }
 }

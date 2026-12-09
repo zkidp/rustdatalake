@@ -145,7 +145,7 @@ graph LR
 | T34 | 卡已写（[T34](tasks/T34-fraud-risingwave.md)），等 T33 | — | — |
 | T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
 | T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
-| T38 | 卡已写（[T38](tasks/T38-bank-sf10-joins.md)），待派发。先核实 `ParallelIcebergScanExec` 缺统计信息是否导致构建侧选错 | — | — |
+| T38 | 已合并：根因是 `ParallelIcebergScanExec` 不报统计信息，hash join 构建侧落在事实表；补上行数、字节数和列 min/max/null_count 后，SF10 三组 R/M 全部 84/84 MATCH、无 OOM、无落盘。SF10 热作业 R default 155.1 s（J tuned 的 0.32 倍，CPU 0.23 倍，峰值内存 0.28 倍），M 139.5 s；`r/joins`（Fair 0.6、4 分区）206.9 s，不建议设为 `rdl sql` 默认。DataFusion hash-join 落盘评论草稿撤下；`FairSpillPool` 用满时 RepartitionExec 死锁对应 datafusion#24883（56.0.0 修复），建议另开卡升级 DataFusion 56 | [#36](https://github.com/zkidp/rustdatalake/pull/36) `78ff036` | [T38](reports/T38.md) |
 | E（企业对标） | 设计已写（[ENTERPRISE.md](ENTERPRISE.md)，2026-12-10），待开发者确定云与区域、账号与预算、是否公开等 7 项；T39 不需要账号 | — | — |
 | T39 | 卡已写（[T39](tasks/T39-rest-catalog.md)），待派发。`local` 模式不变；新增 `rest` 模式（OAuth2/token/请求头），本地用 Polaris 测试；启用 ADLS、GCS；SigV4 只调研 | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |

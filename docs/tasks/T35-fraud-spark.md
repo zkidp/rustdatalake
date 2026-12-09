@@ -13,6 +13,18 @@
 
 开工前先读 `docs/FRAUD.md` 和 `bench/fraud/CONTRACT.md`。**契约是唯一依据**：分桶、去重和告警的结果必须与契约中的参考实现逐行一致。
 
+> **T33 合并后的契约要点（2026-12-10，协调者补充；与本卡其他文字冲突时以 `bench/fraud/CONTRACT.md` 为准）：**
+> - **Redis 格式已改：** 不是哈希 + TTL，而是每行一个**字符串键**、值为整行 JSON（`w1:{a}:{b}`、`w1d:{a}:{day}`、`w2:{a}:{h}`、`w2d:{a}:{day}`），整行 upsert。能设 TTL 的引擎用 `SET … EX`（4200 / 172800 / 90000 / 172800 秒）；RisingWave 用时间过滤产生撤回，由 sink 发 `DEL`。W2 也要写 Redis（`w2:`、`w2d:`），一致性检查会比较。
+> - **保留期：** 真正的要求是“至少保留最近 1 小时的桶”，检查器只比较这个范围。
+> - **主题都是 1 个分区**，offset 顺序就是全序；告警“首次成立”按 `transfer` 主题的 offset 顺序判定，不按事件时间。引擎不得自行创建主题或改分区数。契约 §6 给了 RisingWave / Spark / Flink 各自的可行实现。
+> - **告警消息**除 `trigger_event_time` 外还要带 `trigger_transfer_id`。
+> - **迟到：** 参考实现迟到数大于 0 时该档记为 `LATE`，不算通过；正常运行时为 0。
+> - **组挂接：** 新组按 `bench/fraud/groups/<组>/group.toml` 的约定接入（broker、特征存储、compose、服务、就绪检查、setup），参考 `ref` 和 `ref-kafka`；方案 B 直接复用公共 compose 里的 `kafka` 服务。
+> - **CPU 划分：** `rdl-dev2` 4 vCPU 时按物理核划分（被测栈 `0,2`、压测 `1,3`），被测栈只有 1 个物理核。开发和冒烟按 profile 走；正式结果在 T37 统一跑。
+> - **机器：** 开发和集成测试可在 `rdl-dev2` 或 `rdl-dev3` 上做（`rdl-dev3` 到 2026-12-20 为止，见 AGENTS.md）；本卡产出的时延数字只作冒烟，不作结论。
+> - **集成测试**加进 AGENTS.md 手动测试列表的同时，也要加进 `.github/workflows/ci.yml` 的 `--skip` 列表（两处保持一致）。
+
+
 Spark 版本沿用 `versions.lock` 中的 Spark 4.1.4 与 Iceberg 1.12.0。
 
 **Spark 实时模式（RTM）不纳入**：Spark 4.1 的 RTM 只支持无状态查询，本基准的特征是有状态聚合（见设计“对比组”）。开工时再核实一次 Spark 4.1.4 的文档；如果 RTM 已支持有状态聚合，停下汇报，由协调者决定是否加 `j/rtm` 组。
