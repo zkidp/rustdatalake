@@ -1,0 +1,42 @@
+# T34 RisingWave direct-query group with RisingWave default settings.
+name = "r-direct-default"
+description = "RisingWave v3.1.2 direct PG point lookups (default config, Redpanda, Lakekeeper + rdl-compactor)"
+workloads = ["w1", "w2"]
+broker = "redpanda"
+feature_store = "pg"
+store_url = "pg://root@127.0.0.1:4566/dev"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+[env]
+# Default barrier_interval_ms=1000, checkpoint_frequency=1 -> 1 checkpoint/s;
+# commit_checkpoint_interval=30 commits Iceberg snapshots every ~30 s.
+RW_ICEBERG_COMMIT_INTERVAL = "30"
+
+[[ready]]
+kind = "tcp"
+address = "127.0.0.1:4566"
+
+[[ready]]
+kind = "command"
+argv = [
+  "docker", "compose", "-p", "rdl-fraud", "-f", "compose.yaml",
+  "exec", "-T", "postgres", "sh", "-ec",
+  "test \"$(psql -h risingwave-frontend -p 4566 -U root -d dev -tAc \"SELECT count(*) FROM rw_catalog.rw_worker_nodes WHERE type = 'WORKER_TYPE_COMPUTE_NODE' AND state = 'RUNNING'\")\" -gt 0",
+]
+
+setup = [
+  [
+    "docker", "compose", "-p", "rdl-fraud", "-f", "compose.yaml",
+    "exec", "-T",
+    "-e", "RDL_FRAUD_BROKER",
+    "-e", "RDL_FRAUD_FAN_IN_MIN_SENDERS",
+    "-e", "RDL_FRAUD_FAN_OUT_MIN_RECEIVERS",
+    "-e", "RDL_FRAUD_STRUCTURING_MIN_CENTS",
+    "-e", "RDL_FRAUD_STRUCTURING_MAX_CENTS",
+    "-e", "RDL_FRAUD_STRUCTURING_MIN_COUNT",
+    "-e", "RW_ICEBERG_COMMIT_INTERVAL",
+    "postgres", "sh", "-ec",
+    "psql -v ON_ERROR_STOP=1 -h risingwave-frontend -p 4566 -U root -d dev -v broker=\"$RDL_FRAUD_BROKER\" -v fan_in=\"$RDL_FRAUD_FAN_IN_MIN_SENDERS\" -v fan_out=\"$RDL_FRAUD_FAN_OUT_MIN_RECEIVERS\" -v structuring_min=\"$RDL_FRAUD_STRUCTURING_MIN_CENTS\" -v structuring_max=\"$RDL_FRAUD_STRUCTURING_MAX_CENTS\" -v structuring_cnt=\"$RDL_FRAUD_STRUCTURING_MIN_COUNT\" -v iceberg_commit_interval=\"$RW_ICEBERG_COMMIT_INTERVAL\" -f /sql/01_sources.sql -f /sql/02_views.sql -f /sql/03_lakehouse_sinks.sql",
+  ],
+]
