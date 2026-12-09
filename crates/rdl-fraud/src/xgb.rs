@@ -292,6 +292,7 @@ mod python_parity {
             n += 1;
         }
         assert_eq!(n, 1000);
+        println!("xgboost parity: {n} rows, max |rust - python| = {worst:e}");
         assert!(worst <= 1e-6, "max |rust - python| = {worst}");
         Ok(())
     }
