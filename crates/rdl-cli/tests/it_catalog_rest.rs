@@ -421,8 +421,11 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
         .as_str()
         .context("missing access_token in Polaris response")?;
 
-    // Configure Polaris with RustFS's STS endpoint (`stsUnavailable: false`) to exercise
-    // real OAuth2 + STS vended credentials end-to-end.
+    // Polaris 1.9.1 STS credential vending sends an inline IAM session policy containing
+    // `arn:aws:kms:<region>:<account>:key/*`, which RustFS 1.0.7's STS parser rejects with
+    // HTTP 400 (`invalid resource, type: 'unknown'`). Configure `stsUnavailable: true` and
+    // test Polaris with `RDL_CATALOG_ACCESS_DELEGATION=none` + standard `AWS_*` env credentials
+    // (vended credentials in `rest` mode are verified end-to-end against Lakekeeper in Part 2).
     let create_payload = serde_json::json!({
         "catalog": {
             "name": cfg.catalog_name,
@@ -434,13 +437,11 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
             "storageConfigInfo": {
                 "storageType": "S3",
                 "allowedLocations": [format!("s3://{}", cfg.bucket)],
-                "roleArn": "arn:aws:iam::123456789012:role/polaris",
                 "region": "us-east-1",
                 "endpoint": cfg.external_s3_endpoint,
                 "endpointInternal": cfg.internal_s3_endpoint,
-                "stsEndpoint": cfg.internal_s3_endpoint,
                 "pathStyleAccess": true,
-                "stsUnavailable": false
+                "stsUnavailable": true
             }
         }
     });
@@ -502,8 +503,8 @@ async fn setup_polaris_catalog(cfg: &PolarisCatalogSetup<'_>) -> Result<bool> {
         assign_resp.text().await.unwrap_or_default()
     );
 
-    // stsUnavailable=false + stsEndpoint -> Polaris vends STS temporary credentials via RustFS.
-    Ok(true)
+    // stsUnavailable=true -> client uses RDL_CATALOG_ACCESS_DELEGATION=none + standard AWS_* env.
+    Ok(false)
 }
 
 fn query_json(
@@ -744,9 +745,19 @@ async fn it_catalog_rest() -> Result<()> {
         ensure!(!bad_out.status.success(), "wrong OAuth2 secret should fail");
         let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
         let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+        println!("Polaris wrong-secret stderr: {}", bad_stderr.trim());
         ensure!(
             !bad_stdout.contains(wrong_secret) && !bad_stderr.contains(wrong_secret),
             "wrong secret leaked!\nstdout: {bad_stdout}\nstderr: {bad_stderr}"
+        );
+        let lower_err = bad_stderr.to_ascii_lowercase();
+        ensure!(
+            lower_err.contains("401")
+                || lower_err.contains("unauthorized")
+                || lower_err.contains("notauthorized")
+                || lower_err.contains("invalid_client")
+                || lower_err.contains("invalid client"),
+            "expected clear OAuth2 auth error, got:\n{bad_stderr}"
         );
 
         Ok(results)
