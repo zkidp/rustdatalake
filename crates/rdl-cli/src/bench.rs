@@ -36,7 +36,7 @@ enum BenchCommand {
     #[command(name = "backfill-image-sizes")]
     BackfillImageSizes(BackfillImageSizesArgs),
     /// Real-time fraud / AML benchmark (T33; see docs/FRAUD.md and bench/fraud/CONTRACT.md).
-    Fraud(crate::fraud::FraudArgs),
+    Fraud(Box<crate::fraud::FraudArgs>),
     /// Re-derive Stack J spill bytes and join operators in bank_queries.csv from the saved Spark event logs.
     #[command(name = "bank-spark-attribution")]
     BankSparkAttribution(BackfillImageSizesArgs),
@@ -138,7 +138,7 @@ pub(crate) fn run(root: &Path, args: BenchArgs) -> Result<()> {
         BenchCommand::M(run_args) => run_bench(root, StackSelection::M, run_args),
         BenchCommand::All(run_args) => run_bench(root, StackSelection::All, run_args),
         BenchCommand::Report(report_args) => run_report(report_args),
-        BenchCommand::Fraud(fraud_args) => crate::fraud::run(root, fraud_args),
+        BenchCommand::Fraud(fraud_args) => crate::fraud::run(root, *fraud_args),
         BenchCommand::BankSparkAttribution(attr_args) => {
             let queries_dir = root.join("bench").join("queries").join("bank");
             let n =

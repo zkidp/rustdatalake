@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(rows.len(), 20);
         let r0 = &rows[0];
         assert_eq!(r0.event.from_bank, 10);
-        assert_eq!(r0.event.from_account, (10 << 36) | 0x8000_A000_1);
+        assert_eq!(r0.event.from_account, (10 << 36) | 0x0008_000A_0001);
         assert_eq!(r0.event.from_account, r0.event.to_account);
         assert_eq!(r0.event.amount_cents, 369_734);
         assert_eq!(r0.event.currency, "US Dollar");

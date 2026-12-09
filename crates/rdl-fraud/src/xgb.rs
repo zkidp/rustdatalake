@@ -260,3 +260,39 @@ mod tests {
         assert!(XgbModel::from_json(&cat).is_err());
     }
 }
+
+#[cfg(test)]
+mod python_parity {
+    use super::*;
+
+    /// Model trained by `bench/fraud/model/train.py` (pinned container) on synthetic features;
+    /// the CSV holds 1000 test rows with XGBoost's own predictions. Rust must agree to 1e-6.
+    #[test]
+    fn matches_python_predictions() -> Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xgb");
+        let model = XgbModel::load(&dir.join("model.json"))?;
+        assert_eq!(model.num_feature(), 20);
+        let mut r = csv::Reader::from_path(dir.join("test_predictions.csv"))
+            .map_err(|e| FraudError::Data(e.to_string()))?;
+        let mut n = 0;
+        let mut worst = 0f64;
+        for rec in r.records() {
+            let rec = rec.map_err(|e| FraudError::Data(e.to_string()))?;
+            let vals: Vec<f64> = rec
+                .iter()
+                .map(|s| {
+                    s.parse::<f64>()
+                        .map_err(|_| FraudError::Data(format!("bad number {s:?}")))
+                })
+                .collect::<Result<_>>()?;
+            let x: Vec<f32> = vals[..20].iter().map(|v| *v as f32).collect();
+            let expected = vals[21];
+            let got = f64::from(model.predict(&x));
+            worst = worst.max((got - expected).abs());
+            n += 1;
+        }
+        assert_eq!(n, 1000);
+        assert!(worst <= 1e-6, "max |rust - python| = {worst}");
+        Ok(())
+    }
+}
