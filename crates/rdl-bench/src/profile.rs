@@ -442,3 +442,26 @@ mod joins_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod repo_joins_tests {
+    use super::*;
+
+    #[test]
+    fn repo_profiles_define_the_r_joins_session() -> Result<(), BenchError> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["local", "cloud"] {
+            let profile = BenchProfile::load(&repo.join(format!("bench/profiles/{name}.toml")))?;
+            profile.validate()?;
+            let joins = profile
+                .bank
+                .and_then(|b| b.joins)
+                .ok_or_else(|| BenchError::Config(format!("{name}: no [bank.joins]")))?;
+            assert_eq!(joins.memory_pool, JoinsMemoryPool::Fair, "{name}");
+            assert_eq!(joins.memory_fraction, Some(0.6), "{name}");
+            assert_eq!(joins.target_partitions, Some(4), "{name}");
+            assert_eq!(joins.prefer_hash_join, Some(true), "{name}");
+        }
+        Ok(())
+    }
+}
