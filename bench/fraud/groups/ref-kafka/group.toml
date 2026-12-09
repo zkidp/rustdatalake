@@ -1,0 +1,8 @@
+# Same as `ref`, but the message queue is Apache Kafka (KRaft). It checks the harness side of
+# comparison B (`*-tuned-kafka` groups): topic creation, produce and fetch against Kafka.
+name = "ref-kafka"
+description = "Reference implementation as the engine (Redis store, Apache Kafka)"
+workloads = ["w1", "w2"]
+broker = "kafka"
+feature_store = "redis"
+builtin_engine = "ref"

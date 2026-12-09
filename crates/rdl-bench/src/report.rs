@@ -408,6 +408,9 @@ pub fn load_run(dir: &Path) -> Result<LoadedRun, BenchError> {
 
 /// Generate all SVG charts and the Markdown report (`README.md`) into `options.output_dir`.
 pub fn generate_report(options: &ReportOptions) -> Result<GeneratedReport, BenchError> {
+    if crate::fraud_report::is_fraud_results(&options.results_dir) {
+        return crate::fraud_report::generate_fraud_report(options);
+    }
     let primary = load_run(&options.results_dir)?;
     let rerun = match &options.compare_dir {
         Some(path) => Some(load_run(path)?),

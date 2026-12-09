@@ -1,0 +1,75 @@
+# Fraud benchmark profile for rdl-dev2 (GCP n2-standard-4: 4 vCPU = 2 cores × 2 threads).
+# The stack under test (engine, broker, Redis; or the built-in ref engine) and the load side
+# (generator + decision service) run on disjoint physical cores. On rdl-dev2 `lscpu -e` shows
+# vCPU 0/2 on core 0 and vCPU 1/3 on core 1 (hyper-thread siblings), so the split is by core.
+# For an 8-vCPU upgrade re-check `lscpu -e` (n2 usually pairs i and i+4) before formal runs.
+name = "rdl-dev2"
+description = "rdl-dev2, 4 vCPU today; vcpu8 layout reserved for a temporary 8 vCPU upgrade"
+default_layout = "vcpu4"
+
+[layouts.vcpu4]
+stack = "0,2"
+load = "1,3"
+
+[layouts.vcpu8]
+stack = "0,1,4,5"
+load = "2,3,6,7"
+
+# Exported to compose as RDL_FRAUD_MEM_<KEY>. Engine groups (T34–T36) split `engine` among
+# their own containers and document the split in their group.toml / compose.yaml.
+[memory]
+broker = "1536m"
+redpanda_seastar = "1G"
+kafka_heap = "-Xms1g -Xmx1g"
+redis = "1g"
+engine = "4g"
+
+[run]
+rates = [500, 1000, 2000, 5000, 10000]
+warmup_secs = 300
+measure_secs = 600
+settle_timeout_secs = 300
+settle_stable_polls = 3
+alert_drain_secs = 30
+offline_decisions = 10000
+request_timeout_ms = 10000
+serve_port = 18080
+store_pool = 4
+
+[probe]
+accounts = 1000
+interval_ms = 1000
+poll_ms = 5
+timeout_ms = 30000
+
+# W1 rules (CONTRACT.md §8). Only the decision service uses these.
+[w1]
+velocity_1m_min = 5
+big_amount_multiple = 10
+card_testing_min_small = 3
+geo_jump_window_ms = 1800000
+score_review_threshold = 0.8
+
+# W2 alert thresholds (CONTRACT.md §6). Engines receive them as RDL_FRAUD_* environment
+# variables; tests and formal runs use the same values.
+[w2]
+fan_in_min_senders = 10
+fan_out_min_receivers = 10
+structuring_min_cents = 900000
+structuring_max_cents = 1000000
+structuring_min_count = 3
+
+[synthetic]
+seed = 20261209
+accounts = 1000000
+merchants = 50000
+cities = 2000
+banks = 200
+account_zipf_s = 1.0
+account_group_size = 1000
+merchant_zipf_s = 0.9
+scenario_every = 2000
+account_id_base = 1000000
+history_events = 3000000
+# 3 000 000 events over 30 days (the long-term profile window).
+history_rate = 1.1574074074074074

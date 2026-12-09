@@ -1,0 +1,25 @@
+{
+  "params": {
+    "objective": "binary:logistic",
+    "max_depth": 4,
+    "eta": 0.1,
+    "tree_method": "hist",
+    "seed": 42,
+    "nthread": 1,
+    "eval_metric": "logloss"
+  },
+  "num_boost_round": 30,
+  "versions": {
+    "xgboost": "3.4.1",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1"
+  },
+  "n_train": 200000,
+  "n_train_pos": 265,
+  "n_test": 20000,
+  "n_test_pos": 31,
+  "test_auc": 0.9673340320587158,
+  "test_logloss": 0.004778273589892787,
+  "test_precision_at_0_5": 0.8636363636363636,
+  "test_recall_at_0_5": 0.6129032258064516
+}

@@ -8,6 +8,7 @@ members = [
     "crates/rdl-loader",
     "crates/rdl-bench",
     "crates/rdl-migrate",
+    "crates/rdl-fraud",
 ]
 
 [workspace.package]

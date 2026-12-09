@@ -64,6 +64,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - 完整版 `it_e2e`（默认 `rdl up --stream risingwave --compaction --seed tpch-sf1`，验证 G2 ≤ 5 分钟与 compaction 守护进程；CI 中通过 `RDL_IT_E2E_SEED=tpch-sf0.1` 与 `RDL_IT_E2E_COMPACTION=false` 运行快速冒烟）。
   - `it_migrate`（T27 迁移端到端测试：同时运行 J 栈和 R 栈，依赖 J 栈的 HMS/Spark 镜像，约 10–20 分钟，CI 跳过；须在仓库根目录的检出中运行，锁内最后清理 `docker compose -f bench/stacks/j/compose.yaml --profile seed down -v --remove-orphans` 和 `rdl down --volumes --yes`）。
   - `it_migrate_validate`（T28 迁移校验端到端测试：J 栈灌 TPC-H SF0.1 加 `s3a://` 表和 MoR 表，R 栈 `migrate plan/run/validate/status`，含 22 条 TPC-H 查询两侧比对和故障注入，依赖 J 栈的 HMS/Spark 镜像，CI 跳过；运行位置和锁内清理同 `it_migrate`）。
+  - `it_fraud_ref`（T33 实时反欺诈基准公共部分端到端测试：`ref` 组、synthetic 数据源，W1 500 TPS × 60 秒、W2 1000 事件/秒 × 60 秒，约 5 分钟；只在 `rdl-dev2` 上运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml --profile redpanda --profile redis down -v --remove-orphans`）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 

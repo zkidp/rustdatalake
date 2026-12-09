@@ -1,0 +1,21 @@
+,trans_date_trans_time,cc_num,merchant,category,amt,first,last,gender,street,city,state,zip,lat,long,city_pop,job,dob,trans_num,unix_time,merch_lat,merch_long,is_fraud
+0,2019-01-01 00:00:18,4000000000000001,fraud_Test Merchant A,grocery_pos,12.34,Alex,Sample,F,1 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1980-01-01,t0001,1325376018,40.5,-74.2,0
+1,2019-01-01 00:01:05,4000000000000002,"fraud_Example, Shop and Co",shopping_net,250.00,Bo,Placeholder,M,2 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1981-02-02,t0002,1325376065,41.1,-73.6,0
+2,2019-01-01 00:02:10,4000000000000001,fraud_Test Merchant B,gas_transport,45.5,Alex,Sample,F,1 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1980-01-01,t0003,1325376130,40.9,-74.8,0
+3,2019-01-01 00:03:00,4000000000000003,fraud_Test Merchant C,misc_net,0.99,Cy,Dummy,F,3 Example St,Mocktown,CA,90001,34.0,-118.2,5000,Analyst,1975-03-03,t0004,1325376180,34.2,-118.9,1
+4,2019-01-01 00:03:30,4000000000000003,fraud_Test Merchant C,misc_net,1.00,Cy,Dummy,F,3 Example St,Mocktown,CA,90001,34.0,-118.2,5000,Analyst,1975-03-03,t0005,1325376210,34.2,-118.9,1
+5,2019-01-01 00:02:59,4000000000000004,fraud_Test Merchant D,food_dining,8.75,Di,Fixture,M,4 Example St,Fakeburg,TX,73301,30.3,-97.7,2000,Clerk,1990-04-04,t0006,1325376179,30.1,-97.2,0
+6,2019-01-01 00:04:00,4000000000000003,fraud_Test Merchant E,shopping_net,980.10,Cy,Dummy,F,3 Example St,Mocktown,CA,90001,34.0,-118.2,5000,Analyst,1975-03-03,t0007,1325376240,35.0,-119.0,1
+7,2019-01-01 00:05:12,4000000000000005,fraud_Test Merchant F,health_fitness,60.00,Ed,Mock,M,5 Example St,Stubcity,WA,98101,47.6,-122.3,3000,Driver,1985-05-05,t0008,1325376312,47.2,-122.9,0
+8,2019-01-01 00:06:40,4000000000000001,fraud_Test Merchant A,grocery_pos,30.01,Alex,Sample,F,1 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1980-01-01,t0009,1325376400,40.5,-74.2,0
+9,2019-01-01 00:07:00,4000000000000006,fraud_Test Merchant G,travel,1500.00,Fay,Example,F,6 Example St,Nulltown,FL,33101,25.8,-80.2,9000,Pilot,1970-06-06,t0010,1325376420,26.4,-80.9,0
+10,2019-01-01 00:07:30,4000000000000002,fraud_Test Merchant H,kids_pets,22.22,Bo,Placeholder,M,2 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1981-02-02,t0011,1325376450,40.3,-73.1,0
+11,2019-01-01 00:08:00,4000000000000007,fraud_Test Merchant I,home,99.99,Gus,Sample,M,7 Example St,Voidville,IL,60601,41.9,-87.6,4000,Chef,1995-07-07,t0012,1325376480,41.5,-88.0,0
+12,2019-01-01 00:08:45,4000000000000005,fraud_Test Merchant J,personal_care,5,Ed,Mock,M,5 Example St,Stubcity,WA,98101,47.6,-122.3,3000,Driver,1985-05-05,t0013,1325376525,47.9,-122.1,0
+13,2019-01-01 00:09:10,4000000000000008,fraud_Test Merchant K,entertainment,75.25,Hal,Fixture,M,8 Example St,Emptyton,OH,43004,40.0,-83.0,1500,Nurse,1988-08-08,t0014,1325376550,39.6,-82.4,0
+14,2019-01-01 00:10:00,4000000000000004,fraud_Test Merchant L,grocery_net,41.00,Di,Fixture,M,4 Example St,Fakeburg,TX,73301,30.3,-97.7,2000,Clerk,1990-04-04,t0015,1325376600,30.8,-97.1,0
+15,2019-01-01 00:11:11,4000000000000009,fraud_Test Merchant M,misc_pos,13.13,Ivy,Mock,F,9 Example St,Placeholderville,GA,30301,33.7,-84.4,6000,Teacher,1992-09-09,t0016,1325376671,33.1,-84.9,0
+16,2019-01-01 00:12:00,4000000000000006,fraud_Test Merchant N,shopping_pos,310.40,Fay,Example,F,6 Example St,Nulltown,FL,33101,25.8,-80.2,9000,Pilot,1970-06-06,t0017,1325376720,25.2,-80.5,0
+17,2019-01-01 00:12:30,4000000000000010,fraud_Test Merchant O,food_dining,19.95,Jo,Dummy,M,10 Example St,Testville,NY,10001,40.7,-74.0,1000,Tester,1999-10-10,t0018,1325376750,40.1,-74.6,0
+18,2019-01-01 00:13:00,4000000000000007,fraud_Test Merchant P,gas_transport,52.10,Gus,Sample,M,7 Example St,Voidville,IL,60601,41.9,-87.6,4000,Chef,1995-07-07,t0019,1325376780,42.3,-87.9,0
+19,2019-01-01 00:14:00,4000000000000008,fraud_Test Merchant Q,travel,640.00,Hal,Fixture,M,8 Example St,Emptyton,OH,43004,40.0,-83.0,1500,Nurse,1988-08-08,t0020,1325376840,40.4,-83.7,0
