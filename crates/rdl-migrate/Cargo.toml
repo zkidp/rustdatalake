@@ -10,6 +10,8 @@ aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["defau
 bytes = "1"
 # T28 validation: the same DataFusion as `rdl sql`, on both sides (docs/MIGRATION.md D5).
 datafusion = "=54.2.0"
+# Gzip-compressed metadata.json (`*.gz.metadata.json`, as `rdl seed` writes); already in the tree via iceberg.
+flate2 = "1.1"
 futures = "0.3"
 # Pure-Rust Hive Metastore client (docs/research.md M12); Kerberos companion crate deliberately not used (D10).
 hive_metastore = "0.4.0"

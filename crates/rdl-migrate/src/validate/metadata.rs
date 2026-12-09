@@ -123,7 +123,8 @@ async fn read(store: &dyn SourceStore, path: &str, what: &str) -> Result<bytes::
 /// Read and parse a metadata.json through `store`.
 pub async fn read_metadata(store: &dyn SourceStore, path: &str) -> Result<TableMetadata, String> {
     let bytes = read(store, path, "metadata").await?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("cannot parse metadata {path}: {error}"))
+    crate::inventory::metadata_from_bytes(&bytes)
+        .map_err(|error| format!("cannot parse metadata {path}: {error}"))
 }
 
 /// Every live (ADDED or EXISTING) data and delete file of the current snapshot,

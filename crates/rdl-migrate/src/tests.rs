@@ -456,7 +456,7 @@ impl TargetCatalog for FakeCatalog {
                 operation: "register table",
                 message: "metadata file not found in warehouse storage".into(),
             })?;
-        let metadata: TableMetadata = serde_json::from_slice(&body).unwrap();
+        let metadata: TableMetadata = crate::inventory::metadata_from_bytes(&body).unwrap();
         let id = (
             warehouse_id.to_owned(),
             namespace.to_owned(),
@@ -496,7 +496,10 @@ impl TargetCatalog for FakeCatalog {
             Some(location) => self
                 .target
                 .object(location)
-                .map(|body| serde_json::from_slice(&body).unwrap())
+                .map(|body| {
+                    serde_json::to_value(crate::inventory::metadata_from_bytes(&body).unwrap())
+                        .unwrap()
+                })
                 .unwrap_or(serde_json::Value::Null),
             None => serde_json::Value::Null,
         };
@@ -1562,4 +1565,32 @@ async fn status_is_read_only_and_lists_unfinished_uploads() {
     let source = report.tables[0].source.as_ref().unwrap();
     assert_eq!(source.advanced, Some(true));
     assert_eq!(source.metadata_location.as_deref(), Some(META_1));
+}
+
+// --- T28: gzip-compressed metadata (T27 defect found by it_migrate_validate) ---
+
+const GZ_META: &str = "s3://lake/w/demo.db/g/metadata/00001-x.gz.metadata.json";
+
+fn gzip(text: &str) -> Bytes {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(text.as_bytes()).unwrap();
+    Bytes::from(encoder.finish().unwrap())
+}
+
+#[tokio::test]
+async fn gzip_compressed_metadata_is_planned_and_migrated() {
+    let world = World::new(vec![iceberg("demo", "g", GZ_META)]);
+    let body = gzip(&metadata_json(UUID, "s3://lake/w/demo.db/g", &[], &[], &[]));
+    assert_eq!(&body[..2], &[0x1F, 0x8B]);
+    world.source.put(GZ_META, body.clone());
+    let plan = world.plan().await;
+    let t = table(&plan, "demo.g");
+    assert_eq!(t.status, TableStatus::Ready, "{t:?}");
+    assert_eq!(t.table_uuid.as_deref(), Some(UUID));
+    let report = world.run(&plan).await.unwrap();
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    // Copied byte-for-byte: the compressed file is registered as is.
+    assert_eq!(world.target.object(GZ_META), Some(body));
+    assert!(crate::inventory::metadata_from_bytes(b"\x1f\x8bnot gzip").is_err());
 }

@@ -80,8 +80,22 @@ pub async fn read_metadata(
     path: &str,
 ) -> Result<TableMetadata, InventoryError> {
     let bytes = read(store, path, "metadata").await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| InventoryError::Unreadable(format!("metadata.json: {error}")))
+    metadata_from_bytes(&bytes).map_err(InventoryError::Unreadable)
+}
+
+/// Parse a metadata.json, gzip-compressed or not. Writers that set
+/// `write.metadata.compression-codec=gzip` (iceberg-rust, and so `rdl seed`) produce
+/// `*.gz.metadata.json`; like iceberg-rust's `TableMetadata::read_from`, the gzip
+/// magic number decides, not the file name.
+pub fn metadata_from_bytes(bytes: &[u8]) -> Result<TableMetadata, String> {
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        let mut json = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytes), &mut json)
+            .map_err(|error| format!("metadata.json: gzip: {error}"))?;
+        serde_json::from_slice(&json).map_err(|error| format!("metadata.json: {error}"))
+    } else {
+        serde_json::from_slice(bytes).map_err(|error| format!("metadata.json: {error}"))
+    }
 }
 
 async fn read(

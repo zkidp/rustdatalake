@@ -4559,6 +4559,7 @@ dependencies = [
  "aws-sdk-s3",
  "bytes",
  "datafusion",
+ "flate2",
  "futures",
  "hive_metastore",
  "iceberg",
