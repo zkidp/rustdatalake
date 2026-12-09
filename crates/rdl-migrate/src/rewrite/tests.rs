@@ -857,6 +857,11 @@ async fn manifest_list_keeps_sequences_and_takes_actual_lengths() {
 /// A manifest like Iceberg Java writes: the same records and header, but no
 /// `schema-id` key (test-only re-encoding; the rewriter never encodes Avro itself).
 fn without_schema_id_key(manifest: &[u8]) -> Vec<u8> {
+    with_schema_id_key(manifest, None)
+}
+
+/// Re-encode a manifest with the `schema-id` header key removed (`None`) or replaced.
+fn with_schema_id_key(manifest: &[u8], schema_id: Option<&str>) -> Vec<u8> {
     let reader = apache_avro::Reader::new(manifest).unwrap();
     let schema = reader.writer_schema().clone();
     let metadata = reader.user_metadata().clone();
@@ -866,6 +871,11 @@ fn without_schema_id_key(manifest: &[u8]) -> Vec<u8> {
         if key != "schema-id" {
             writer.add_user_metadata(key, value).unwrap();
         }
+    }
+    if let Some(id) = schema_id {
+        writer
+            .add_user_metadata("schema-id".to_owned(), id.as_bytes())
+            .unwrap();
     }
     for record in records {
         writer.append(record).unwrap();
@@ -918,9 +928,28 @@ async fn manifest_without_schema_id_key_is_checked_against_its_embedded_schema()
     );
     check_manifest(&source, &rewritten, &entry, &mapping(), &sizes).unwrap();
 
-    // With the key present, it must match exactly.
+    // With the key present (as iceberg-rust writes it), it must match exactly.
     let other = rewrite_manifest(&written, &entry, &target, &mapping(), &sizes)
         .await
         .unwrap();
     check_manifest(&written, &other, &entry, &mapping(), &sizes).unwrap();
+
+    // A key that disagrees with the embedded schema still wins: the source says 5,
+    // the rewritten manifest says 1, so the check fails.
+    let conflicting = with_schema_id_key(&written, Some("5"));
+    assert_eq!(
+        Manifest::parse_avro(&conflicting)
+            .unwrap()
+            .metadata()
+            .schema_id(),
+        5
+    );
+    let rewritten = rewrite_manifest(&conflicting, &entry, &target, &mapping(), &sizes)
+        .await
+        .unwrap();
+    let error = check_manifest(&conflicting, &rewritten, &entry, &mapping(), &sizes).unwrap_err();
+    assert!(
+        matches!(&error, RewriteError::Check(message) if message.contains("schema id 5 != 1")),
+        "{error:?}"
+    );
 }

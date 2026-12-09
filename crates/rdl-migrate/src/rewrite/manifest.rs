@@ -237,6 +237,12 @@ pub async fn rewrite_manifest(
 }
 
 /// The raw `schema-id` header key of a manifest, if present.
+///
+/// Workaround for iceberg-rust 0.11 defaulting a missing key to 0
+/// (<https://github.com/apache/iceberg-rust/issues/3636>, fixed by
+/// <https://github.com/apache/iceberg-rust/pull/3635>, not in 0.11.0). Once rdl uses an
+/// iceberg-rust release that contains #3635, delete this function (and the direct
+/// `apache-avro` dependency) and compare `ManifestMetadata::schema_id()` directly.
 fn header_schema_id(manifest: &[u8]) -> Result<Option<i32>, RewriteError> {
     let reader = apache_avro::Reader::new(manifest)
         .map_err(|error| RewriteError::Invalid(format!("manifest header: {error}")))?;
