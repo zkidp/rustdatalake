@@ -20,8 +20,8 @@
 > - **告警消息**除 `trigger_event_time` 外还要带 `trigger_transfer_id`。
 > - **迟到：** 参考实现迟到数大于 0 时该档记为 `LATE`，不算通过；正常运行时为 0。
 > - **组挂接：** 新组按 `bench/fraud/groups/<组>/group.toml` 的约定接入（broker、特征存储、compose、服务、就绪检查、setup），参考 `ref` 和 `ref-kafka`；方案 B 直接复用公共 compose 里的 `kafka` 服务。
-> - **CPU 划分：** `rdl-dev2` 4 vCPU 时按物理核划分（被测栈 `0,2`、压测 `1,3`），被测栈只有 1 个物理核。开发和冒烟按 profile 走；正式结果在 T37 统一跑。
-> - **机器：** 开发和集成测试可在 `rdl-dev2` 或 `rdl-dev3` 上做（`rdl-dev3` 到 2026-12-20 为止，见 AGENTS.md）；本卡产出的时延数字只作冒烟，不作结论。
+> - **机器：** 开发在 `rdl-dev2`（开发机，4 vCPU：被测栈 `0,2`、压测 `1,3`）；需要 8 vCPU 的集成测试可在测试机 `rdl-dev3` 上做（被测栈 `0,1,4,5`、压测 `2,3,6,7`，到 2026-12-20 为止）。正式结果在 T37 统一在 `rdl-dev3` 上跑，本卡产出的时延数字只作冒烟，不作结论。
+> - **为 T37 做准备：** 新增 `bench/fraud/profiles/rdl-dev3.toml`（以 `rdl-dev2.toml` 预留的 8 vCPU 划分为准）由第一个用到它的引擎卡加上，其他卡复用。
 > - **集成测试**加进 AGENTS.md 手动测试列表的同时，也要加进 `.github/workflows/ci.yml` 的 `--skip` 列表（两处保持一致）。
 
 

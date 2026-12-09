@@ -67,28 +67,30 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
-### 测试机 `rdl-dev2`
+### 开发机 `rdl-dev2`
 
 - 第二台 Linux 测试机（2026-12-09 加入），用 SSH 别名 `ssh rdl-dev2` 访问，别名和密钥在开发者本机的 `~/.ssh/config` 里。
 - 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。主项目 `cargo build --release -p rdl-cli` 冷编译约 23.5 分钟（2026-12-09 实测）。
 - 用途：
-  - T33–T37（实时反欺诈基准）的开发、冒烟和**正式结果**都在这台机器上跑；
+  - **开发机**（开发者 2026-12-10 确定）：开发、编译、单元测试、集成测试和冒烟都可以在这里做；
+  - **不跑正式结果**：正式结果在测试机 `rdl-dev3` 上跑（见下节），本机不升级规格；
   - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
 - 规则与 `rdl-dev` 相同：工作目录 `~/work/rustdatalake-Txx`，所有 Docker 操作在本机的 `flock /tmp/rdl-docker.lock` 内进行（两台机器的锁互相独立），锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；剩余空间不足 25 GB 时停下上报。
 - **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
 
-### 临时开发机 `rdl-dev3`
+### 测试机 `rdl-dev3`
 
 - 第三台 Linux 机器（2026-12-10 加入），**临时使用，到 2026-12-20 为止**，之后会删除。用 SSH 别名 `ssh rdl-dev3` 访问。
-- 规格：8 vCPU、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
+- 规格：8 vCPU（AMD EPYC 7B13，4 个物理核 × 2 线程，`lscpu -e` 显示 vCPU `i` 与 `i+4` 是同一物理核）、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
 - 用途：
-  - 只做开发、编译和集成测试，用来分担 `rdl-dev`、`rdl-dev2` 的排队；
-  - **不跑任何正式基准结果**：规格与 `rdl-dev`、`rdl-dev2` 不同，结果不可比；
+  - **测试机**（开发者 2026-12-10 确定）：T37（实时反欺诈）的**正式结果**、流批一体试跑等需要 8 vCPU 的测试在这里跑；开发和编译尽量放在 `rdl-dev2`，需要时也可在这里做集成测试；
+  - CPU 划分按物理核：被测栈 `0,1,4,5`（2 个物理核），发生器、判定服务等压测侧 `2,3,6,7`（2 个物理核）。T33 profile 预留的 8 vCPU 划分正好是这个；
+  - 这里的结果只与同一台机器上的结果比较，不与 `rdl-dev`（T29、T38）或 `rdl-dev2` 上的数字直接比较；
   - 派到这台机器的任务，卡里写 `rdl-dev` 或 `rdl-dev2` 的地方按 `rdl-dev3` 执行，报告里写明。
 - 规则与 `rdl-dev2` 相同：工作目录 `~/work/rustdatalake-Txx`；所有 Docker 操作在本机 `flock /tmp/rdl-docker.lock` 内进行，锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；同时开工的代理不超过 2 个。
-- 机器到期会被删除，上面不保留任何东西。需要留存的结果在 PR 合并前拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。
+- 机器到期会被删除，上面不保留任何东西。正式结果的原始目录（含 manifest、HdrHistogram 日志、resources.csv）在 PR 合并前必须完整拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`，报告里写明归档路径。机器删除后无法在同一规格上补跑，正式运行要一次跑全。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev3`。
 
 ## 上游问题：一律起草 issue

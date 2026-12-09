@@ -42,7 +42,7 @@
 |  | T34 RisingWave 实现 | T33 | 代理 | `r/direct-default`、`r/direct-tuned`、`r/redis` |
 |  | T35 Spark 基线 | T33 | 代理 | `j/default`、`j/tuned`、`j/tuned-kafka` |
 |  | T36 Flink 基线 | T33 | 代理 | `f/default`、`f/tuned`、`f/tuned-kafka` |
-|  | T37 正式运行与报告 | T34、T35、T36 | 代理在 `rdl-dev2` 上运行 | 卡待写 |
+|  | T37 正式运行与报告 | T34、T35、T36 | 代理在测试机 `rdl-dev3` 上运行（8 vCPU；2026-12-20 前完成并归档） | 卡待写 |
 |  | T38 银行批量 SF10 关联修复 | T29 | 代理在 `rdl-dev` 上运行 | 扫描算子统计信息、`r/joins` 组、`bank_jobs.csv` 修复；SF10 下 R 跑完 12/12 并与 J 对比 |
 | **M10 企业平台对标** | E 企业平台对标设计 | 无 | 协调者写设计 | [`docs/ENTERPRISE.md`](ENTERPRISE.md)：与 Databricks、Snowflake、AWS、Fabric 的 Iceberg 互通（E1）和托管服务成本对比（E2）；拆为 T39–T42 |
 |  | T39 通用 Iceberg REST catalog 连接 | 无 | 代理 | OAuth2/token/请求头、凭据下发不改写地址、ADLS 与 GCS、SigV4 查重与方案 |
