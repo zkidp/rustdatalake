@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use rdl_common::Config;
+use rdl_common::{Config, redact_secrets};
 use rdl_loader::{
     Action, BankParams, BankScale, Compression, DEFAULT_BANK_SEED, Scale, WriteOptions,
 };
@@ -132,6 +132,7 @@ pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
         },
         replace: args.replace,
     };
+    let secrets = config.secret_values();
     rdl_loader::write_tpch_with_progress(&config, scale, namespace, options, |table| {
         let action = match table.action {
             Action::Created => "Created",
@@ -145,7 +146,8 @@ pub(crate) async fn run(root: &Path, args: SeedArgs) -> Result<()> {
             table.elapsed.as_secs_f64()
         );
     })
-    .await?;
+    .await
+    .map_err(|error| anyhow::anyhow!("{}", redact_secrets(&error.to_string(), &secrets)))?;
     Ok(())
 }
 
@@ -168,6 +170,7 @@ async fn run_bank(root: &Path, args: &SeedArgs, scale: BankScale) -> Result<()> 
     let params = BankParams::for_scale(scale, DEFAULT_BANK_SEED);
     let mut total_rows = 0u64;
     let mut total_bytes = 0u64;
+    let secrets = config.secret_values();
     rdl_loader::write_bank_with_progress(
         &config,
         &params,
@@ -188,7 +191,8 @@ async fn run_bank(root: &Path, args: &SeedArgs, scale: BankScale) -> Result<()> 
             );
         },
     )
-    .await?;
+    .await
+    .map_err(|error| anyhow::anyhow!("{}", redact_secrets(&error.to_string(), &secrets)))?;
     println!(
         "bank-sf{scale} (seed {}): {total_rows} rows, {total_bytes} Parquet bytes written",
         params.seed

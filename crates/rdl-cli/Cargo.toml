@@ -8,7 +8,9 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dirs = "7.0.0"
+iceberg = "=0.11.0"
 rdl-bench = { path = "../rdl-bench" }
+rdl-catalog = { path = "../rdl-catalog" }
 rdl-common = { path = "../rdl-common" }
 rdl-init = { path = "../rdl-init" }
 rdl-loader = { path = "../rdl-loader" }

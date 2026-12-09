@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rdl_common::Config;
+use rdl_common::{CatalogKind, Config};
 use rdl_init::{InitError, S3HealthPath, StepOutcome};
 
 mod bench;
@@ -95,6 +95,17 @@ async fn run_init_with_health(
     timeout_secs: u64,
     s3_health_path: Option<String>,
 ) -> ExitCode {
+    match rdl_common::detect_catalog_kind(root) {
+        Ok(CatalogKind::Rest) => {
+            eprintln!("error: 该命令只用于本地栈（当前 RDL_CATALOG_KIND=rest）");
+            return ExitCode::from(2);
+        }
+        Ok(CatalogKind::Local) => {}
+        Err(error) => {
+            eprintln!("✗ 读取配置：{error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let mut config = match Config::from_project(root) {
         Ok(config) => config,
         Err(error) => {
@@ -199,11 +210,44 @@ fn main() -> ExitCode {
             }
         };
     }
-    let root = match lifecycle::project_root(cli.project_dir) {
+    let rest_compatible = matches!(
+        &cli.command,
+        Command::Sql(_) | Command::Seed(_) | Command::Status
+    );
+    let local_only = matches!(
+        &cli.command,
+        Command::Up { .. } | Command::Down { .. } | Command::Init { .. } | Command::Compact { .. }
+    );
+    let root = match lifecycle::project_root(cli.project_dir.clone()) {
         Ok(root) => root,
         Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::from(2);
+            if local_only
+                && matches!(
+                    rdl_common::detect_catalog_kind_from_env(),
+                    Ok(CatalogKind::Rest)
+                )
+            {
+                eprintln!("error: 该命令只用于本地栈（当前 RDL_CATALOG_KIND=rest）");
+                return ExitCode::from(2);
+            }
+            if cli.project_dir.is_none()
+                && rest_compatible
+                && matches!(
+                    rdl_common::detect_catalog_kind_from_env(),
+                    Ok(CatalogKind::Rest)
+                )
+            {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd,
+                    Err(io_err) => {
+                        eprintln!("error: {io_err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                eprintln!("error: {error}");
+                return ExitCode::from(2);
+            }
         }
     };
     match cli.command {
