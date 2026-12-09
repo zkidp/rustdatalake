@@ -412,3 +412,26 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod json_round_trip {
+    use super::*;
+
+    /// The offline decision check compares scores bit for bit after a JSON round trip, so
+    /// serde_json must parse floats exactly (`float_roundtrip` feature).
+    #[test]
+    fn scores_survive_json_round_trip() -> Result<()> {
+        for s in [
+            0.9999999993526307_f64,
+            0.009192676795596435,
+            0.24172286109788094,
+            1e-300,
+            0.1 + 0.2,
+        ] {
+            let text = serde_json::to_string(&s)?;
+            let back: f64 = serde_json::from_str(&text)?;
+            assert_eq!(back.to_bits(), s.to_bits(), "{text}");
+        }
+        Ok(())
+    }
+}
