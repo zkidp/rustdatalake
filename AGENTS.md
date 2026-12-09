@@ -51,6 +51,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   ```
   锁里的最后一步必须是清理，保证释放锁时不留下任何容器或数据卷。不要在锁外启动 compose。
 - **磁盘占用：** 每个任务目录的 `target` 可达 10–20 GB。在 `rdl-dev` 上编译时一律设 `CARGO_PROFILE_DEV_DEBUG=0`（release 构建不受影响）。动手编译前先看 `df -h ~`，剩余不足 25 GB 时停下上报，不要删别人的目录。任务的 PR 合并后，删掉自己目录下的 `target`。
+- **NAS 冷存储 `/mnt/nas`：** 局域网 NAS 通过 SMB 挂在 `/mnt/nas`（约 6 TB 可用，千兆链路，写入约 110 MB/s；NAS 不在线时目录为空或不可访问，脚本要先检查 `mountpoint -q /mnt/nas`）。只放冷数据：原始数据集压缩包、跑完的 `results/` 归档、需要长期保留的日志。**不要**把 Docker 数据目录、cargo `target/`、基准的数据卷（RustFS、Postgres、Iceberg 仓库）或任何被计时的读写路径放到这里：网络 IO 会让测量失真，SMB 对 fsync 和文件锁的支持也不完整。每个任务的归档放在 `/mnt/nas/rustdatalake/Txx/` 下，不要动这个目录之外的内容。
 - **编译缓存：** 这台机器编译很慢（主项目 release 构建 10–25 分钟）。如果 `command -v sccache` 有输出，编译时设 `RUSTC_WRAPPER=sccache` 和 `CARGO_INCREMENTAL=0`，让各任务共享已编译的依赖。**不要**让多个任务共用同一个 `CARGO_TARGET_DIR`：不同分支编出的 `rdl` 二进制同名，会互相覆盖。没装 sccache 时照常编译，不要自行安装。
 - **同时开工的代理不超过 2 个。** 再多只会排队等锁和抢 CPU。长时间占锁的测试（10 分钟以上的浸泡测试、基准）在报告里写明占锁时长。
 - **基准运行期间不要编译。** 开发者跑 `rdl bench`（如 T15）时会持有锁并占满 4 核；此时代理的编译会干扰测量结果。看到 `ps` 里有 `rdl bench` 在跑，就等它结束再编译。
