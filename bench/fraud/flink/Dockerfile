@@ -11,10 +11,11 @@ ARG FLINK_IMAGE=flink:2.3.1-java21@sha256:f62753478f32e469e09e9347485ebfc0cb6e07
 FROM ${MAVEN_IMAGE} AS builder
 WORKDIR /build
 
-# 1. Resolve Hive Metastore + Hadoop client jars for Iceberg HiveCatalog.
+# 1. Resolve minimal Hive Metastore + Hadoop client jars for Iceberg HiveCatalog.
 COPY hive-client-pom.xml ./
 RUN mvn -B -f hive-client-pom.xml dependency:copy-dependencies \
       -DincludeScope=runtime \
+      -DexcludeTransitive=true \
       -DoutputDirectory=/build/hive-deps
 
 # 2. Download and SHA-256 verify pinned Flink Kafka and Iceberg runtime jars (see versions.lock).

@@ -17,7 +17,7 @@
         <iceberg.version>1.12.0</iceberg.version>
         <hadoop.version>3.3.6</hadoop.version>
         <lettuce.version>7.9.0.RELEASE</lettuce.version>
-        <jackson.version>2.18.3</jackson.version>
+        <jackson.version>2.22.4</jackson.version>
         <junit.version>5.11.4</junit.version>
     </properties>
 
