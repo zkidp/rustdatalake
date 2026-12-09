@@ -6,7 +6,7 @@
 > - **影响：** 易用性，有绕过办法：调用方读回完整 profile，只改这一个字段，再连同凭据一起提交。调用方因此必须持有 warehouse 的存储密钥。漏传凭据时：存储需要凭据的，请求在 `validate_access` 阶段失败（报存储错误，不提示缺凭据，warehouse 不变）；存储不用凭据也能访问的（例如靠环境或实例角色），请求成功，原凭据被清空。“带凭据提交整份 profile”这条路已在 `it_migrate_validate`（2026-12-09，`rdl-dev`）实测成功：更新后读回的 profile 除该字段外与原来一致，`rdl init` 复查通过；“漏传凭据”的两种情形来自读源码，没有实测（测试里不会故意清掉凭据）。
 > - **查重（2026-12-09）：** `gh search issues --repo lakekeeper/lakekeeper "allow-alternative-protocols"` 找到 [#843](https://github.com/lakekeeper/lakekeeper/issues/843)「feat(warehouse): update alternative-protocols endpoint」，正是这个需求。它在 2026-12-02 被维护者关闭，回复是“可以用 Update Storage Profile 接口（`POST /management/v1/warehouse/{id}/storage`）连同存储凭据一起提交；如果仍需要专门的开关请 reopen”。`gh search issues "storage credential update"`、`gh search prs "storage profile update credential"` 没有找到“不传凭据时保留原凭据”的 issue 或 PR（只有已合并的 [#1936](https://github.com/lakekeeper/lakekeeper/pull/1936) 校验接口，无关）。v0.15.1 是最新发布版。
 > - **形式：** 按 AGENTS.md，已有相同 issue，起草为 #843 下的一条**评论**（请求 reopen），不新开 issue。
-> - **状态：** 草稿就绪（评论）。提交前如需实测“漏传凭据”的行为，按下面的复现步骤在一次性的 Lakekeeper 上跑一遍，把响应补进 Evidence 一节。
+> - **状态：** 已评论（2026-12-10，[#843 评论](https://github.com/lakekeeper/lakekeeper/issues/843#issuecomment-7557434130)）。原状态：草稿就绪（评论）。提交前如需实测“漏传凭据”的行为，按下面的复现步骤在一次性的 Lakekeeper 上跑一遍，把响应补进 Evidence 一节。
 
 ---
 
