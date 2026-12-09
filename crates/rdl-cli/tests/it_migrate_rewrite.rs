@@ -215,6 +215,9 @@ impl Harness {
                 "rdl {args:?} exited {code}\nstderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            if code == 1 {
+                eprintln!("stdout: {stdout}");
+            }
         }
         Ok((code, stdout))
     }
