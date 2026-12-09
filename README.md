@@ -208,6 +208,86 @@ rdl down
 rdl down --volumes --yes
 ```
 
+## Migrating from Hive Metastore + Spark
+
+`rdl migrate` moves Iceberg tables registered in a Hive Metastore (HMS) and stored on S3-compatible storage (MinIO or any S3 endpoint) into rustdatalake: it copies every file a table references to RustFS under the same bucket and key, registers the table in Lakekeeper with its snapshot history unchanged, and validates the result. It never writes to the source metastore or storage. The design is [docs/MIGRATION.md](docs/MIGRATION.md).
+
+**Not migrated:** non-Iceberg Hive tables (Parquet/ORC/text), Hive views and Iceberg views. `rdl migrate plan` lists each of them with the reason, and convert-to-Iceberg hints for tables; see [docs/MIGRATION.md](docs/MIGRATION.md) for the full list of blocked reasons. Rewriting paths (moving tables to another bucket or prefix) and HDFS sources are coming in a later release.
+
+**Source credentials** are read only from environment variables, never from the command line, and are never written to the plan or journal:
+
+| Variable | Meaning |
+| --- | --- |
+| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | Source S3 access key (required) |
+| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | Source S3 secret key (required) |
+| `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | Source S3 session token (optional) |
+
+Tables whose paths use `s3a://` or `s3n://` need `--allow-alternative-schemes` on both `plan` and `run`; `run` then sets `allow-alternative-protocols: true` on the target warehouse. Lakekeeper only accepts that change together with the storage credential, so `rdl` re-sends its own RustFS credential from `deploy/.env`, and only for a warehouse on the configured RustFS endpoint.
+
+**Cutover** (the source keeps serving until step 8; replace the host names with yours):
+
+1. Start rustdatalake (no `--seed` needed).
+2. Provide the source credentials.
+3. Plan: review the non-Iceberg list and every `blocked` reason. `plan` is read-only on both sides.
+4. Copy and register. The source can keep running; most data is copied now.
+5. Stop every writer on the source (Spark jobs, streaming jobs, maintenance).
+6. Plan and run again: only new files are copied and tables move forward (`resync`).
+7. Validate (`--level metadata|count|sample`, default `sample`; `--queries FILE.sql` is repeatable) and check the status of every table.
+8. Switch reads and writes to rustdatalake. Keep the source until you decide to delete it; `rdl migrate` never deletes source data.
+
+**bash**
+
+```bash
+# 1
+rdl up
+# 2
+export RDL_MIGRATE_SOURCE_ACCESS_KEY_ID='<source access key>'
+export RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY='<source secret key>'
+# 3
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+# 4
+rdl migrate run migrate-plan.json
+# 5: stop all writers on the source
+# 6
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+rdl migrate run migrate-plan.json
+# 7
+rdl migrate validate migrate-plan.json --queries my-check.sql
+rdl migrate status migrate-plan.json
+```
+
+**PowerShell**
+
+```powershell
+# 1
+rdl up
+# 2
+$env:RDL_MIGRATE_SOURCE_ACCESS_KEY_ID = '<source access key>'
+$env:RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY = '<source secret key>'
+# 3
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+# 4
+rdl migrate run migrate-plan.json
+# 5: stop all writers on the source
+# 6
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 --out migrate-plan.json
+rdl migrate run migrate-plan.json
+# 7
+rdl migrate validate migrate-plan.json --queries my-check.sql
+rdl migrate status migrate-plan.json
+```
+
+`run` appends progress to `migrate-plan.json.journal.jsonl`; `validate` writes `migrate-plan.json.validation.json`. Use `--tables-file` instead of `--hms-uri` when the metastore requires Kerberos ([docs/MIGRATION.md](docs/MIGRATION.md), D2 and D10). Rollback: until step 8 the source is untouched, so you can return to it at any time; after step 8, new commits on rustdatalake are not written back to the source.
+
+**Exit codes:**
+
+| Command | `0` | `1` | `2` |
+| --- | --- | --- | --- |
+| `rdl migrate plan` | Plan written | Error | `--fail-on-skipped` and some table is non-Iceberg or a view |
+| `rdl migrate run` | Every `ready` / `resync` table completed | Error | Some table is `blocked`, `stale` or `diverged`; the others completed |
+| `rdl migrate validate` | Every migrated table and query matches | Any difference or read failure, or an error | — |
+| `rdl migrate status` | Status printed (read-only) | Error | — |
+
 ## Known Limitations
 
 - **Development only (authentication disabled):** No service authentication is enabled; host ports bind only to `127.0.0.1` and credentials are written to `deploy/.env`. High availability, multi-tenancy, Kerberos, Hadoop API compatibility, and Helm/Kubernetes are out of scope for v1 ([docs/DESIGN.md](docs/DESIGN.md), [docs/reports/T05.md](docs/reports/T05.md)).

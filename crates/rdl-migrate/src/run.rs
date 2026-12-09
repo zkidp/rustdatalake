@@ -59,6 +59,10 @@ pub struct RunOptions {
     /// Multipart part size, also the chunk size for `--verify-checksums`
     /// ([`PART_SIZE`] in the CLI). Bounds memory per object in flight.
     pub part_size: u64,
+    /// `--allow-alternative-schemes` (T28): migrate `s3a://` / `s3n://` tables and set
+    /// `allow-alternative-protocols` on their warehouse. Without it such tables stay
+    /// `blocked: alt-scheme` even when the plan was made with the option.
+    pub allow_alternative_schemes: bool,
 }
 
 impl RunOptions {
@@ -169,6 +173,10 @@ pub struct RunReport {
     pub bytes_to_copy: u64,
     /// Created resources, or in dry-run the resources that would be created.
     pub created: CreatedResources,
+    /// Warehouses whose storage profile got `allow-alternative-protocols: true`
+    /// (in dry-run: would get).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warehouse_settings: Vec<String>,
     pub tables: Vec<TableRun>,
 }
 
@@ -245,6 +253,8 @@ struct Runner<'a> {
     journal: Option<Journal>,
     copied: AtomicU64,
     ensured: Mutex<HashSet<(String, String)>>,
+    /// Warehouses already checked or switched to `allow-alternative-protocols`.
+    alternative_enabled: Mutex<HashSet<String>>,
 }
 
 /// Execute a plan. `options.dry_run` makes it read-only.
@@ -264,6 +274,7 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
         journal,
         copied: AtomicU64::new(0),
         ensured: Mutex::new(HashSet::new()),
+        alternative_enabled: Mutex::new(HashSet::new()),
     };
     let mut report = RunReport {
         dry_run: options.dry_run,
@@ -273,12 +284,18 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
         objects_to_copy: 0,
         bytes_to_copy: 0,
         created: CreatedResources::default(),
+        warehouse_settings: Vec::new(),
         tables: Vec::new(),
     };
     let mut cache = crate::plan::TargetCache::default();
     for table in &plan.tables {
         let result = runner
-            .run_table(table, &mut cache, &mut report.created)
+            .run_table(
+                table,
+                &mut cache,
+                &mut report.created,
+                &mut report.warehouse_settings,
+            )
             .await?;
         report.objects_copied += result.objects_copied;
         report.bytes_copied += result.bytes_copied;
@@ -343,6 +360,7 @@ impl Runner<'_> {
         plan: &TablePlan,
         cache: &mut crate::plan::TargetCache,
         created: &mut CreatedResources,
+        warehouse_settings: &mut Vec<String>,
     ) -> Result<TableRun> {
         let ctx = self.ctx;
         match plan.status {
@@ -357,6 +375,9 @@ impl Runner<'_> {
             TableStatus::Ready | TableStatus::AlreadyMigrated | TableStatus::Resync => {}
         }
         let run = TableRun::new(plan, RunStatus::Planned);
+        if plan.alternative_scheme && !self.options.allow_alternative_schemes {
+            return Ok(run.blocked("alt-scheme"));
+        }
         let (Some(planned_location), Some(target)) = (
             plan.source_metadata_location.as_deref(),
             plan.target.as_ref(),
@@ -431,6 +452,10 @@ impl Runner<'_> {
 
         // 3. Target resources.
         self.ensure_resources(cache, target, created).await?;
+        if plan.alternative_scheme {
+            self.ensure_alternative_protocols(cache, &target.warehouse, warehouse_settings)
+                .await?;
+        }
 
         // 4. Copy, phase by phase.
         let conflict = AtomicBool::new(false);
@@ -548,6 +573,51 @@ impl Runner<'_> {
             }
         }
         Ok(run)
+    }
+
+    /// Idempotently set `allow-alternative-protocols: true` on `warehouse` (T28).
+    async fn ensure_alternative_protocols(
+        &self,
+        cache: &mut crate::plan::TargetCache,
+        warehouse: &str,
+        changed: &mut Vec<String>,
+    ) -> Result<()> {
+        let done = self
+            .alternative_enabled
+            .lock()
+            .map(|set| set.contains(warehouse))
+            .unwrap_or(false);
+        if done {
+            return Ok(());
+        }
+        let switched = if self.options.dry_run {
+            !cache
+                .warehouse(self.ctx.catalog, warehouse)
+                .await?
+                .is_some_and(|info| info.allow_alternative_protocols)
+        } else {
+            let switched = self
+                .ctx
+                .catalog
+                .enable_alternative_protocols(warehouse)
+                .await?;
+            if let Some(journal) = &self.journal {
+                journal.record(json!({
+                    "event": "warehouse-setting",
+                    "warehouse": warehouse,
+                    "allow_alternative_protocols": true,
+                    "changed": switched,
+                }))?;
+            }
+            switched
+        };
+        if switched && !changed.iter().any(|name| name == warehouse) {
+            changed.push(warehouse.to_owned());
+        }
+        if let Ok(mut set) = self.alternative_enabled.lock() {
+            set.insert(warehouse.to_owned());
+        }
+        Ok(())
     }
 
     async fn ensure_resources(

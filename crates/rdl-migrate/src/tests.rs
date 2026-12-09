@@ -20,10 +20,10 @@ use crate::{
     run::{RunOptions, RunStatus, run_plan},
     source::{SourceSpec, SourceTable, TableSource},
     store::{
-        ObjectMeta, PutOutcome, S3Source, SourceCredentials, SourceS3Settings, SourceStore,
-        StoreResult, TargetStore,
+        MultipartUpload, ObjectMeta, PutOutcome, S3Source, SourceCredentials, SourceS3Settings,
+        SourceStore, StoreResult, TargetStore,
     },
-    target::{ListedTable, TargetCatalog, TargetTable, WarehouseInfo},
+    target::{ListedTable, LoadedTable, TargetCatalog, TargetTable, WarehouseInfo},
 };
 
 const UUID: &str = "9c12d441-03fe-4693-9a96-a0705ddf69c1";
@@ -296,6 +296,22 @@ impl TargetStore for FakeTarget {
         self.aborted.lock().unwrap().push(upload_id.to_owned());
         Ok(())
     }
+    async fn list_multipart_uploads(&self, bucket: &str) -> StoreResult<Vec<MultipartUpload>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (b, _, _))| b == bucket)
+            .map(|(id, (b, k, _))| MultipartUpload {
+                bucket: b.clone(),
+                key: k.clone(),
+                upload_id: id.clone(),
+                initiated: None,
+            })
+            .collect())
+    }
 }
 
 /// Lakekeeper stand-in. `register` reads the metadata from the target store, as
@@ -307,6 +323,10 @@ struct FakeCatalog {
     namespaces: Mutex<BTreeSet<(String, String)>>,
     tables: Mutex<BTreeMap<(String, String, String), TargetTable>>,
     registrations: Mutex<Vec<(String, String, bool)>>,
+    /// Warehouses with `allow-alternative-protocols: true`.
+    alternative: Mutex<BTreeSet<String>>,
+    /// Calls of `enable_alternative_protocols` that changed a warehouse.
+    alternative_updates: AtomicUsize,
     calls: AtomicUsize,
 }
 
@@ -319,6 +339,8 @@ impl FakeCatalog {
             namespaces: Mutex::new(BTreeSet::new()),
             tables: Mutex::new(BTreeMap::new()),
             registrations: Mutex::new(Vec::new()),
+            alternative: Mutex::new(BTreeSet::new()),
+            alternative_updates: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
     }
@@ -359,6 +381,7 @@ impl TargetCatalog for FakeCatalog {
                 id: id.clone(),
                 bucket: Some(name.to_owned()),
                 allowed_format_versions: self.allowed.clone(),
+                allow_alternative_protocols: self.alternative.lock().unwrap().contains(name),
             }))
     }
     async fn namespace_exists(&self, warehouse_id: &str, namespace: &str) -> Result<bool> {
@@ -433,7 +456,7 @@ impl TargetCatalog for FakeCatalog {
                 operation: "register table",
                 message: "metadata file not found in warehouse storage".into(),
             })?;
-        let metadata: TableMetadata = serde_json::from_slice(&body).unwrap();
+        let metadata: TableMetadata = crate::inventory::metadata_from_bytes(&body).unwrap();
         let id = (
             warehouse_id.to_owned(),
             namespace.to_owned(),
@@ -459,6 +482,44 @@ impl TargetCatalog for FakeCatalog {
             overwrite,
         ));
         Ok(())
+    }
+    async fn load_table_metadata(
+        &self,
+        warehouse_id: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<LoadedTable>> {
+        let Some(table) = self.load_table(warehouse_id, namespace, name).await? else {
+            return Ok(None);
+        };
+        let metadata = match &table.metadata_location {
+            Some(location) => self
+                .target
+                .object(location)
+                .map(|body| {
+                    serde_json::to_value(crate::inventory::metadata_from_bytes(&body).unwrap())
+                        .unwrap()
+                })
+                .unwrap_or(serde_json::Value::Null),
+            None => serde_json::Value::Null,
+        };
+        Ok(Some(LoadedTable {
+            metadata_location: table.metadata_location,
+            metadata,
+        }))
+    }
+    async fn enable_alternative_protocols(&self, name: &str) -> Result<bool> {
+        if !self.warehouses.lock().unwrap().contains_key(name) {
+            return Err(MigrateError::Catalog {
+                operation: "find warehouse",
+                message: format!("warehouse {name} does not exist"),
+            });
+        }
+        let changed = self.alternative.lock().unwrap().insert(name.to_owned());
+        if changed {
+            self.alternative_updates.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(changed)
     }
 }
 
@@ -508,6 +569,7 @@ impl World {
                 source_s3: settings(),
                 filters,
                 namespace_map,
+                allow_alternative_schemes: false,
             },
         )
         .await
@@ -536,6 +598,7 @@ fn options() -> RunOptions {
         journal: None,
         multipart_threshold: crate::run::MULTIPART_THRESHOLD,
         part_size: crate::run::PART_SIZE,
+        allow_alternative_schemes: false,
     }
 }
 
@@ -861,6 +924,7 @@ async fn resync_and_diverged_follow_the_metadata_log() {
         id: "wh-lake".into(),
         bucket: Some("lake".into()),
         allowed_format_versions: vec![2],
+        allow_alternative_protocols: false,
     };
     let log = vec![META_0.to_owned(), META_1.to_owned()];
     let (catalog, warehouse_ref, log_ref) = (&world.catalog, &warehouse, &log);
@@ -1305,4 +1369,228 @@ async fn checksum_verification_reads_in_bounded_ranges() {
     let report = run_plan(&world.ctx(), &plan, &options).await.unwrap();
     assert_eq!(report.tables[0].status, RunStatus::Migrated);
     assert!(report.objects_present >= 1);
+}
+
+// --- T28: --allow-alternative-schemes ---
+
+const ALT_LOCATION: &str = "s3a://lake/w/mig.db/s3a_t";
+const ALT_META_0: &str = "s3a://lake/w/mig.db/s3a_t/metadata/00000-a.metadata.json";
+const ALT_META_1: &str = "s3a://lake/w/mig.db/s3a_t/metadata/00001-b.metadata.json";
+
+/// One `s3a://` table `mig.s3a_t`.
+fn alt_world() -> World {
+    let world = World::new(vec![iceberg("mig", "s3a_t", ALT_META_1)]);
+    world.source.put(
+        ALT_META_1,
+        metadata_json(UUID, ALT_LOCATION, &[ALT_META_0], &[], &[]),
+    );
+    world
+        .source
+        .put(ALT_META_0, metadata_json(UUID, ALT_LOCATION, &[], &[], &[]));
+    world
+}
+
+impl World {
+    async fn plan_alternative(&self, allow: bool) -> Plan {
+        build_plan(
+            &self.ctx(),
+            PlanOptions {
+                source: SourceSpec::TablesFile {
+                    path: PathBuf::from("tables.txt"),
+                },
+                source_s3: settings(),
+                filters: Filters::default(),
+                namespace_map: BTreeMap::new(),
+                allow_alternative_schemes: allow,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn run_alternative(&self, plan: &Plan, allow: bool, dry_run: bool) -> crate::RunReport {
+        let options = RunOptions {
+            allow_alternative_schemes: allow,
+            dry_run,
+            ..options()
+        };
+        run_plan(&self.ctx(), plan, &options).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn alternative_schemes_are_blocked_without_the_option() {
+    let world = alt_world();
+    let plan = world.plan_alternative(false).await;
+    let t = table(&plan, "mig.s3a_t");
+    assert_eq!(t.status, TableStatus::Blocked);
+    assert_eq!(t.reason.as_deref(), Some("alt-scheme"));
+    assert!(plan.warehouse_settings.is_empty());
+    assert!(!plan.allow_alternative_schemes);
+}
+
+#[tokio::test]
+async fn allow_alternative_schemes_plans_the_warehouse_setting() {
+    let world = alt_world();
+    let plan = world.plan_alternative(true).await;
+    let t = table(&plan, "mig.s3a_t");
+    assert_eq!(t.status, TableStatus::Ready, "{t:?}");
+    assert!(t.alternative_scheme);
+    assert_eq!(t.object_count, 2);
+    assert!(plan.allow_alternative_schemes);
+    assert_eq!(
+        plan.warehouse_settings,
+        vec![crate::plan::WarehouseSetting {
+            warehouse: "lake".into(),
+            allow_alternative_protocols: true,
+        }]
+    );
+    // The plan JSON round-trips, and plans without the new fields still parse.
+    let json = serde_json::to_vec(&plan).unwrap();
+    assert_eq!(Plan::from_json(&json).unwrap(), plan);
+    let mut old: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    old.as_object_mut()
+        .unwrap()
+        .remove("allow_alternative_schemes");
+    old.as_object_mut().unwrap().remove("warehouse_settings");
+    let old = Plan::from_json(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(!old.allow_alternative_schemes && old.warehouse_settings.is_empty());
+
+    // A warehouse that already accepts alternative protocols needs no action.
+    world
+        .catalog
+        .alternative
+        .lock()
+        .unwrap()
+        .insert("lake".into());
+    let plan = world.plan_alternative(true).await;
+    assert!(plan.warehouse_settings.is_empty());
+    assert!(table(&plan, "mig.s3a_t").alternative_scheme);
+}
+
+#[tokio::test]
+async fn run_sets_the_warehouse_option_idempotently() {
+    let world = alt_world();
+    let plan = world.plan_alternative(true).await;
+
+    // `run` without the option keeps the table blocked and changes nothing.
+    let report = world.run_alternative(&plan, false, false).await;
+    assert_eq!(report.tables[0].status, RunStatus::Blocked);
+    assert_eq!(report.tables[0].reason.as_deref(), Some("alt-scheme"));
+    assert!(world.target.writes().is_empty());
+    assert!(world.catalog.alternative.lock().unwrap().is_empty());
+
+    // Dry-run reports the setting without applying it.
+    let report = world.run_alternative(&plan, true, true).await;
+    assert_eq!(report.warehouse_settings, vec!["lake".to_owned()]);
+    assert_eq!(report.tables[0].status, RunStatus::Planned);
+    assert!(world.catalog.alternative.lock().unwrap().is_empty());
+
+    let report = world.run_alternative(&plan, true, false).await;
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    assert_eq!(report.warehouse_settings, vec!["lake".to_owned()]);
+    assert_eq!(world.catalog.alternative_updates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        world.catalog.registrations(),
+        vec![("mig.s3a_t".into(), ALT_META_1.into(), false)]
+    );
+
+    // Again: nothing to change.
+    let report = world.run_alternative(&plan, true, false).await;
+    assert_eq!(report.tables[0].status, RunStatus::AlreadyMigrated);
+    assert!(report.warehouse_settings.is_empty());
+    assert_eq!(world.catalog.alternative_updates.load(Ordering::SeqCst), 1);
+}
+
+// --- T28: status ---
+
+#[tokio::test]
+async fn status_is_read_only_and_lists_unfinished_uploads() {
+    let world = standard_world();
+    let plan = world.plan().await;
+    world.run(&plan).await.unwrap();
+    // An upload left behind by an interrupted copy.
+    let upload = world
+        .target
+        .create_multipart("lake", "w/mig.db/t/data/big.parquet")
+        .await
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("rdl-migrate-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plan_path = dir.join("plan.json");
+
+    let calls_before = world.target.calls.load(Ordering::SeqCst);
+    let writes_before = world.target.writes();
+    let ctx = crate::status::StatusContext {
+        source: Ok(&world.tables),
+        target_store: world.target.as_ref(),
+        catalog: &world.catalog,
+    };
+    let report = crate::status::plan_status(&ctx, &plan, &plan_path)
+        .await
+        .unwrap();
+    let t = &report.tables[0];
+    assert_eq!(t.plan_status, "ready");
+    let target = t.target.as_ref().unwrap();
+    assert!(target.registered);
+    assert_eq!(target.matches_plan, Some(true));
+    assert_eq!(target.uuid_matches, Some(true));
+    let source = t.source.as_ref().unwrap();
+    assert_eq!(source.advanced, Some(false));
+    assert_eq!(
+        report.incomplete_multipart_uploads,
+        vec![MultipartUpload {
+            bucket: "lake".into(),
+            key: "w/mig.db/t/data/big.parquet".into(),
+            upload_id: upload.clone(),
+            initiated: None,
+        }]
+    );
+    // Listed, not aborted; nothing written.
+    assert!(world.target.aborted.lock().unwrap().is_empty());
+    assert!(world.target.uploads.lock().unwrap().contains_key(&upload));
+    assert_eq!(world.target.writes(), writes_before);
+    assert!(world.target.calls.load(Ordering::SeqCst) > calls_before);
+
+    // The source moved on.
+    let moved = World::new(vec![iceberg("mig", "t", META_1)]);
+    let ctx = crate::status::StatusContext {
+        source: Ok(&moved.tables),
+        target_store: world.target.as_ref(),
+        catalog: &world.catalog,
+    };
+    let report = crate::status::plan_status(&ctx, &plan, &plan_path)
+        .await
+        .unwrap();
+    let source = report.tables[0].source.as_ref().unwrap();
+    assert_eq!(source.advanced, Some(true));
+    assert_eq!(source.metadata_location.as_deref(), Some(META_1));
+}
+
+// --- T28: gzip-compressed metadata (T27 defect found by it_migrate_validate) ---
+
+const GZ_META: &str = "s3://lake/w/demo.db/g/metadata/00001-x.gz.metadata.json";
+
+fn gzip(text: &str) -> Bytes {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(text.as_bytes()).unwrap();
+    Bytes::from(encoder.finish().unwrap())
+}
+
+#[tokio::test]
+async fn gzip_compressed_metadata_is_planned_and_migrated() {
+    let world = World::new(vec![iceberg("demo", "g", GZ_META)]);
+    let body = gzip(&metadata_json(UUID, "s3://lake/w/demo.db/g", &[], &[], &[]));
+    assert_eq!(&body[..2], &[0x1F, 0x8B]);
+    world.source.put(GZ_META, body.clone());
+    let plan = world.plan().await;
+    let t = table(&plan, "demo.g");
+    assert_eq!(t.status, TableStatus::Ready, "{t:?}");
+    assert_eq!(t.table_uuid.as_deref(), Some(UUID));
+    let report = world.run(&plan).await.unwrap();
+    assert_eq!(report.tables[0].status, RunStatus::Migrated);
+    // Copied byte-for-byte: the compressed file is registered as is.
+    assert_eq!(world.target.object(GZ_META), Some(body));
+    assert!(crate::inventory::metadata_from_bytes(b"\x1f\x8bnot gzip").is_err());
 }
