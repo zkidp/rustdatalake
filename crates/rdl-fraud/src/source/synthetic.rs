@@ -1,6 +1,7 @@
 //! Built-in deterministic generator (FRAUD.md "压测发生器").
 //!
-//! - `accounts` accounts with long-tail activity (bounded power law, exponent `account_zipf_s`),
+//! - `accounts` accounts with long-tail activity (bounded power law with exponent `account_zipf_s` over groups of
+//!   `account_group_size` accounts, uniform inside a group),
 //!   `merchants` merchants (exponent `merchant_zipf_s`), Poisson arrivals at the target rate.
 //! - Per-account attributes (home city, two devices, mean amount) are pure functions of
 //!   `(seed, account index)`, so nothing per account is stored.
@@ -33,6 +34,8 @@ pub struct SyntheticConfig {
     pub cities: u64,
     pub banks: u64,
     pub account_zipf_s: f64,
+    /// Accounts per activity group (the power law ranks groups, not single accounts).
+    pub account_group_size: u64,
     pub merchant_zipf_s: f64,
     /// Mean number of arrivals between injected scenarios.
     pub scenario_every: u64,
@@ -52,7 +55,8 @@ impl Default for SyntheticConfig {
             merchants: 50_000,
             cities: 2_000,
             banks: 200,
-            account_zipf_s: 1.1,
+            account_zipf_s: 1.0,
+            account_group_size: 1_000,
             merchant_zipf_s: 0.9,
             scenario_every: 2_000,
             account_id_base: 1_000_000,
@@ -219,11 +223,17 @@ impl<E> Core<E> {
         }));
     }
 
+    /// Activity-weighted account: a power-law rank over groups of `account_group_size`
+    /// accounts, then a uniform account inside the group (bounds the busiest account's rate).
     fn account(&mut self) -> AccountAttrs {
         let u: f64 = self.rng.random();
         let n = self.cfg.accounts.max(1);
-        let rank = power_law_rank(u, n, self.cfg.account_zipf_s);
-        self.cfg.attrs(scatter(rank, n, 999_983))
+        let g = self.cfg.account_group_size.clamp(1, n);
+        let groups = n.div_ceil(g);
+        let rank = power_law_rank(u, groups, self.cfg.account_zipf_s);
+        let within = self.rng.random_range(0..g);
+        let idx = (rank * g + within).min(n - 1);
+        self.cfg.attrs(scatter(idx, n, 999_983))
     }
 
     fn uniform_account(&mut self) -> AccountAttrs {
@@ -335,8 +345,15 @@ impl Workload for W1 {
     fn scenario(core: &mut Core<Txn>, at: u64) {
         core.scenario += 1;
         let sid = core.scenario;
-        let a = core.uniform_account();
-        match core.rng.random_range(0..4) {
+        let kind = core.rng.random_range(0..4);
+        // Stolen-card and geo scenarios need a long-term profile / prior activity, so they pick
+        // an activity-weighted account; bursts and card testing pick any account.
+        let a = if kind >= 2 {
+            core.account()
+        } else {
+            core.uniform_account()
+        };
+        match kind {
             0 => {
                 let n = core.rng.random_range(6..=10);
                 let mut t = at;

@@ -560,17 +560,19 @@ async fn run_w2(o: &LoadOptions) -> Result<LoadResult> {
         batch.push((s, bytes));
         let next_due = events.peek().is_some_and(|n| n.offset_us <= clock.now_us());
         if batch.len() >= 500 || !next_due {
-            let now = now_us();
             let records = batch
                 .iter()
                 .map(|(s, b)| kafka::record(s.event.from_account.to_string(), b.clone()))
                 .collect();
-            let ok = kafka::produce(&out, records).await.is_ok();
+            // Record the send time before producing: an engine may emit the alert before the
+            // produce call returns.
+            let now = now_us();
             if let Ok(mut m) = sent_at.lock() {
                 for (s, _) in &batch {
                     m.insert(s.event.transfer_id, (now, s.offset_us >= warmup_us));
                 }
             }
+            let ok = kafka::produce(&out, records).await.is_ok();
             for (s, _) in batch.drain(..) {
                 if s.offset_us >= warmup_us {
                     sent += 1;
