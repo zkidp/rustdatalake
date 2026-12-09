@@ -4555,6 +4555,7 @@ dependencies = [
 name = "rdl-migrate"
 version = "1.0.0"
 dependencies = [
+ "apache-avro",
  "arrow-array",
  "arrow-schema",
  "async-trait",

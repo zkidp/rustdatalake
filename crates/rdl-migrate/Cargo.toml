@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# T31 read-back check: the raw `schema-id` manifest header key (iceberg-rust 0.11 defaults it
+# to 0; apache/iceberg-rust#3635). Same version and features as iceberg 0.11 uses.
+apache-avro = { version = "0.21", features = ["snappy", "zstandard"] }
 # T31 position delete rewriting; same versions as iceberg 0.11 (one copy in the tree).
 arrow-array = "58.4.2"
 arrow-schema = "58.4.2"

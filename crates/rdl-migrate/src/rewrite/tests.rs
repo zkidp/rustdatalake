@@ -853,3 +853,74 @@ async fn manifest_list_keeps_sequences_and_takes_actual_lengths() {
         .is_err()
     );
 }
+
+/// A manifest like Iceberg Java writes: the same records and header, but no
+/// `schema-id` key (test-only re-encoding; the rewriter never encodes Avro itself).
+fn without_schema_id_key(manifest: &[u8]) -> Vec<u8> {
+    let reader = apache_avro::Reader::new(manifest).unwrap();
+    let schema = reader.writer_schema().clone();
+    let metadata = reader.user_metadata().clone();
+    let records: Vec<_> = reader.map(Result::unwrap).collect();
+    let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+    for (key, value) in metadata {
+        if key != "schema-id" {
+            writer.add_user_metadata(key, value).unwrap();
+        }
+    }
+    for record in records {
+        writer.append(record).unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
+#[tokio::test]
+async fn manifest_without_schema_id_key_is_checked_against_its_embedded_schema() {
+    let root = format!("{SRC}/mig.db/t");
+    let evolved = Arc::new(
+        Schema::builder()
+            .with_schema_id(1)
+            .with_fields(schema().as_struct().fields().to_vec())
+            .build()
+            .unwrap(),
+    );
+    let io = FileIO::new_with_memory();
+    let path = format!("{root}/metadata/m1.avro");
+    let mut writer = ManifestWriterBuilder::new(
+        io.new_output(&path).unwrap(),
+        Some(7),
+        evolved.clone(),
+        spec(&evolved),
+    )
+    .build_v2_data();
+    writer
+        .add_file(data_file(&format!("{root}/data/a.parquet"), 100, 1), 2)
+        .unwrap();
+    let mut entry = writer.write_manifest_file().await.unwrap();
+    entry.sequence_number = 2;
+    let written = io.new_input(&path).unwrap().read().await.unwrap();
+    let source = without_schema_id_key(&written);
+    // iceberg-rust 0.11 reads the missing key as 0 (apache/iceberg-rust#3635).
+    let parsed = Manifest::parse_avro(&source).unwrap();
+    assert_eq!(parsed.metadata().schema_id(), 0);
+    assert_eq!(parsed.metadata().schema().schema_id(), 1);
+
+    let target = mapped(&path);
+    let sizes = HashMap::new();
+    let rewritten = rewrite_manifest(&source, &entry, &target, &mapping(), &sizes)
+        .await
+        .unwrap();
+    assert_eq!(
+        Manifest::parse_avro(&rewritten)
+            .unwrap()
+            .metadata()
+            .schema_id(),
+        1
+    );
+    check_manifest(&source, &rewritten, &entry, &mapping(), &sizes).unwrap();
+
+    // With the key present, it must match exactly.
+    let other = rewrite_manifest(&written, &entry, &target, &mapping(), &sizes)
+        .await
+        .unwrap();
+    check_manifest(&written, &other, &entry, &mapping(), &sizes).unwrap();
+}

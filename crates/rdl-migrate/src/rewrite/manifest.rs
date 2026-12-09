@@ -236,6 +236,24 @@ pub async fn rewrite_manifest(
     Ok(io.new_input(target_path)?.read().await?)
 }
 
+/// The raw `schema-id` header key of a manifest, if present.
+fn header_schema_id(manifest: &[u8]) -> Result<Option<i32>, RewriteError> {
+    let reader = apache_avro::Reader::new(manifest)
+        .map_err(|error| RewriteError::Invalid(format!("manifest header: {error}")))?;
+    reader
+        .user_metadata()
+        .get("schema-id")
+        .map(|value| {
+            String::from_utf8_lossy(value)
+                .trim()
+                .parse()
+                .map_err(|error| {
+                    RewriteError::Invalid(format!("manifest header schema-id: {error}"))
+                })
+        })
+        .transpose()
+}
+
 /// Read back a rewritten manifest and compare it entry by entry with the source
 /// (D8 "正确性检查"): status, effective snapshot id and sequence numbers, record
 /// count, partition, metrics and the other fields must be equal; the path must be the
@@ -248,6 +266,7 @@ pub fn check_manifest(
     mapping: &PathMapping,
     position_delete_sizes: &HashMap<String, u64>,
 ) -> Result<(), RewriteError> {
+    let source_bytes = source;
     let source = Manifest::parse_avro(source)?;
     let target = Manifest::parse_avro(target).map_err(|error| {
         RewriteError::Check(format!("rewritten manifest does not parse: {error}"))
@@ -264,10 +283,16 @@ pub fn check_manifest(
             tm.content()
         ));
     }
-    if sm.schema_id() != tm.schema_id() {
+    // Iceberg Java and PyIceberg do not write the `schema-id` header key; iceberg-rust
+    // 0.11 then reports 0 while its writer always writes the id of the embedded schema.
+    // Read the source id as upstream does since apache/iceberg-rust#3635: the key when
+    // present, otherwise the embedded schema's id. The embedded schemas are compared
+    // below in full.
+    let source_schema_id = header_schema_id(source_bytes)?.unwrap_or(sm.schema().schema_id());
+    if source_schema_id != tm.schema_id() {
         return fail(format!(
             "schema id {} != {}",
-            sm.schema_id(),
+            source_schema_id,
             tm.schema_id()
         ));
     }
