@@ -1,0 +1,81 @@
+# T33 fraud benchmark: shared services (message queue + Redis). Started by `rdl bench fraud run`
+# together with the group's own compose file (`-f compose.yaml -f groups/<g>/compose.yaml`,
+# project `rdl-fraud`). Images are pinned in versions.lock.
+#
+# Addresses (CONTRACT.md §3):
+#   host:              broker 127.0.0.1:19092, Redis 127.0.0.1:6379
+#   compose network:   broker broker:29092 (alias shared by Redpanda and Kafka), Redis redis:6379
+# CPU and memory come from the profile (RDL_FRAUD_STACK_CPUS, RDL_FRAUD_MEM_*).
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
+    profiles: ["redpanda"]
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=${RDL_FRAUD_MEM_REDPANDA_SEASTAR:-1G}
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://broker:29092,external://127.0.0.1:19092
+    ports:
+      - "127.0.0.1:19092:19092"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    mem_limit: ${RDL_FRAUD_MEM_BROKER:-1536m}
+    networks:
+      default:
+        aliases: [broker]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # Apache Kafka (KRaft, no ZooKeeper): only for the B comparison groups (*-tuned-kafka).
+  kafka:
+    image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
+    profiles: ["kafka"]
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:19092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://broker:29092,EXTERNAL://127.0.0.1:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_HEAP_OPTS: ${RDL_FRAUD_MEM_KAFKA_HEAP:--Xms1g -Xmx1g}
+    ports:
+      - "127.0.0.1:19092:19092"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    mem_limit: ${RDL_FRAUD_MEM_BROKER:-1536m}
+    networks:
+      default:
+        aliases: [broker]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:19092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 60
+
+  redis:
+    image: redis:8.8.6@sha256:4fb35a1fc33647cd0079c451d700f9207dde8c0fcad590ec40c924ecf22aaf2c
+    profiles: ["redis"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,1}"
+    mem_limit: ${RDL_FRAUD_MEM_REDIS:-1g}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

@@ -28,7 +28,7 @@ use crate::{
     load::WorkloadKind,
     reference::{AlertThresholds, RefState},
     results::CheckRow,
-    rules::{RuleConfig, Scorer, decide},
+    rules::{RuleConfig, decide},
     serve::DecideResponse,
     store::{AnyStore, FeatureStore, StoreExport, ref_snapshot},
 };

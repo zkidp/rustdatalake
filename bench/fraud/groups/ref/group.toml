@@ -1,0 +1,10 @@
+# Built-in reference group (T33): no engine containers. A Rust process
+# (`rdl bench fraud ref-engine`, pinned to the stack CPUs) consumes `txn` / `transfer` with the
+# reference implementation and writes the contract's Redis keys and `alerts` records.
+# Validates generator, decision service and checker end to end; also the latency floor.
+name = "ref"
+description = "Reference implementation as the engine (Redis store, Redpanda)"
+workloads = ["w1", "w2"]
+broker = "redpanda"
+feature_store = "redis"
+builtin_engine = "ref"

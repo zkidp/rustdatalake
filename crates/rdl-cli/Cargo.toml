@@ -10,6 +10,7 @@ clap.workspace = true
 dirs = "7.0.0"
 rdl-bench = { path = "../rdl-bench" }
 rdl-common = { path = "../rdl-common" }
+rdl-fraud = { path = "../rdl-fraud" }
 rdl-init = { path = "../rdl-init" }
 rdl-loader = { path = "../rdl-loader" }
 rdl-migrate = { path = "../rdl-migrate" }

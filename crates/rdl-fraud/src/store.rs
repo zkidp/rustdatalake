@@ -372,10 +372,9 @@ impl PgStore {
 impl FeatureStore for PgStore {
     async fn fetch_w1(&self, account_id: i64, range: BucketRange, day: i64) -> Result<W1Snapshot> {
         let c = self.conn();
-        let (rows, day_rows) = tokio::try_join!(
-            c.client.query(&c.window, &[&account_id, &range.from, &range.to]),
-            c.client.query(&c.day, &[&account_id, &day]),
-        )?;
+        let wp: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&account_id, &range.from, &range.to];
+        let dp: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&account_id, &day];
+        let (rows, day_rows) = tokio::try_join!(c.client.query(&c.window, &wp), c.client.query(&c.day, &dp))?;
         let mut buckets = Vec::with_capacity(rows.len());
         for r in rows {
             buckets.push(W1BucketRow {

@@ -184,7 +184,6 @@ pub async fn run(o: &LoadOptions) -> Result<LoadResult> {
     Ok(result)
 }
 
-#[derive(Default)]
 struct W1Collect {
     measured: Histogram<u64>,
     errors: u64,
@@ -223,11 +222,16 @@ async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
     let clock = RunClock::new(tokio::time::Instant::now() + Duration::from_millis(lead_ms as u64));
     let collect = Arc::new(Mutex::new(W1Collect {
         measured: new_hist(),
-        ..W1Collect::default()
+        errors: 0,
+        completed: 0,
+        sent: 0,
+        by_type: HashMap::new(),
+        burst_missed: 0,
+        burst_seen_sum: 0.0,
+        burst_seen_n: 0,
     }));
     let fraud_labels = Arc::new(Mutex::new(Vec::<Label>::new()));
     let inflight = Arc::new(AtomicU64::new(0));
-    let timeout_us = (o.request_timeout_ms * 1_000) as i64;
 
     // Reset the service histograms at the end of warmup.
     {
@@ -295,7 +299,7 @@ async fn run_w1(o: &LoadOptions) -> Result<LoadResult> {
                     None => {
                         c.errors += 1;
                         // A failed or timed-out request still counts with its latency.
-                        record_us(&mut c.measured, lat.max(timeout_us.min(lat)));
+                        record_us(&mut c.measured, lat);
                     }
                 }
                 drop(c);

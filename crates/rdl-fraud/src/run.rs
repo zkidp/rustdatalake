@@ -24,12 +24,12 @@ use tokio::process::{Child, Command};
 use crate::{
     FraudError, Result,
     check::{self, CheckOptions, CheckOutcome},
-    config::{BrokerKind, FraudProfile, GroupConfig, ReadyCheck, StoreKind},
+    config::{FraudProfile, GroupConfig, ReadyCheck, StoreKind},
     event::now_ms,
     kafka::Broker,
     load::{LoadOptions, LoadResult, WorkloadKind},
     results::{
-        CheckRow, LatencyRow, Percentiles, RowKey, ThroughputRow, append_csv, read_json, write_json,
+        CheckRow, LatencyRow, RowKey, ThroughputRow, append_csv, read_json, write_json,
     },
     serve::StatsReport,
     source::{DatasetPaths, SourceKind},
@@ -61,7 +61,7 @@ pub struct RunOptions {
     pub rdl_exe: PathBuf,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FraudManifest {
     /// Always `"fraud"`; `rdl bench report` uses it to recognise the directory.
     pub kind: String,
@@ -716,9 +716,6 @@ pub fn read_check_rows(dir: &Path) -> Result<Vec<CheckRow>> {
     Ok(r.deserialize().collect::<std::result::Result<_, _>>()?)
 }
 
-/// Unused-store guard: make the percentiles type part of the public surface for reports.
-pub type StagePercentiles = Vec<(String, Percentiles)>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +764,7 @@ mod tests {
 
     #[test]
     fn broker_kinds_map_to_compose_services() {
+        use crate::config::BrokerKind;
         assert_eq!(BrokerKind::Redpanda.service(), "redpanda");
         assert_eq!(BrokerKind::Kafka.service(), "kafka");
     }

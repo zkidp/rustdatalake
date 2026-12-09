@@ -4639,6 +4639,7 @@ dependencies = [
  "parquet",
  "rdl-bench",
  "rdl-common",
+ "rdl-fraud",
  "rdl-init",
  "rdl-loader",
  "rdl-migrate",
