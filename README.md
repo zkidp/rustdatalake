@@ -212,7 +212,7 @@ rdl down --volumes --yes
 
 `rdl migrate` moves Iceberg tables registered in a Hive Metastore (HMS) and stored on S3-compatible storage (MinIO or any S3 endpoint) into rustdatalake: it copies every file a table references to RustFS under the same bucket and key, registers the table in Lakekeeper with its snapshot history unchanged, and validates the result. It never writes to the source metastore or storage. The design is [docs/MIGRATION.md](docs/MIGRATION.md).
 
-**Not migrated:** non-Iceberg Hive tables (Parquet/ORC/text), Hive views and Iceberg views. `rdl migrate plan` lists each of them with the reason, and convert-to-Iceberg hints for tables; see [docs/MIGRATION.md](docs/MIGRATION.md) for the full list of blocked reasons. Rewriting paths (moving tables to another bucket or prefix) and HDFS sources are coming in a later release.
+**Not migrated:** non-Iceberg Hive tables (Parquet/ORC/text), Hive views and Iceberg views. `rdl migrate plan` lists each of them with the reason, and convert-to-Iceberg hints for tables; see [docs/MIGRATION.md](docs/MIGRATION.md) for the full list of blocked reasons. HDFS sources are coming in a later release.
 
 **Source credentials** are read only from environment variables, never from the command line, and are never written to the plan or journal:
 
@@ -223,6 +223,20 @@ rdl down --volumes --yes
 | `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | Source S3 session token (optional) |
 
 Tables whose paths use `s3a://` or `s3n://` need `--allow-alternative-schemes` on both `plan` and `run`; `run` then sets `allow-alternative-protocols: true` on the target warehouse. Lakekeeper only accepts that change together with the storage credential, so `rdl` re-sends its own RustFS credential from `deploy/.env`, and only for a warehouse on the configured RustFS endpoint.
+
+**Changing the bucket or prefix.** By default every file keeps its bucket and key. To move tables, give `--map-prefix SRC=DST` to `plan` (repeatable; the longest matching `SRC` wins, matched by whole path segment, so `s3://lake/wh` does not cover `s3://lake/wh2`). `SRC` may be `s3://`, `s3a://` or `s3n://` (`hdfs://` is accepted but not readable yet); `DST` must be an `s3://` prefix. The mappings are stored in the plan, so `run`, `validate` and `status` need no extra option.
+
+```bash
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 \
+  --map-prefix s3://lake/hms-warehouse=s3://lake2/migrated --out migrate-plan.json
+```
+
+```powershell
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 `
+  --map-prefix s3://lake/hms-warehouse=s3://lake2/migrated --out migrate-plan.json
+```
+
+Tables whose paths change get `action: rewrite`: metadata.json files, manifest lists, manifests and position delete files are rewritten with the new paths (and read back and compared with the source before anything is registered), while data files, equality delete files and statistics files are copied byte-for-byte to the new keys. A target bucket other than `lake` is created together with a Lakekeeper warehouse of the same name (query it with `RDL_WAREHOUSE=lake2 rdl sql ...`). With any mapping, every path a table references must be under some `SRC`, or the table is `blocked: unmapped-path`; add an identity rule such as `--map-prefix s3://lake/other=s3://lake/other` to copy such a table unchanged. Rewriting format-version 3 tables and position delete files that store deleted rows (`row` column) is not supported (`blocked: rewrite-unsupported:...`). An interrupted run resumes: rewritten objects carry `x-amz-meta-rdl-migrate-source` and `x-amz-meta-rdl-migrate-table-uuid`, and only an object with this table's markers is reused; anything else at that key blocks the table as `target-object-conflict` and is never overwritten. A `resync` rewrites only the new metadata files, manifest lists and manifests.
 
 **Cutover** (the source keeps serving until step 8; replace the host names with yours):
 
@@ -284,7 +298,7 @@ rdl migrate status migrate-plan.json
 | Command | `0` | `1` | `2` |
 | --- | --- | --- | --- |
 | `rdl migrate plan` | Plan written | Error | `--fail-on-skipped` and some table is non-Iceberg or a view |
-| `rdl migrate run` | Every `ready` / `resync` table completed | Error | Some table is `blocked`, `stale` or `diverged`; the others completed |
+| `rdl migrate run` | Every `ready` / `resync` table completed | Error, or a rewritten file failed its read-back check (that table is `failed` and not registered) | Some table is `blocked`, `stale` or `diverged`; the others completed |
 | `rdl migrate validate` | Every migrated table and query matches | Any difference or read failure, or an error | — |
 | `rdl migrate status` | Status printed (read-only) | Error | — |
 
