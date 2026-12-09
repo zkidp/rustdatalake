@@ -255,13 +255,39 @@ pub fn check_manifest(
     let name = &source_entry.manifest_path;
     let fail = |what: String| Err(RewriteError::Check(format!("manifest {name}: {what}")));
     let (sm, tm) = (source.metadata(), target.metadata());
-    if sm.format_version() != tm.format_version()
-        || sm.content() != tm.content()
-        || sm.schema_id() != tm.schema_id()
-        || sm.schema() != tm.schema()
-        || sm.partition_spec() != tm.partition_spec()
-    {
-        return fail("manifest metadata (format, content, schema, partition spec) differs".into());
+    if sm.format_version() != tm.format_version() || sm.content() != tm.content() {
+        return fail(format!(
+            "format version or content differs: {:?}/{:?} != {:?}/{:?}",
+            sm.format_version(),
+            sm.content(),
+            tm.format_version(),
+            tm.content()
+        ));
+    }
+    if sm.schema_id() != tm.schema_id() {
+        return fail(format!(
+            "schema id {} != {}",
+            sm.schema_id(),
+            tm.schema_id()
+        ));
+    }
+    if sm.schema() != tm.schema() {
+        return fail(format!(
+            "schema differs:
+  source {:?}
+  rewritten {:?}",
+            sm.schema(),
+            tm.schema()
+        ));
+    }
+    if sm.partition_spec() != tm.partition_spec() {
+        return fail(format!(
+            "partition spec differs:
+  source {:?}
+  rewritten {:?}",
+            sm.partition_spec(),
+            tm.partition_spec()
+        ));
     }
     if source.entries().len() != target.entries().len() {
         return fail(format!(
