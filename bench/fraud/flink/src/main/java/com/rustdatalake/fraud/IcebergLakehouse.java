@@ -103,7 +103,6 @@ public final class IcebergLakehouse {
         TableLoader tableLoader = TableLoader.fromCatalog(loader, id);
         IcebergSink.forRowData(rows)
                 .tableLoader(tableLoader)
-                .uidPrefix("iceberg-txn")
                 .append();
     }
 
@@ -143,7 +142,6 @@ public final class IcebergLakehouse {
         TableLoader tableLoader = TableLoader.fromCatalog(loader, id);
         IcebergSink.forRowData(rows)
                 .tableLoader(tableLoader)
-                .uidPrefix("iceberg-decisions")
                 .append();
     }
 
@@ -181,7 +179,6 @@ public final class IcebergLakehouse {
         TableLoader tableLoader = TableLoader.fromCatalog(loader, id);
         IcebergSink.forRowData(rows)
                 .tableLoader(tableLoader)
-                .uidPrefix("iceberg-transfer")
                 .append();
     }
 }

@@ -108,12 +108,10 @@ public final class RedisSink implements Sink<RedisRecord> {
                 throw new IOException("Timed out awaiting Redis pipeline flush (" + futures.size() + " commands)");
             }
             for (RedisFuture<String> f : futures) {
-                if (f.isCompletedExceptionally()) {
-                    try {
-                        f.get();
-                    } catch (Exception e) {
-                        throw new IOException("Redis SETEX failed", e);
-                    }
+                try {
+                    f.get();
+                } catch (Exception e) {
+                    throw new IOException("Redis SETEX failed", e);
                 }
             }
         }
