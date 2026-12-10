@@ -18,7 +18,7 @@ x-rw-env: &rw-env
 x-lakekeeper-env: &lakekeeper-env
   LAKEKEEPER__PG_DATABASE_URL_READ: "postgresql://${RDL_FRAUD_PG_USER:-rdl}:${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}@postgres:5432/lakekeeper"
   LAKEKEEPER__PG_DATABASE_URL_WRITE: "postgresql://${RDL_FRAUD_PG_USER:-rdl}:${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}@postgres:5432/lakekeeper"
-  LAKEKEEPER__PG_ENCRYPTION_KEY: ${RDL_FRAUD_LK_KEY:-00000000000000000000000000000000}
+  LAKEKEEPER__PG_ENCRYPTION_KEY: "${RDL_FRAUD_LK_KEY:-rdlfraudbenchpgencryptionkey0000}"
   LAKEKEEPER__AUTHZ_BACKEND: allowall
 
 services:
