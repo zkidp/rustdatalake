@@ -23,7 +23,7 @@ use chrono::NaiveDateTime;
 
 use super::{
     fnv63, parse_cents,
-    replay::{ReplayRow, Retime, offset_us},
+    replay::{Compression, ReplayRow, Retime},
 };
 use crate::{
     FraudError, Result,
@@ -109,9 +109,9 @@ pub fn parse<R: Read>(r: R) -> Result<Vec<ReplayRow<Transfer>>> {
     Ok(out)
 }
 
-/// Two passes over a possibly large file: the first finds the row count and time span (which
-/// define the native rate), the second keeps only rows whose compressed offset falls inside
-/// the run. Memory is bounded by the replayed prefix, not the file.
+/// Two passes over a possibly large file (rows are not in time order): the first collects the
+/// timestamps to plan the compression (see `replay::Compression`), the second keeps only the
+/// rows that fall inside the run. Memory holds the timestamps plus the replayed rows.
 pub fn read_for_replay(
     path: &Path,
     rate: f64,
@@ -122,58 +122,50 @@ pub fn read_for_replay(
             File::open(path).map_err(|e| FraudError::io(path, e))?,
         ))
     };
-    let (mut n, mut t0, mut t1) = (0u64, i64::MAX, i64::MIN);
+    let mut times = Vec::new();
     for (i, rec) in reader(open()?).records().enumerate() {
         let rec = rec?;
-        let t = parse_time(rec.get(0).unwrap_or(""))
-            .ok_or_else(|| FraudError::Data(format!("IBM AML row {}: invalid Timestamp", i + 2)))?;
-        n += 1;
-        t0 = t0.min(t);
-        t1 = t1.max(t);
+        times.push(parse_time(rec.get(0).unwrap_or("")).ok_or_else(|| {
+            FraudError::Data(format!("IBM AML row {}: invalid Timestamp", i + 2))
+        })?);
     }
-    if n == 0 {
-        return Err(FraudError::Data(format!("{} is empty", path.display())));
-    }
-    replay_rows(reader(open()?), n, t0, t1 - t0, rate, duration_us)
+    times.sort_unstable();
+    let plan = Compression::plan(&times, rate, duration_us)?;
+    drop(times);
+    replay_rows(reader(open()?), plan, duration_us)
 }
 
 fn replay_rows<R: Read>(
     mut rd: csv::Reader<R>,
-    n: u64,
-    t0: i64,
-    span: i64,
-    rate: f64,
+    plan: Compression,
     duration_us: u64,
 ) -> Result<Vec<Scheduled<Transfer>>> {
-    let mut kept: Vec<(u64, usize, ReplayRow<Transfer>)> = Vec::new();
+    let mut kept: Vec<(usize, ReplayRow<Transfer>)> = Vec::new();
     for (i, rec) in rd.records().enumerate() {
-        let rec = rec?;
-        let row = parse_row(&rec, i + 2)?;
-        let off = if span > 0 {
-            offset_us(row.orig_ms, t0, n, span, rate)
-        } else {
-            (i as f64 * 1e6 / rate) as u64
-        };
-        if off < duration_us {
-            kept.push((off, i, row));
+        let row = parse_row(&rec?, i + 2)?;
+        if row.orig_ms <= plan.t_end {
+            kept.push((i, row));
         }
     }
-    kept.sort_by_key(|(off, i, _)| (*off, *i));
-    Ok(kept
-        .into_iter()
-        .enumerate()
-        .map(|(seq, (off, _, mut row))| {
-            let id = seq as i64 + 1;
-            row.event.set_id(id);
-            row.event.set_time((off / 1000) as i64);
-            row.label.id = id;
-            Scheduled {
-                offset_us: off,
-                event: row.event,
-                label: row.label,
-            }
-        })
-        .collect())
+    // Time order; ties keep file order.
+    kept.sort_by_key(|(i, r)| (r.orig_ms, *i));
+    let mut out = Vec::with_capacity(kept.len());
+    for (rank, (_, mut row)) in kept.into_iter().enumerate() {
+        let off = plan.offset_us(row.orig_ms, rank);
+        if off >= duration_us {
+            break;
+        }
+        let id = rank as i64 + 1;
+        row.event.set_id(id);
+        row.event.set_time((off / 1000) as i64);
+        row.label.id = id;
+        out.push(Scheduled {
+            offset_us: off,
+            event: row.event,
+            label: row.label,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -209,11 +201,14 @@ mod tests {
     #[test]
     fn replay_prefix_is_time_ordered_and_bounded() -> Result<()> {
         let all = parse(SAMPLE.as_bytes())?;
-        let t0 = all.iter().map(|r| r.orig_ms).min().unwrap_or(0);
-        let t1 = all.iter().map(|r| r.orig_ms).max().unwrap_or(0);
-        // 20 rows over 60 min; at 1 event/s the replay lasts ~20 s. Keep the first 10 s.
-        let out = replay_rows(reader(SAMPLE.as_bytes()), 20, t0, t1 - t0, 1.0, 10_000_000)?;
-        assert!(!out.is_empty() && out.len() < 20);
+        let mut times: Vec<i64> = all.iter().map(|r| r.orig_ms).collect();
+        times.sort_unstable();
+        // 20 rows (file not in time order); 10 s at 1 event/s needs 10 rows.
+        let plan = Compression::plan(&times, 1.0, 10_000_000)?;
+        let out = replay_rows(reader(SAMPLE.as_bytes()), plan, 10_000_000)?;
+        assert!(!out.is_empty() && out.len() <= 10, "{} rows", out.len());
+        // Earliest row (00:00) first even though it is the third line of the file.
+        assert_eq!(out[0].label.original_id.ends_with("/09/01 00:00"), true);
         assert!(out.windows(2).all(|w| w[0].offset_us <= w[1].offset_us));
         assert_eq!(out[0].event.transfer_id, 1);
         assert_eq!(out[0].offset_us, 0);

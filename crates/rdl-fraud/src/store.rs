@@ -153,9 +153,17 @@ pub struct RedisStore {
 impl RedisStore {
     pub async fn connect(url: &str, pool: usize) -> Result<Self> {
         let client = redis::Client::open(url)?;
+        // redis-rs defaults to a 500 ms response timeout, which turns slow lookups under load into
+        // errors. The benchmark records slow requests as slow; the HTTP client timeout is the only
+        // limit.
+        let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
         let mut conns = Vec::with_capacity(pool.max(1));
         for _ in 0..pool.max(1) {
-            conns.push(client.get_multiplexed_async_connection().await?);
+            conns.push(
+                client
+                    .get_multiplexed_async_connection_with_config(&config)
+                    .await?,
+            );
         }
         Ok(Self {
             conns: Arc::new(conns),

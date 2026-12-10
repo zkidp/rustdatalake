@@ -308,11 +308,12 @@ pub async fn wait_settled(
 }
 
 /// `min(n, len)` evenly spaced transactions (index `i * len / n`, offset order), probe
-/// accounts excluded.
+/// transactions excluded (by `txn_id`: replayed datasets use real account numbers, which can be
+/// larger than the probe account range).
 pub fn offline_sample(txns: &[Txn], n: usize) -> Vec<Txn> {
     let pool: Vec<&Txn> = txns
         .iter()
-        .filter(|t| t.account_id < crate::source::synthetic::PROBE_ACCOUNT_BASE)
+        .filter(|t| t.txn_id < crate::source::synthetic::PROBE_TXN_ID_BASE)
         .collect();
     if pool.is_empty() || n == 0 {
         return Vec::new();
@@ -628,5 +629,35 @@ mod tests {
         assert_eq!(offline_sample(&txns, 10_000), s);
         let small = offline_sample(&txns[..10], 10_000);
         assert_eq!(small.len(), 10);
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    /// Sparkov account numbers are far above the probe account range; only probe transactions
+    /// (by id) are excluded.
+    #[test]
+    fn large_account_numbers_are_sampled_probe_txns_are_not() {
+        let mk = |id: i64, account: i64| Txn {
+            txn_id: id,
+            event_time: 0,
+            account_id: account,
+            merchant_id: 0,
+            category: String::new(),
+            amount_cents: 1,
+            city_id: 0,
+            device_id: 0,
+            channel: String::new(),
+        };
+        let probe = crate::source::synthetic::PROBE_TXN_ID_BASE;
+        let txns = vec![
+            mk(1, 4_992_346_398_065_154_184),
+            mk(probe, crate::source::synthetic::PROBE_ACCOUNT_BASE),
+            mk(2, 60_416_207_185),
+        ];
+        let s = offline_sample(&txns, 10);
+        assert_eq!(s.iter().map(|t| t.txn_id).collect::<Vec<_>>(), [1, 2]);
     }
 }
