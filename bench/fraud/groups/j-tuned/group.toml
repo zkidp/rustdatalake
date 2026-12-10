@@ -1,0 +1,29 @@
+# Spark 4.1.4 Structured Streaming tuned baseline (Stack J, Redpanda + Redis + HMS/MinIO).
+# Tuning: RocksDBStateStoreProvider (with changelog checkpointing & bounded memory),
+# trigger(processingTime = 0 ms), shuffle partitions = 2x stack vCPU (4 on rdl-dev2 / 8 on rdl-dev3),
+# maxOffsetsPerTrigger = 10000, KryoSerializer, spark.ui.enabled = false.
+name = "j-tuned"
+description = "Spark 4.1.4 Structured Streaming tuned config (RocksDB state store, 0s trigger, CPU-sized shuffle partitions, Redpanda + Redis + Iceberg HMS)"
+workloads = ["w1", "w2"]
+broker = "redpanda"
+feature_store = "redis"
+store_url = "redis://127.0.0.1:6379"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+setup = [
+  [
+    "docker", "compose", "-p", "rdl-fraud",
+    "-f", "../../compose.yaml", "-f", "compose.yaml",
+    "--profile", "redpanda", "--profile", "redis",
+    "exec", "-T", "spark", "/bin/bash", "-c",
+    "touch /tmp/start-spark && deadline=$((SECONDS+180)); while [ ! -f /tmp/spark-ready ]; do kill -0 1 2>/dev/null || { echo 'spark process exited before ready' >&2; exit 1; }; [ $SECONDS -ge $deadline ] && { echo 'timed out waiting for spark-ready' >&2; exit 1; }; sleep 1; done"
+  ],
+]
+
+[env]
+RDL_FRAUD_GROUP = "j-tuned"
+RDL_SPARK_MODE = "tuned"
+RDL_SPARK_TRIGGER_MS = "0"
+RDL_SPARK_MAX_OFFSETS_PER_TRIGGER = "10000"
+RDL_SPARK_LAKE_TRIGGER_SECS = "60"

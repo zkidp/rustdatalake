@@ -1,6 +1,6 @@
 # Draft Upstream Issue — `risingwavelabs/risingwave`
 
-> **Status:** Draft ready (do not post automatically; for developer review).
+> **Status:** Submitted 2026-12-11 as [risingwavelabs/risingwave#28380](https://github.com/risingwavelabs/risingwave/issues/28380). Before posting, the minimal reproduction was re-run on a fresh `risingwave single_node` v3.1.2 container and the Actual Behavior section was replaced with that verified output.
 > **Duplicate check (2026-12-10):** Searched `risingwavelabs/risingwave` issues/PRs for `IndexSelectionRule`, `index selection distribution`, `index distributed by`, and `index distribution_key`. Found [#27127](https://github.com/risingwavelabs/risingwave/issues/27127) (scan-level index selection ignoring `required_order`), [#19321](https://github.com/risingwavelabs/risingwave/issues/19321) (`ORDER BY` as MV distribution key), and [#5645](https://github.com/risingwavelabs/risingwave/issues/5645) (closed RFC adding `DISTRIBUTED BY` for indexes), none of which cover `IndexSelectionRule` ignoring an index's narrower distribution key (single-vnode pruning) when the primary table and covering index share the same order-key prefix. Confirmed still present on `main` (`9fc243803f06681b4d3ade859067512df6fe91de`).
 
 ---

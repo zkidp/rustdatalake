@@ -80,7 +80,7 @@ jobs:
           RDL_IT_LOG_DIR: ${{ runner.temp }}/rdl-container-logs
         # Keep this skip list in sync with the manual-only list in AGENTS.md ("仅在 `rdl-dev` 上手动运行的集成测试").
         # `--skip` matches substrings: `it_migrate` also skips it_migrate_validate and it_migrate_rewrite.
-        run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_objstore_perf --skip it_compaction_run_once --skip it_compaction_daemon --skip it_migrate --skip it_fraud_ref --skip it_fraud_risingwave --skip it_fraud_flink --skip it_catalog_rest
+        run: cargo test -- --ignored --test-threads=1 --skip it_scan_perf --skip it_objstore_perf --skip it_compaction_run_once --skip it_compaction_daemon --skip it_migrate --skip it_fraud_ref --skip it_fraud_risingwave --skip it_fraud_spark --skip it_fraud_flink --skip it_catalog_rest
       - name: Collect container logs on failure
         if: failure()
         env:
