@@ -49,6 +49,9 @@
 |  | T40 互通矩阵 | T39 | 代理，需平台账号 | Databricks、Snowflake 优先，三个方向 × 八类用例 |
 |  | T41 托管服务批量成本对比 | T38、T40 | 代理，花钱 | 银行作业 SF10/SF100，按账单比每次作业花费 |
 |  | T42 托管服务实时对照 | T37、T41 | 代理，花钱 | 托管 Flink、Databricks 实时模式 |
+| **上游贡献** | T43 RustFS：STS 会话策略接受标准 KMS ARN | 无 | 代理准备，**开发者审阅后推送并开 PR** | 修 [rustfs#10245](https://github.com/rustfs/rustfs/issues/10245)，本地分支 + PR 描述草稿 |
+|  | T44 Arroyo：Iceberg sink 的 path-style 与 STS token | 无 | 同上 | 修 [arroyo#1244](https://github.com/ArroyoSystems/arroyo/issues/1244) 第 1、2 点 |
+|  | T45 Iceberg：Flink 2.x 文档的 Hive 连接器 404 | 无 | 同上 | 直接提文档 PR（替代跟踪表第 14 行的 issue 草稿） |
 
 ## 依赖与并行
 
