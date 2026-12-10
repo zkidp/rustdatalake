@@ -27,8 +27,10 @@ setup = [
 ]
 
 [env]
-RW_BARRIER_INTERVAL_MS = "100"
-RW_CHECKPOINT_FREQUENCY = "10"
+# 250 ms barrier + checkpoint every 4 barriers avoids barrier queuing on 2-4 vCPUs while
+# keeping freshness p50 < 1 s and S3 checkpoint cadence at ~1 s.
+RW_BARRIER_INTERVAL_MS = "250"
+RW_CHECKPOINT_FREQUENCY = "4"
 RW_ICEBERG_COMMIT_INTERVAL = "30"
 
 [[ready]]

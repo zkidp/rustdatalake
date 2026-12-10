@@ -99,6 +99,7 @@ fn fraud_risingwave_groups_and_profiles_parse() -> Result<()> {
         "00_tune.sql",
         "01_sources.sql",
         "02_views.sql",
+        "02b_tuned_index.sql",
         "03_lakehouse_sinks.sql",
         "04_redis_sinks.sql",
     ] {

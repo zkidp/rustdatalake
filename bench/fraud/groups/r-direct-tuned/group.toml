@@ -1,6 +1,6 @@
 # T34 RisingWave direct-query group with tuned low-latency streaming and cache settings.
 name = "r-direct-tuned"
-description = "RisingWave v3.1.2 direct PG point lookups (tuned: 100 ms barrier, checkpoint freq 10, matched parallelism & cache split)"
+description = "RisingWave v3.1.2 direct PG point lookups (tuned: 250 ms barrier, checkpoint freq 4, single-vnode index view, matched parallelism & cache split)"
 workloads = ["w1", "w2"]
 broker = "redpanda"
 feature_store = "pg"
@@ -21,14 +21,15 @@ setup = [
     "-e", "RDL_FRAUD_STRUCTURING_MIN_COUNT",
     "-e", "RW_ICEBERG_COMMIT_INTERVAL",
     "postgres", "sh", "-ec",
-    "psql -v ON_ERROR_STOP=1 -h risingwave-frontend -p 4566 -U root -d dev -v barrier_interval_ms=\"$RW_BARRIER_INTERVAL_MS\" -v checkpoint_frequency=\"$RW_CHECKPOINT_FREQUENCY\" -v broker=\"$RDL_FRAUD_BROKER\" -v fan_in=\"$RDL_FRAUD_FAN_IN_MIN_SENDERS\" -v fan_out=\"$RDL_FRAUD_FAN_OUT_MIN_RECEIVERS\" -v structuring_min=\"$RDL_FRAUD_STRUCTURING_MIN_CENTS\" -v structuring_max=\"$RDL_FRAUD_STRUCTURING_MAX_CENTS\" -v structuring_cnt=\"$RDL_FRAUD_STRUCTURING_MIN_COUNT\" -v iceberg_commit_interval=\"$RW_ICEBERG_COMMIT_INTERVAL\" -f /sql/00_tune.sql -f /sql/01_sources.sql -f /sql/02_views.sql -f /sql/03_lakehouse_sinks.sql",
+    "psql -v ON_ERROR_STOP=1 -h risingwave-frontend -p 4566 -U root -d dev -v barrier_interval_ms=\"$RW_BARRIER_INTERVAL_MS\" -v checkpoint_frequency=\"$RW_CHECKPOINT_FREQUENCY\" -v broker=\"$RDL_FRAUD_BROKER\" -v fan_in=\"$RDL_FRAUD_FAN_IN_MIN_SENDERS\" -v fan_out=\"$RDL_FRAUD_FAN_OUT_MIN_RECEIVERS\" -v structuring_min=\"$RDL_FRAUD_STRUCTURING_MIN_CENTS\" -v structuring_max=\"$RDL_FRAUD_STRUCTURING_MAX_CENTS\" -v structuring_cnt=\"$RDL_FRAUD_STRUCTURING_MIN_COUNT\" -v iceberg_commit_interval=\"$RW_ICEBERG_COMMIT_INTERVAL\" -f /sql/00_tune.sql -f /sql/01_sources.sql -f /sql/02_views.sql -f /sql/02b_tuned_index.sql -f /sql/03_lakehouse_sinks.sql",
   ],
 ]
 
 [env]
-# 100 ms barrier cuts freshness ~10x; checkpoint every 10 barriers keeps S3 checkpointing at ~1 s.
-RW_BARRIER_INTERVAL_MS = "100"
-RW_CHECKPOINT_FREQUENCY = "10"
+# 250 ms barrier cuts freshness ~4x without triggering barrier queuing across 11 fragments;
+# checkpoint every 4 barriers keeps S3 checkpointing at ~1 s.
+RW_BARRIER_INTERVAL_MS = "250"
+RW_CHECKPOINT_FREQUENCY = "4"
 # 1 checkpoint/s * 30 = ~30 s Iceberg snapshot commit cadence (same as r-direct-default).
 RW_ICEBERG_COMMIT_INTERVAL = "30"
 
