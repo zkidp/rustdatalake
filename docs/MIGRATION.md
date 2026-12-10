@@ -190,11 +190,11 @@ metadata-log 中的历史 metadata.json 不是读表所必需的，按“尽力�
 **与 Java `RewriteTablePath` 的不同之处：**
 
 1. **改写的新文件名。** 每个改写生成的文件在目标前缀下沿用原相对路径和文件名，这和 Java 一样。因为前缀变了，所以每个文件的绝对路径都是新的：工具从不写源，目标上已存在的对象按 D6 处理，不覆盖。
-2. **position delete 的 `referenced_data_file`。** 只要它有值、并且落在某个 SRC 之下，就映射。Java 1.12 只对 DV 这样做。v2 的 position delete 如果带了这个字段而不改写，就会指向旧路径。T31 要用 Spark 写出的 MoR 表确认这一点；确认是 Java 的问题后，起草上游 issue。
-3. **增量改写时沿用旧 manifest 的长度。** 新快照的 manifest list 里有一些 manifest 在前一次运行时已经改写过，它们的 `manifest_length` 要取目标上实际对象的长度（先 HEAD 一次，或者从日志里取），不能沿用源长度。Java 增量模式对这类 manifest 沿用源长度，T31 要验证这是否会导致读错；如果会，起草上游 issue。
+2. **position delete 的 `referenced_data_file`。** 只要它有值、并且落在某个 SRC 之下，就映射。Java 1.12 只对 DV 这样做。v2 的 position delete 如果带了这个字段而不改写，就会指向旧路径。**T31 核实（Spark 4.1.4 / Iceberg 1.12.0）：对 Spark 写的表不成立。** Spark 对 v2 MoR 表（DELETE + UPDATE）写出的 position delete 条目 `referenced_data_file` 为空，`rewrite_table_path` 之后也为空，不存在指向旧前缀的情况，因此不起草上游 issue。rdl 对有值的情况仍照常映射（单元测试覆盖），以防其他写入方写了这个字段。
+3. **增量改写时沿用旧 manifest 的长度。** 新快照的 manifest list 里有一些 manifest 在前一次运行时已经改写过，它们的 `manifest_length` 要取目标上实际对象的长度（先 HEAD 一次，或者从日志里取），不能沿用源长度。Java 增量模式对这类 manifest 沿用源长度，T31 要验证这是否会导致读错；如果会，起草上游 issue。**T31 调查：未复现，结论待定。** 对 `mig.orders_mor` 以 INSERT 之后的版本为 `start_version` 跑增量 `rewrite_table_path`，新 manifest list 中的 3 个 manifest 在这次增量运行中全部被重新改写，长度等于全量改写后的长度（如 7031，源 7032），没有出现沿用源长度的 manifest，所以既未证实也未否定，不起草上游 issue。rdl 按本点实现：已改写的 manifest 长度取目标上的实际长度（集成测试第 10 步覆盖）。
 4. **position delete 带 `row` 列：** 标为 `blocked: rewrite-unsupported:pos-delete-row-data`，而不是运行时报错。
 5. **格式版本 3：** 需要改写时，标为 `blocked: rewrite-unsupported:format-v3`。原因有两个：一是 v3 的 `ManifestListWriter` 会为没有 `first_row_id` 的 data manifest 分配行 id，有改变 row lineage 的风险；二是 DV 的改写没有 e2e 覆盖。v3 表在恒等映射下照常复制。
-6. **v1 表的 EXISTING 条目：** 公开的 `add_existing_file` 要求条目带文件序列号，而 v1 条目没有。T31 先实测：如果写不出与源等价的 v1 manifest，v1 表就标为 `blocked: rewrite-unsupported:format-v1`，在报告里说明，并起草 iceberg-rust 上游 issue。不要绕开公开 API 自己拼 Avro。
+6. **v1 表的 EXISTING 条目：** 公开的 `add_existing_file` 要求条目带文件序列号，而 v1 条目没有。T31 先实测：如果写不出与源等价的 v1 manifest，v1 表就标为 `blocked: rewrite-unsupported:format-v1`，在报告里说明，并起草 iceberg-rust 上游 issue。不要绕开公开 API 自己拼 Avro。**T31 核实：可以写出等价的 v1 manifest，不启用 `format-v1`。** iceberg-rust 0.11 解析 v1 条目时把两个序列号都读成 0，按这个值传给 `add_existing_file` 即可；v1 manifest 的 schema 不含序列号，写出的文件读回后与源一致。Spark 用 `rewrite_manifests` 加分区删除产生的 v1 表（EXISTING 3 条、DELETED 1 条）改写后通过读回检查，`rdl sql` 和 Iceberg Java 的行数都与源相同。
 
 **正确性检查（改写器内建，不依赖 T28）：**
 

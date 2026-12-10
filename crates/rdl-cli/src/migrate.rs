@@ -1,4 +1,4 @@
-//! `rdl migrate plan` / `run` / `validate` / `status` (docs/MIGRATION.md; task cards T27, T28).
+//! `rdl migrate plan` / `run` / `validate` / `status` (docs/MIGRATION.md; task cards T27, T28, T31).
 
 use std::{
     fmt::Write as _,
@@ -12,7 +12,8 @@ use rdl_common::Config;
 use rdl_migrate::{
     Plan, PlanOptions, RunOptions, RunReport, RunStatus, TableStatus,
     filter::{Filters, parse_namespace_map},
-    plan::{Context, TablePlan, build_plan},
+    mapping::parse_map_prefixes,
+    plan::{Action, Context, TablePlan, build_plan},
     run::{MULTIPART_THRESHOLD, PART_SIZE, journal_path, run_plan},
     source::{SourceSpec, TableSource},
     status::{StatusContext, StatusReport, plan_status},
@@ -71,6 +72,11 @@ struct PlanArgs {
     /// Put tables of Hive database DB into Lakekeeper namespace NS; repeatable.
     #[arg(long, value_name = "DB=NS")]
     namespace_map: Vec<String>,
+    /// Map paths under SRC (s3://, s3a://, s3n:// or hdfs://) to DST (s3://BUCKET[/PREFIX]),
+    /// rewriting metadata, manifests and position deletes; repeatable, longest SRC wins.
+    /// With any mapping, every path of a table must be under some SRC.
+    #[arg(long, value_name = "SRC=DST")]
+    map_prefix: Vec<String>,
     /// Where to write the plan.
     #[arg(long, value_name = "FILE", default_value = "migrate-plan.json")]
     out: PathBuf,
@@ -212,6 +218,7 @@ async fn plan(root: &Path, args: PlanArgs) -> Result<u8> {
         },
         namespace_map: parse_namespace_map(&args.namespace_map)?,
         allow_alternative_schemes: args.allow_alternative_schemes,
+        mappings: parse_map_prefixes(&args.map_prefix).map_err(anyhow::Error::msg)?,
     };
     let credentials = SourceCredentials::from_env()?;
     let config = Config::from_project(root).context("read lakehouse configuration")?;
@@ -604,6 +611,19 @@ fn table_detail(table: &TablePlan) -> String {
         .unwrap_or_default();
     match table.status {
         TableStatus::Blocked => table.reason.clone().unwrap_or_default(),
+        TableStatus::Ready | TableStatus::Resync | TableStatus::AlreadyMigrated
+            if table.action == Some(Action::Rewrite) =>
+        {
+            format!(
+                "rewrite: {} objects ({}), {} to rewrite ({} to rewrite now), {} to copy ({}){target}",
+                table.object_count,
+                human_bytes(table.total_bytes),
+                table.rewrite_count.unwrap_or(0),
+                table.objects_to_rewrite.unwrap_or(0),
+                table.objects_to_copy,
+                human_bytes(table.bytes_to_copy),
+            )
+        }
         TableStatus::Ready | TableStatus::Resync | TableStatus::AlreadyMigrated => format!(
             "{} objects ({}), {} to copy ({}){target}",
             table.object_count,
@@ -675,6 +695,21 @@ fn render_plan(plan: &Plan, out: &Path) -> String {
         plan.summary.objects_to_copy,
         human_bytes(plan.summary.bytes_to_copy),
     );
+    if !plan.mappings.is_empty() {
+        let rules: Vec<String> = plan
+            .mappings
+            .iter()
+            .map(|rule| format!("{}={}", rule.source, rule.target))
+            .collect();
+        let _ = writeln!(text, "Path mappings: {}", rules.join(", "));
+        let _ = writeln!(
+            text,
+            "Rewritten objects: {} ({} not on the target yet); read {} of position delete files to check the row column",
+            plan.summary.rewrite_objects,
+            plan.summary.objects_to_rewrite,
+            human_bytes(plan.summary.position_delete_bytes_read),
+        );
+    }
     let list = |items: &[String]| {
         if items.is_empty() {
             "none".to_owned()
@@ -757,6 +792,7 @@ fn run_status(status: RunStatus) -> &'static str {
         RunStatus::Stale => "stale",
         RunStatus::Blocked => "blocked",
         RunStatus::Skipped => "skipped",
+        RunStatus::Failed => "failed",
     }
 }
 
@@ -776,8 +812,29 @@ fn render_report(report: &RunReport) -> String {
         .max()
         .unwrap_or(0);
     for table in &tables {
+        let rewritten =
+            if table.objects_rewritten + table.rewritten_present + table.objects_to_rewrite > 0 {
+                format!(
+                    "; rewrote {} objects ({}), {} rewritten objects already present",
+                    table.objects_rewritten,
+                    human_bytes(table.bytes_rewritten),
+                    table.rewritten_present
+                )
+            } else {
+                String::new()
+            };
         let detail = match table.status {
-            RunStatus::Blocked | RunStatus::Stale => table.reason.clone().unwrap_or_default(),
+            RunStatus::Blocked | RunStatus::Stale | RunStatus::Failed => {
+                table.reason.clone().unwrap_or_default()
+            }
+            RunStatus::Planned if table.objects_to_rewrite > 0 => format!(
+                "would copy {} objects ({}) and rewrite {}, {} present; register: {}",
+                table.objects_to_copy,
+                human_bytes(table.bytes_to_copy),
+                table.objects_to_rewrite,
+                table.objects_present + table.rewritten_present,
+                table.register.as_deref().unwrap_or("none")
+            ),
             RunStatus::Planned => format!(
                 "would copy {} objects ({}), {} present; register: {}",
                 table.objects_to_copy,
@@ -786,7 +843,7 @@ fn render_report(report: &RunReport) -> String {
                 table.register.as_deref().unwrap_or("none")
             ),
             _ => format!(
-                "copied {} objects ({}), {} already present",
+                "copied {} objects ({}), {} already present{rewritten}",
                 table.objects_copied,
                 human_bytes(table.bytes_copied),
                 table.objects_present
@@ -829,6 +886,27 @@ fn render_report(report: &RunReport) -> String {
             report.objects_copied,
             human_bytes(report.bytes_copied),
             report.objects_present
+        );
+    }
+    if report.objects_rewritten + report.objects_to_rewrite > 0 {
+        let _ = writeln!(
+            text,
+            "{} {} objects{}",
+            if report.dry_run {
+                "Would rewrite"
+            } else {
+                "Rewrote"
+            },
+            if report.dry_run {
+                report.objects_to_rewrite
+            } else {
+                report.objects_rewritten
+            },
+            if report.dry_run {
+                String::new()
+            } else {
+                format!(" ({})", human_bytes(report.bytes_rewritten))
+            }
         );
     }
     if !report.warehouse_settings.is_empty() {

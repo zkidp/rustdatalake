@@ -17,7 +17,9 @@ use crate::{
     filter::Filters,
     inventory::{self, InventoryError, ObjectKind},
     location::{ObjectUri, SchemeClass},
+    mapping::PathMapping,
     props,
+    rewrite::{markers_match, position_delete},
     source::{SourceSpec, SourceTable, TableSource},
     store::{SourceS3Settings, SourceStore, TargetStore},
     target::{TargetCatalog, WarehouseInfo},
@@ -27,7 +29,7 @@ use crate::{
 pub const PLAN_FORMAT_VERSION: u32 = 1;
 const HEAD_CONCURRENCY: usize = 16;
 
-/// A `--map-prefix SRC=DST` rule (T31). Always empty in T27: identity mapping.
+/// A `--map-prefix SRC=DST` rule (T31; docs/MIGRATION.md D8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixMapping {
     pub source: String,
@@ -68,8 +70,11 @@ impl TableStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Action {
-    /// Identity-mapped byte copy (T31 adds `rewrite`).
+    /// Byte copy to the same paths (identity mapping, or every path maps to itself).
     Copy,
+    /// Path rewrite (T31): metadata, manifest lists, manifests and position deletes
+    /// are rewritten, everything else is copied byte-for-byte to the mapped key.
+    Rewrite,
 }
 
 /// Hive-level facts, reported for every table (and listed for non-Iceberg tables).
@@ -96,7 +101,8 @@ pub struct TargetRef {
     pub table: String,
 }
 
-/// One object to copy. `bucket`/`key` are on both sides (identity mapping).
+/// One object to copy or rewrite. `bucket`/`key` are on the source; on the target
+/// they are the same unless `target_path` is set (T31).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedObject {
     pub path: String,
@@ -104,6 +110,47 @@ pub struct PlannedObject {
     pub key: String,
     pub kind: ObjectKind,
     pub size: u64,
+    /// Mapped path on the target, when it differs from `path` (T31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Rewritten rather than copied byte-for-byte (T31).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrite: bool,
+    /// A position delete file (rewritten when the table is).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub position_delete: bool,
+}
+
+impl PlannedObject {
+    /// The path of this object on the target.
+    pub fn target_location(&self) -> &str {
+        self.target_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// Target bucket and key.
+    pub fn target_bucket_key(&self) -> (String, String) {
+        match self.target_path.as_deref().and_then(ObjectUri::parse) {
+            Some(uri) => (uri.authority, uri.key),
+            None => (self.bucket.clone(), self.key.clone()),
+        }
+    }
+
+    /// Execution phase of a rewritten table (MIGRATION.md "run 的执行顺序"): byte
+    /// copies, position deletes, manifests, manifest lists, previous metadata, current
+    /// metadata.json. Byte-copy tables use [`ObjectKind::phase`].
+    pub fn rewrite_phase(&self) -> u8 {
+        if !self.rewrite {
+            return 0;
+        }
+        match self.kind {
+            ObjectKind::DeleteFile | ObjectKind::DataFile => 1,
+            ObjectKind::Manifest => 2,
+            ObjectKind::ManifestList => 3,
+            ObjectKind::Statistics | ObjectKind::PartitionStatistics => 0,
+            ObjectKind::PreviousMetadata => 4,
+            ObjectKind::CurrentMetadata => 5,
+        }
+    }
 }
 
 /// A target object with the same key but different content.
@@ -114,6 +161,13 @@ pub struct ObjectConflict {
     pub target_size: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checksum_mismatch: bool,
+    /// Target path, when it differs from `path` (T31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// A rewritten object's key is taken by an object this tool did not write for
+    /// this table (missing or different D6 markers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign_object: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +218,18 @@ pub struct TablePlan {
     /// Some path uses `s3a://` or `s3n://` (migratable only with --allow-alternative-schemes).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alternative_scheme: bool,
+    /// Rewrite tables (T31): objects to rewrite and to copy byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbatim_count: Option<usize>,
+    /// Rewrite tables: objects to rewrite that are not on the target yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects_to_rewrite: Option<usize>,
+    /// Rewrite tables: bytes read from position delete files to check the `row`
+    /// column (footers, plus whole files that have the column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_delete_bytes_read: Option<u64>,
 }
 
 impl TablePlan {
@@ -202,6 +268,10 @@ impl TablePlan {
             missing_objects: Vec::new(),
             warnings: Vec::new(),
             alternative_scheme: false,
+            rewrite_count: None,
+            verbatim_count: None,
+            objects_to_rewrite: None,
+            position_delete_bytes_read: None,
         }
     }
 
@@ -246,6 +316,23 @@ pub struct Summary {
     pub bytes: u64,
     pub objects_to_copy: usize,
     pub bytes_to_copy: u64,
+    /// Objects of the migratable tables that are rewritten (T31), and of those the
+    /// ones not on the target yet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rewrite_objects: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub objects_to_rewrite: usize,
+    /// Bytes read from position delete files for the `row` column check (T31).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub position_delete_bytes_read: u64,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,9 +369,12 @@ impl Plan {
             ));
         }
         let plan: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
-        if !plan.mappings.is_empty() {
-            return Err("path mappings are not supported by this version (T31)".into());
-        }
+        let arguments: Vec<String> = plan
+            .mappings
+            .iter()
+            .map(|rule| format!("{}={}", rule.source, rule.target))
+            .collect();
+        crate::mapping::parse_map_prefixes(&arguments)?;
         Ok(plan)
     }
 }
@@ -298,6 +388,8 @@ pub struct PlanOptions {
     pub namespace_map: BTreeMap<String, String>,
     /// Accept `s3a://` / `s3n://` tables (T28).
     pub allow_alternative_schemes: bool,
+    /// `--map-prefix` rules (T31); empty means identity mapping.
+    pub mappings: Vec<PrefixMapping>,
 }
 
 /// Everything planning and running talk to.
@@ -361,12 +453,12 @@ pub async fn evaluate_target(
     })
 }
 
-/// Mapped metadata-log locations of `metadata` (identity mapping in T27).
-pub fn mapped_metadata_log(metadata: &TableMetadata) -> Vec<String> {
+/// Mapped metadata-log locations of `metadata` (D7); entries no rule covers are left out.
+pub fn mapped_metadata_log(metadata: &TableMetadata, mapping: &PathMapping) -> Vec<String> {
     metadata
         .metadata_log()
         .iter()
-        .map(|entry| entry.metadata_file.clone())
+        .filter_map(|entry| mapping.map(&entry.metadata_file))
         .collect()
 }
 
@@ -391,7 +483,16 @@ pub(crate) enum SourceClass {
     Iceberg(String),
 }
 
-pub(crate) fn classify_source(table: &SourceTable, allow_alternative: bool) -> SourceClass {
+/// Detail of `source-unreadable` for `hdfs://` sources covered by a mapping:
+/// reading HDFS comes with T32.
+pub const HDFS_NOT_SUPPORTED: &str =
+    "source-unreadable:hdfs source storage is not supported by this version (T32)";
+
+pub(crate) fn classify_source(
+    table: &SourceTable,
+    allow_alternative: bool,
+    mapping: &PathMapping,
+) -> SourceClass {
     if table.is_view() {
         return SourceClass::SkippedView;
     }
@@ -401,9 +502,24 @@ pub(crate) fn classify_source(table: &SourceTable, allow_alternative: bool) -> S
     let Some(location) = table.metadata_location() else {
         return SourceClass::Blocked("source-unreadable:no-metadata-location".into());
     };
-    match SchemeClass::of(location).blocked_reason_allowing(allow_alternative) {
-        Some(reason) => SourceClass::Blocked(reason),
-        None => SourceClass::Iceberg(location.to_owned()),
+    let class = SchemeClass::of(location);
+    if mapping.is_identity() {
+        return match class.blocked_reason_allowing(allow_alternative) {
+            Some(reason) => SourceClass::Blocked(reason),
+            None => SourceClass::Iceberg(location.to_owned()),
+        };
+    }
+    // With --map-prefix every path must be under some SRC (D8); covered s3a/s3n
+    // paths become s3:// on the target, so `alt-scheme` does not apply to them.
+    match class {
+        SchemeClass::Unsupported(_) => SourceClass::Blocked(
+            class
+                .blocked_reason()
+                .unwrap_or_else(|| "unsupported-scheme:none".into()),
+        ),
+        _ if !mapping.covers(location) => SourceClass::Blocked("unmapped-path".into()),
+        SchemeClass::Hdfs => SourceClass::Blocked(HDFS_NOT_SUPPORTED.into()),
+        _ => SourceClass::Iceberg(location.to_owned()),
     }
 }
 
@@ -481,6 +597,7 @@ impl TargetCache {
 
 /// Build a plan. Read-only on the source and the target.
 pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan> {
+    let mapping = PathMapping::new(&options.mappings);
     let mut cache = TargetCache::default();
     let mut create = TargetResources::default();
     let mut warehouse_settings = Vec::new();
@@ -500,7 +617,7 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
             // Dropped between listing and lookup: nothing to migrate.
             continue;
         };
-        let plan = plan_table(ctx, &mut cache, &options, &table).await?;
+        let plan = plan_table(ctx, &mut cache, &options, &mapping, &table).await?;
         if plan.status.is_migratable()
             && let Some(target) = &plan.target
         {
@@ -539,6 +656,9 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
             summary.bytes += table.total_bytes;
             summary.objects_to_copy += table.objects_to_copy;
             summary.bytes_to_copy += table.bytes_to_copy;
+            summary.rewrite_objects += table.rewrite_count.unwrap_or(0);
+            summary.objects_to_rewrite += table.objects_to_rewrite.unwrap_or(0);
+            summary.position_delete_bytes_read += table.position_delete_bytes_read.unwrap_or(0);
         }
     }
 
@@ -553,7 +673,7 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
         source_s3: options.source_s3,
         filters: options.filters,
         namespace_map: options.namespace_map,
-        mappings: Vec::new(),
+        mappings: options.mappings,
         allow_alternative_schemes: options.allow_alternative_schemes,
         warehouse_settings,
         create,
@@ -575,10 +695,12 @@ async fn plan_table(
     ctx: &Context<'_>,
     cache: &mut TargetCache,
     options: &PlanOptions,
+    mapping: &PathMapping,
     table: &SourceTable,
 ) -> Result<TablePlan> {
     let allow_alternative = options.allow_alternative_schemes;
-    let metadata_location = match classify_source(table, allow_alternative) {
+    let identity = mapping.is_identity();
+    let metadata_location = match classify_source(table, allow_alternative, mapping) {
         SourceClass::SkippedView => return Ok(TablePlan::new(table, TableStatus::SkippedView)),
         SourceClass::SkippedNonIceberg => {
             return Ok(TablePlan::new(table, TableStatus::SkippedNonIceberg));
@@ -592,7 +714,7 @@ async fn plan_table(
     };
     let mut plan = TablePlan::new(table, TableStatus::Ready);
     plan.action = Some(Action::Copy);
-    plan.mapped_metadata_location = Some(metadata_location.clone());
+    plan.mapped_metadata_location = mapping.map(&metadata_location);
 
     let metadata = match inventory::read_metadata(ctx.store, &metadata_location).await {
         Ok(metadata) => metadata,
@@ -609,36 +731,84 @@ async fn plan_table(
     if let Some(key) = props::first_rejected(metadata.properties().keys()) {
         return Ok(plan.block(format!("unsupported-property:{key}")));
     }
-    if let Some(reason) =
-        SchemeClass::of(metadata.location()).blocked_reason_allowing(allow_alternative)
+    if identity
+        && let Some(reason) =
+            SchemeClass::of(metadata.location()).blocked_reason_allowing(allow_alternative)
     {
         return Ok(plan.block(reason));
     }
 
-    let files = match inventory::enumerate(ctx.store, &metadata_location, &metadata).await {
-        Ok(files) => files,
+    let (files, tombstones) = match inventory::enumerate_with_tombstones(
+        ctx.store,
+        &metadata_location,
+        &metadata,
+    )
+    .await
+    {
+        Ok(enumerated) => enumerated,
         Err(error) => return Ok(plan.block(unreadable(error))),
     };
-    let worst = SchemeClass::worst(
+    let referenced = || {
         files
             .iter()
             .map(|file| file.path.as_str())
-            .chain([metadata.location(), metadata_location.as_str()]),
-    );
-    if let Some(reason) = worst.blocked_reason_allowing(allow_alternative) {
-        return Ok(plan.block(reason));
+            .chain([metadata.location(), metadata_location.as_str()])
+    };
+    let worst = SchemeClass::worst(referenced());
+    let rewrite = if identity {
+        if let Some(reason) = worst.blocked_reason_allowing(allow_alternative) {
+            return Ok(plan.block(reason));
+        }
+        plan.alternative_scheme = worst == SchemeClass::Alternative;
+        false
+    } else {
+        // D8: every referenced path must be under some SRC.
+        if let SchemeClass::Unsupported(_) = worst {
+            return Ok(plan.block(
+                worst
+                    .blocked_reason()
+                    .unwrap_or_else(|| "unsupported-scheme:none".into()),
+            ));
+        }
+        // DELETED entries are not copied, but the rewritten manifest maps them too.
+        if referenced().any(|path| !mapping.covers(path))
+            || tombstones.iter().any(|path| !mapping.covers(path))
+        {
+            return Ok(plan.block("unmapped-path"));
+        }
+        if worst == SchemeClass::Hdfs {
+            return Ok(plan.block(HDFS_NOT_SUPPORTED));
+        }
+        referenced().any(|path| mapping.map(path).as_deref() != Some(path))
+    };
+    if rewrite {
+        plan.action = Some(Action::Rewrite);
     }
-    plan.alternative_scheme = worst == SchemeClass::Alternative;
+
     let mut buckets = BTreeSet::new();
     let mut parsed = Vec::with_capacity(files.len());
     for file in files {
         let Some(uri) = ObjectUri::parse(&file.path) else {
             return Ok(plan.block("unsupported-scheme:none"));
         };
-        buckets.insert(uri.authority.clone());
-        parsed.push((file, uri));
+        let target_path = mapping
+            .map(&file.path)
+            .filter(|mapped| *mapped != file.path);
+        let target = match &target_path {
+            Some(mapped) => match ObjectUri::parse(mapped) {
+                Some(target) => target,
+                None => return Ok(plan.block("unsupported-scheme:none")),
+            },
+            None => uri.clone(),
+        };
+        buckets.insert(target.authority.clone());
+        parsed.push((file, uri, target_path));
     }
-    if let Some(location) = ObjectUri::parse(metadata.location()) {
+    if let Some(location) = mapping
+        .map(metadata.location())
+        .as_deref()
+        .and_then(ObjectUri::parse)
+    {
         buckets.insert(location.authority);
     }
     if buckets.len() != 1 {
@@ -647,6 +817,9 @@ async fn plan_table(
     let Some(bucket) = buckets.into_iter().next() else {
         return Ok(plan.block("multi-bucket"));
     };
+    if rewrite && metadata.format_version() == iceberg::spec::FormatVersion::V3 {
+        return Ok(plan.block("rewrite-unsupported:format-v3"));
+    }
 
     let namespace = options
         .namespace_map
@@ -670,21 +843,24 @@ async fn plan_table(
         return Ok(plan.block("format-version"));
     }
 
+    let Some(mapped_location) = plan.mapped_metadata_location.clone() else {
+        return Ok(plan.block("unmapped-path"));
+    };
     match evaluate_target(
         ctx.catalog,
         warehouse.as_ref(),
         &target.namespace,
         &target.table,
         &metadata.uuid().to_string(),
-        &metadata_location,
-        &mapped_metadata_log(&metadata),
+        &mapped_location,
+        &mapped_metadata_log(&metadata, mapping),
     )
     .await?
     {
         TargetState::Absent => {}
         TargetState::AlreadyMigrated => {
             plan.status = TableStatus::AlreadyMigrated;
-            plan.target_metadata_location = Some(metadata_location.clone());
+            plan.target_metadata_location = Some(mapped_location.clone());
         }
         TargetState::Resync { current } => {
             plan.status = TableStatus::Resync;
@@ -699,11 +875,17 @@ async fn plan_table(
     }
 
     // Source existence and sizes.
-    let heads: Vec<(inventory::ReachableFile, ObjectUri, Option<u64>)> = stream::iter(parsed)
-        .map(|(file, uri)| async move {
+    type Head = (
+        inventory::ReachableFile,
+        ObjectUri,
+        Option<String>,
+        Option<u64>,
+    );
+    let heads: Vec<Head> = stream::iter(parsed)
+        .map(|(file, uri, target_path)| async move {
             match ctx.store.head(&uri.authority, &uri.key).await {
-                Ok(meta) => Ok((file, uri, meta.map(|meta| meta.size))),
-                Err(StoreError::NotFound) => Ok((file, uri, None)),
+                Ok(meta) => Ok((file, uri, target_path, meta.map(|meta| meta.size))),
+                Err(StoreError::NotFound) => Ok((file, uri, target_path, None)),
                 Err(error) => Err(format!("{}: {error}", file.path)),
             }
         })
@@ -712,22 +894,47 @@ async fn plan_table(
         .await
         .map_err(MigrateError::Source)?;
     let mut objects = Vec::with_capacity(heads.len());
-    for (file, uri, size) in heads {
+    for (file, uri, target_path, size) in heads {
         match size {
-            Some(size) => objects.push(PlannedObject {
-                path: file.path,
-                bucket: uri.authority,
-                key: uri.key,
-                kind: file.kind,
-                size,
-            }),
+            Some(size) => {
+                let rewritten = rewrite
+                    && match file.kind {
+                        ObjectKind::DeleteFile => file.position_delete,
+                        ObjectKind::Manifest
+                        | ObjectKind::ManifestList
+                        | ObjectKind::PreviousMetadata
+                        | ObjectKind::CurrentMetadata => true,
+                        _ => false,
+                    };
+                objects.push(PlannedObject {
+                    path: file.path,
+                    bucket: uri.authority,
+                    key: uri.key,
+                    kind: file.kind,
+                    size,
+                    target_path,
+                    rewrite: rewritten,
+                    // Recorded only for rewrite tables, so identity plans stay as in T27.
+                    position_delete: rewrite && file.position_delete,
+                })
+            }
             None if file.kind.best_effort() => plan
                 .warnings
                 .push(format!("previous metadata file missing: {}", file.path)),
             None => plan.missing_objects.push(file.path),
         }
     }
-    objects.sort_by(|a, b| (a.kind.phase(), &a.path).cmp(&(b.kind.phase(), &b.path)));
+    if rewrite {
+        objects.sort_by(|a, b| {
+            (a.rewrite_phase(), a.kind.phase(), &a.path).cmp(&(
+                b.rewrite_phase(),
+                b.kind.phase(),
+                &b.path,
+            ))
+        });
+    } else {
+        objects.sort_by(|a, b| (a.kind.phase(), &a.path).cmp(&(b.kind.phase(), &b.path)));
+    }
     plan.object_count = objects.len();
     plan.total_bytes = objects.iter().map(|object| object.size).sum();
     plan.missing_objects.sort();
@@ -736,34 +943,77 @@ async fn plan_table(
         return Ok(plan.block("missing-source-object"));
     }
 
-    // Target objects with the same key (D6).
-    let target_heads: Vec<(usize, Option<u64>)> = stream::iter(objects.iter().enumerate())
-        .map(|(index, object)| async move {
-            ctx.target_store
-                .head(&object.bucket, &object.key)
+    if rewrite {
+        plan.rewrite_count = Some(objects.iter().filter(|object| object.rewrite).count());
+        plan.verbatim_count = Some(objects.iter().filter(|object| !object.rewrite).count());
+        // D8 point 4: position deletes with `row` data cannot be rewritten.
+        let checks: Vec<position_delete::RowCheck> = stream::iter(
+            objects
+                .iter()
+                .filter(|object| object.rewrite && object.position_delete),
+        )
+        .map(|object| async move {
+            position_delete::check_row_data(ctx.store, &object.bucket, &object.key, object.size)
                 .await
-                .map(|meta| (index, meta.map(|meta| meta.size)))
                 .map_err(|error| format!("{}: {error}", object.path))
         })
         .buffer_unordered(HEAD_CONCURRENCY)
         .try_collect()
         .await
-        .map_err(MigrateError::Target)?;
-    for (index, target_size) in target_heads {
+        .map_err(MigrateError::Source)?;
+        plan.position_delete_bytes_read = Some(checks.iter().map(|check| check.bytes_read).sum());
+        if checks.iter().any(|check| check.has_row_data) {
+            plan.objects = objects;
+            return Ok(plan.block("rewrite-unsupported:pos-delete-row-data"));
+        }
+    }
+
+    // Target objects with the same key (D6).
+    let uuid = metadata.uuid().to_string();
+    let target_heads: Vec<(usize, Option<crate::store::ObjectMeta>)> =
+        stream::iter(objects.iter().enumerate())
+            .map(|(index, object)| async move {
+                let (bucket, key) = object.target_bucket_key();
+                ctx.target_store
+                    .head(&bucket, &key)
+                    .await
+                    .map(|meta| (index, meta))
+                    .map_err(|error| format!("{}: {error}", object.target_location()))
+            })
+            .buffer_unordered(HEAD_CONCURRENCY)
+            .try_collect()
+            .await
+            .map_err(MigrateError::Target)?;
+    let mut to_rewrite = 0;
+    for (index, existing) in target_heads {
         let object = &objects[index];
-        match target_size {
+        let conflict = |target_size: u64, foreign_object: bool| ObjectConflict {
+            path: object.path.clone(),
+            source_size: object.size,
+            target_size,
+            checksum_mismatch: false,
+            target_path: object.target_path.clone(),
+            foreign_object,
+        };
+        match existing {
+            None if object.rewrite => to_rewrite += 1,
             None => {
                 plan.objects_to_copy += 1;
                 plan.bytes_to_copy += object.size;
             }
-            Some(size) if size != object.size => plan.conflicts.push(ObjectConflict {
-                path: object.path.clone(),
-                source_size: object.size,
-                target_size: size,
-                checksum_mismatch: false,
-            }),
+            Some(meta) if object.rewrite => {
+                if !markers_match(&meta.metadata, &object.path, &uuid) {
+                    plan.conflicts.push(conflict(meta.size, true));
+                }
+            }
+            Some(meta) if meta.size != object.size => {
+                plan.conflicts.push(conflict(meta.size, false))
+            }
             Some(_) => {}
         }
+    }
+    if rewrite {
+        plan.objects_to_rewrite = Some(to_rewrite);
     }
     plan.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
     plan.objects = objects;

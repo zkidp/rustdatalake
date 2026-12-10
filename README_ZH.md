@@ -212,7 +212,7 @@ rdl down --volumes --yes
 
 `rdl migrate` 把注册在 Hive Metastore（HMS）、存放在 S3 兼容存储（MinIO 或任意 S3 端点）上的 Iceberg 表迁到 rustdatalake：按相同的桶名和 key 把表引用的全部文件复制到 RustFS，在 Lakekeeper 中注册并保持快照历史不变，然后校验结果。它从不写源端的 metastore 和存储。设计见 [docs/MIGRATION.md](docs/MIGRATION.md)。
 
-**不迁移的内容：** 非 Iceberg 的 Hive 表（Parquet/ORC/文本表）、Hive 视图和 Iceberg 视图。`rdl migrate plan` 会逐个列出并说明原因，对表还会提示如何先转成 Iceberg 表；全部 blocked 原因见 [docs/MIGRATION.md](docs/MIGRATION.md)。路径改写（把表迁到别的桶或前缀）和 HDFS 源将在后续版本提供（coming in a later release）。
+**不迁移的内容：** 非 Iceberg 的 Hive 表（Parquet/ORC/文本表）、Hive 视图和 Iceberg 视图。`rdl migrate plan` 会逐个列出并说明原因，对表还会提示如何先转成 Iceberg 表；全部 blocked 原因见 [docs/MIGRATION.md](docs/MIGRATION.md)。HDFS 源将在后续版本提供（coming in a later release）。
 
 **源凭据**只从环境变量读取，不接受命令行参数，也不会写进计划文件和日志：
 
@@ -223,6 +223,20 @@ rdl down --volumes --yes
 | `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | 源 S3 session token（可选） |
 
 路径为 `s3a://` 或 `s3n://` 的表，`plan` 和 `run` 都要加 `--allow-alternative-schemes`；`run` 会在目标 warehouse 上设 `allow-alternative-protocols: true`。Lakekeeper 只接受连同存储凭据一起提交的这项修改，所以 `rdl` 会重新提交 `deploy/.env` 中它自己的 RustFS 凭据，并且只对使用当前 RustFS 端点的 warehouse 这样做。
+
+**换桶名和前缀。** 默认每个文件保持原来的桶名和 key。要迁到别的桶或前缀，给 `plan` 加 `--map-prefix SRC=DST`（可重复给出；按最长前缀匹配，并按路径分段，`s3://lake/wh` 不匹配 `s3://lake/wh2`）。`SRC` 可以是 `s3://`、`s3a://` 或 `s3n://`（`hdfs://` 能解析，但暂时读不了）；`DST` 必须是 `s3://` 前缀。映射写进计划文件，`run`、`validate` 和 `status` 不需要再给参数。
+
+```bash
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 \
+  --map-prefix s3://lake/hms-warehouse=s3://lake2/migrated --out migrate-plan.json
+```
+
+```powershell
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 `
+  --map-prefix s3://lake/hms-warehouse=s3://lake2/migrated --out migrate-plan.json
+```
+
+路径会变的表，计划中为 `action: rewrite`：metadata.json、manifest list、manifest 和 position delete 文件按新路径改写（注册前逐个读回，与源比对），数据文件、equality delete 文件和统计文件原样复制到新的 key。目标桶不是 `lake` 时，会同时建这个桶和同名的 Lakekeeper warehouse（查询时用 `RDL_WAREHOUSE=lake2 rdl sql ...`）。只要给了映射，表引用的每个路径都必须落在某个 `SRC` 之下，否则该表为 `blocked: unmapped-path`；要原样迁移这类表，可以再加一条恒等映射，例如 `--map-prefix s3://lake/other=s3://lake/other`。格式版本 3 的表、以及带被删行数据（`row` 列）的 position delete 文件不支持改写（`blocked: rewrite-unsupported:...`）。中断后可以续跑：改写生成的对象带 `x-amz-meta-rdl-migrate-source` 和 `x-amz-meta-rdl-migrate-table-uuid`，只有带本表标记的对象会被沿用；同一 key 上的其他对象使该表标为 `target-object-conflict`，绝不覆盖。`resync` 只改写新出现的 metadata、manifest list 和 manifest。
 
 **切换流程**（第 8 步之前源端照常服务；把主机名换成你的）：
 
@@ -284,7 +298,7 @@ rdl migrate status migrate-plan.json
 | 命令 | `0` | `1` | `2` |
 | --- | --- | --- | --- |
 | `rdl migrate plan` | 计划已写出 | 出错 | 加了 `--fail-on-skipped` 且有非 Iceberg 表或视图 |
-| `rdl migrate run` | 所有 `ready` / `resync` 表都已完成 | 出错 | 部分表为 `blocked`、`stale` 或 `diverged`，其余已完成 |
+| `rdl migrate run` | 所有 `ready` / `resync` 表都已完成 | 出错，或某个改写文件没有通过读回检查（该表为 `failed`，不注册） | 部分表为 `blocked`、`stale` 或 `diverged`，其余已完成 |
 | `rdl migrate validate` | 所有已迁移的表和查询都一致 | 有任何不一致或读取失败，或出错 | — |
 | `rdl migrate status` | 已输出状态（只读） | 出错 | — |
 
