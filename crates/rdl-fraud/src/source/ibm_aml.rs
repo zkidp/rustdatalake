@@ -208,7 +208,11 @@ mod tests {
         let out = replay_rows(reader(SAMPLE.as_bytes()), plan, 10_000_000)?;
         assert!(!out.is_empty() && out.len() <= 10, "{} rows", out.len());
         // Earliest row (00:00) first even though it is the third line of the file.
-        assert_eq!(out[0].label.original_id.ends_with("/09/01 00:00"), true);
+        assert!(
+            out[0].label.original_id.ends_with("@2022/09/01 00:00"),
+            "{}",
+            out[0].label.original_id
+        );
         assert!(out.windows(2).all(|w| w[0].offset_us <= w[1].offset_us));
         assert_eq!(out[0].event.transfer_id, 1);
         assert_eq!(out[0].offset_us, 0);
