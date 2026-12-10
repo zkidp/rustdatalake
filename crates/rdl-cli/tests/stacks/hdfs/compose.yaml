@@ -33,8 +33,6 @@ services:
     volumes:
       - ./conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - nn-data:/tmp/hadoop-nn
-      - nn-shared:/tmp/hadoop-shared-edits
     ports:
       - "127.0.0.1:28020:8020"
     networks: [rdl-hdfs]
@@ -60,7 +58,6 @@ services:
     volumes:
       - ./conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
-      - dn-data:/tmp/hadoop-dn
     depends_on:
       namenode:
         condition: service_healthy
@@ -169,7 +166,4 @@ networks:
   rdl-hdfs:
 
 volumes:
-  nn-data:
-  nn-shared:
-  dn-data:
   postgres-data:

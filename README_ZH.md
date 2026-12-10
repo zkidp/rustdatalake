@@ -210,21 +210,23 @@ rdl down --volumes --yes
 
 ## 从 Hive Metastore + Spark 迁移（Migrating from Hive Metastore + Spark）
 
-`rdl migrate` 把注册在 Hive Metastore（HMS）、存放在 S3 兼容存储（MinIO 或任意 S3 端点）上的 Iceberg 表迁到 rustdatalake：按相同的桶名和 key 把表引用的全部文件复制到 RustFS，在 Lakekeeper 中注册并保持快照历史不变，然后校验结果。它从不写源端的 metastore 和存储。设计见 [docs/MIGRATION.md](docs/MIGRATION.md)。
+`rdl migrate` 把注册在 Hive Metastore（HMS）、存放在 S3 兼容存储（MinIO 或任意 S3 端点）或 HDFS（含 HA nameservice，不依赖 JVM 或 libhdfs）上的 Iceberg 表迁到 rustdatalake：把表引用的全部文件复制到 RustFS（路径变化时自动改写 metadata、manifest 和 position delete 文件），在 Lakekeeper 中注册并保持快照历史不变，然后校验结果。它从不写源端的 metastore 和存储。设计见 [docs/MIGRATION.md](docs/MIGRATION.md)。
 
-**不迁移的内容：** 非 Iceberg 的 Hive 表（Parquet/ORC/文本表）、Hive 视图和 Iceberg 视图。`rdl migrate plan` 会逐个列出并说明原因，对表还会提示如何先转成 Iceberg 表；全部 blocked 原因见 [docs/MIGRATION.md](docs/MIGRATION.md)。HDFS 源将在后续版本提供（coming in a later release）。
+**不迁移的内容：** 非 Iceberg 的 Hive 表（Parquet/ORC/文本表）、Hive 视图和 Iceberg 视图。`rdl migrate plan` 会逐个列出并说明原因，对表还会提示如何先转成 Iceberg 表；全部 blocked 原因见 [docs/MIGRATION.md](docs/MIGRATION.md)。
 
 **源凭据**只从环境变量读取，不接受命令行参数，也不会写进计划文件和日志：
 
 | 环境变量 | 含义 |
 | --- | --- |
-| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | 源 S3 access key（必填） |
-| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | 源 S3 secret key（必填） |
+| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | 源 S3 access key（S3 源必填） |
+| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | 源 S3 secret key（S3 源必填） |
 | `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | 源 S3 session token（可选） |
+| `HADOOP_USER_NAME` | 普通认证 HDFS 集群的用户名（可选） |
+| `HADOOP_TOKEN_FILE_LOCATION` | 开启 Kerberos 的 HDFS 集群所用的 Hadoop delegation token 文件路径（由 `hdfs-native` 直接读取，`rdl` 不打印、不复制） |
 
 路径为 `s3a://` 或 `s3n://` 的表，`plan` 和 `run` 都要加 `--allow-alternative-schemes`；`run` 会在目标 warehouse 上设 `allow-alternative-protocols: true`。Lakekeeper 只接受连同存储凭据一起提交的这项修改，所以 `rdl` 会重新提交 `deploy/.env` 中它自己的 RustFS 凭据，并且只对使用当前 RustFS 端点的 warehouse 这样做。
 
-**换桶名和前缀。** 默认每个文件保持原来的桶名和 key。要迁到别的桶或前缀，给 `plan` 加 `--map-prefix SRC=DST`（可重复给出；按最长前缀匹配，并按路径分段，`s3://lake/wh` 不匹配 `s3://lake/wh2`）。`SRC` 可以是 `s3://`、`s3a://` 或 `s3n://`（`hdfs://` 能解析，但暂时读不了）；`DST` 必须是 `s3://` 前缀。映射写进计划文件，`run`、`validate` 和 `status` 不需要再给参数。
+**换桶名和前缀。** 默认每个文件保持原来的桶名和 key。要迁到别的桶或前缀，给 `plan` 加 `--map-prefix SRC=DST`（可重复给出；按最长前缀匹配，并按路径分段，`s3://lake/wh` 不匹配 `s3://lake/wh2`）。`SRC` 可以是 `s3://`、`s3a://`、`s3n://` 或 `hdfs://`；`DST` 必须是 `s3://` 前缀。映射写进计划文件，`run`、`validate` 和 `status` 不需要再给参数。
 
 ```bash
 rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 \
@@ -238,14 +240,89 @@ rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://mi
 
 路径会变的表，计划中为 `action: rewrite`：metadata.json、manifest list、manifest 和 position delete 文件按新路径改写（注册前逐个读回，与源比对），数据文件、equality delete 文件和统计文件原样复制到新的 key。目标桶不是 `lake` 时，会同时建这个桶和同名的 Lakekeeper warehouse（查询时用 `RDL_WAREHOUSE=lake2 rdl sql ...`）。只要给了映射，表引用的每个路径都必须落在某个 `SRC` 之下，否则该表为 `blocked: unmapped-path`；要原样迁移这类表，可以再加一条恒等映射，例如 `--map-prefix s3://lake/other=s3://lake/other`。格式版本 3 的表、以及带被删行数据（`row` 列）的 position delete 文件不支持改写（`blocked: rewrite-unsupported:...`）。中断后可以续跑：改写生成的对象带 `x-amz-meta-rdl-migrate-source` 和 `x-amz-meta-rdl-migrate-table-uuid`，只有带本表标记的对象会被沿用；同一 key 上的其他对象使该表标为 `target-object-conflict`，绝不覆盖。`resync` 只改写新出现的 metadata、manifest list 和 manifest。
 
+**HDFS 源。** HDFS 表必须通过 `--map-prefix` 映射到 `s3://` 目标前缀（不给映射时，`plan` 仍会读取 HDFS 元数据并将每张表分类为 `blocked: rewrite-required`）。仅从 HDFS 迁移时不需要 `--source-s3-endpoint` 和 S3 源凭据。Hadoop 配置（`core-site.xml` 与 `hdfs-site.xml`）按以下优先级加载：`--source-hdfs-conf-dir`、`HADOOP_CONF_DIR`、`HADOOP_HOME/etc/hadoop`；`--source-hdfs-conf-dir` 会写入计划文件供 `run` 和 `validate` 复用。
+
+**bash**
+
+```bash
+export HADOOP_USER_NAME=hadoop
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-hdfs-conf-dir /etc/hadoop/conf \
+  --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+rdl migrate run migrate-plan.json
+rdl migrate validate migrate-plan.json
+```
+
+**PowerShell**
+
+```powershell
+$env:HADOOP_USER_NAME = 'hadoop'
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-hdfs-conf-dir C:\hadoop\conf `
+  --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+rdl migrate run migrate-plan.json
+rdl migrate validate migrate-plan.json
+```
+
+- **HA 配置：** 将集群的 `core-site.xml` 和 `hdfs-site.xml`（包含 `dfs.nameservices`、`dfs.ha.namenodes.<ns>`、`dfs.namenode.rpc-address.<ns>.*` 和 `dfs.client.failover.proxy.provider.<ns>`）放入 `--source-hdfs-conf-dir`（或 `HADOOP_CONF_DIR`），`hdfs-native` 会自动在多个 NameNode 之间故障切换。URI authority 按字面匹配：若同一张表混用了 `hdfs://ns1/warehouse/...` 和 `hdfs://nn1:8020/warehouse/...`，需要为两种写法分别给出 `--map-prefix`。
+- **网络要求：** 运行 `rdl migrate` 的机器必须能直连 NameNode RPC 端口以及每个 DataNode 的数据传输端口。如果 DataNode 报告的是内网主机名而非可达 IP，请在 `hdfs-site.xml` 中设置 `dfs.client.use.datanode.hostname=true` 并确保主机名可解析。
+- **开启 Kerberos 的集群（delegation token + `--tables-file`）：** `rdl` 不链接 GSSAPI 也不处理 keytab（见 [docs/MIGRATION.md](docs/MIGRATION.md) D10）。请在已有 `kinit` 的集群网关上用 `hdfs fetchdt` 获取 delegation token，将 `HADOOP_TOKEN_FILE_LOCATION` 指向该文件；当 HMS 要求 SASL GSSAPI 时，用 `--tables-file` 代替 `--hms-uri`。delegation token 有效期有限（通常 24 小时，最长 7 天）；大表迁移若中途过期，请重新执行 `hdfs fetchdt` 后继续 `rdl migrate run`（认证失败时 `rdl` 报 `source-unreadable:hdfs-auth` 且不重试）。
+
+  **bash**
+
+  ```bash
+  # 在已完成 kinit 的集群网关上获取 token：
+  hdfs fetchdt --renewer "$USER" /tmp/hdfs.token
+  export HADOOP_TOKEN_FILE_LOCATION=/tmp/hdfs.token
+
+  rdl migrate plan --tables-file tables.txt --source-hdfs-conf-dir /etc/hadoop/conf \
+    --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+  rdl migrate run migrate-plan.json
+  rdl migrate validate migrate-plan.json
+  ```
+
+  **PowerShell**
+
+  ```powershell
+  # 将集群网关上 `hdfs fetchdt` 生成的 /tmp/hdfs.token 拷贝到本机后设置环境变量：
+  $env:HADOOP_TOKEN_FILE_LOCATION = 'C:\path\to\hdfs.token'
+
+  rdl migrate plan --tables-file tables.txt --source-hdfs-conf-dir C:\hadoop\conf `
+    --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+  rdl migrate run migrate-plan.json
+  rdl migrate validate migrate-plan.json
+  ```
+
+  两种生成 `tables.txt`（每行 `db.table <metadata-location>`）的配方：
+
+  1. **Spark SQL**（在集群网关上针对 HiveCatalog `hms` 执行）：
+
+     ```bash
+     spark-sql -S -e "SHOW TABLES IN mydb" | awk '{print "mydb."$2}' | while read -r tbl; do
+       loc=$(spark-sql -S -e "SELECT file FROM hms.${tbl}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1" | tail -n1)
+       [ -n "$loc" ] && echo "${tbl} ${loc}"
+     done > tables.txt
+     ```
+
+  2. **直接查 HMS 后端库 SQL**（在 PostgreSQL / MySQL 中关联 `DBS`、`TBLS`、`TABLE_PARAMS`）：
+
+     ```sql
+     SELECT d."NAME" || '.' || t."TBL_NAME" || ' ' || p."PARAM_VALUE"
+     FROM "TBLS" t
+     JOIN "DBS" d ON t."DB_ID" = d."DB_ID"
+     JOIN "TABLE_PARAMS" tp ON t."TBL_ID" = tp."TBL_ID"
+       AND LOWER(tp."PARAM_KEY") = 'table_type' AND UPPER(tp."PARAM_VALUE") = 'ICEBERG'
+     JOIN "TABLE_PARAMS" p ON t."TBL_ID" = p."TBL_ID"
+       AND p."PARAM_KEY" = 'metadata_location'
+     ORDER BY d."NAME", t."TBL_NAME";
+     ```
+
 **切换流程**（第 8 步之前源端照常服务；把主机名换成你的）：
 
 1. 启动 rustdatalake（不需要 `--seed`）。
-2. 提供源凭据。
-3. 生成计划：审阅非 Iceberg 表清单和每个 `blocked` 原因。`plan` 对两侧都只读。
+2. 准备源端访问：S3 源设置源凭据环境变量；HDFS 源准备 `core-site.xml` / `hdfs-site.xml`（开启 Kerberos 的集群先在网关执行 `hdfs fetchdt` 并准备 `--tables-file`）。
+3. 生成计划：审阅非 Iceberg 表清单、每个 `blocked` 原因以及路径映射（HDFS 源必须给 `--map-prefix`）。`plan` 对两侧都只读。
 4. 复制并注册。源端可以照常运行，大部分数据在这一步复制。
 5. 停止源端所有写入（Spark 作业、流作业、维护任务）。
-6. 再执行一次 plan 和 run：只复制新增文件，表以 `resync` 前移。
+6. 再执行一次 plan 和 run：只复制新增文件，表以 `resync` 前移。如果 HDFS delegation token 已过期，先重新获取。
 7. 校验（`--level metadata|count|sample`，默认 `sample`；`--queries FILE.sql` 可重复给出），并查看每张表的状态。
 8. 把读写切到 rustdatalake。源端数据保留到你决定删除为止；`rdl migrate` 从不删除源数据。
 
