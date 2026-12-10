@@ -169,13 +169,19 @@ pub fn prepare_bench(options: &BenchOptions) -> Result<PreparedBench, BenchError
     let _ = locked_images.rdl_runtime_image()?;
 
     let scales = profile.parsed_scales()?;
-    let plan = BenchPlan::generate_for(
+    let mut plan = BenchPlan::generate_for(
         profile.seed,
         &scales,
         options.selection,
         profile.warm_rounds,
         options.workload,
     );
+    bank_run::apply_run_filters(&mut plan, options.workload)?;
+    if plan.runs.is_empty() {
+        return Err(BenchError::Config(
+            "no benchmark runs left after filters".into(),
+        ));
+    }
 
     let now = Utc::now();
     let timestamp_dir = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -286,6 +292,16 @@ where
     let mut cross_stack_baselines: BTreeMap<String, BTreeMap<u8, ResultSet>> = BTreeMap::new();
     let mut bank_baselines: BTreeMap<(String, u32), BTreeMap<u8, ResultSet>> = BTreeMap::new();
     let mut bank_state = crate::bank::BankManifest::new(prepared);
+    if prepared.workload == Workload::Bank
+        && let Some(dir) = env::var_os(bank_run::BANK_ANSWERS_ENV).filter(|v| !v.is_empty())
+    {
+        let dir = PathBuf::from(dir);
+        on_progress(&format!(
+            "Loading bank comparison baselines from {}...",
+            dir.display()
+        ));
+        bank_run::load_answers(&dir, &mut bank_baselines, &mut bank_state)?;
+    }
     let mut active_sampler = if is_cgroup_v2_available() {
         SamplerKind::CgroupV2
     } else {
@@ -381,6 +397,9 @@ where
         summary_rows.push(single.summary);
 
         bank_state.write_csvs(&prepared.output_dir)?;
+        if prepared.workload == Workload::Bank {
+            bank_run::save_answers(&prepared.output_dir, &bank_baselines, &bank_state)?;
+        }
         // Persist incrementally after each run so completed stack outputs are never lost.
         persist_outputs(
             prepared,
@@ -1408,7 +1427,9 @@ where
                             query_pos += 1;
                         }
                         // Bank-only events never occur in TPC-H schedules.
-                        WorkerEvent::QueryStart { .. } | WorkerEvent::QueryMetrics { .. } => {}
+                        WorkerEvent::QueryStart { .. }
+                        | WorkerEvent::QueryPlan { .. }
+                        | WorkerEvent::QueryMetrics { .. } => {}
                         WorkerEvent::RoundEnd { round: _ } => {
                             if let Some(handle) = active_sampler_handle.take() {
                                 let samples = handle.stop().await;
@@ -2427,6 +2448,7 @@ fn phase_label(config: StackConfig, phase: &str) -> String {
         StackConfig::Default => phase.to_owned(),
         StackConfig::Tuned => format!("tuned:{phase}"),
         StackConfig::Spill => format!("spill:{phase}"),
+        StackConfig::Joins => format!("joins:{phase}"),
     }
 }
 
@@ -2444,7 +2466,7 @@ fn cloud_spark_tuned_overrides(profile: &BenchProfile) -> Vec<String> {
 
 fn spark_confs_for(profile: &BenchProfile, config: StackConfig) -> Vec<String> {
     match config {
-        StackConfig::Default | StackConfig::Spill => Vec::new(),
+        StackConfig::Default | StackConfig::Spill | StackConfig::Joins => Vec::new(),
         StackConfig::Tuned => cloud_spark_tuned_overrides(profile),
     }
 }

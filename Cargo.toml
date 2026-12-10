@@ -3,11 +3,13 @@ resolver = "3"
 members = [
     "crates/rdl-cli",
     "crates/rdl-common",
+    "crates/rdl-catalog",
     "crates/rdl-init",
     "crates/rdl-sql",
     "crates/rdl-loader",
     "crates/rdl-bench",
     "crates/rdl-migrate",
+    "crates/rdl-fraud",
 ]
 
 [workspace.package]

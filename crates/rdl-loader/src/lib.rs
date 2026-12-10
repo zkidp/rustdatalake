@@ -3,18 +3,13 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use arrow_schema::ArrowError;
 use futures::{TryStreamExt, future};
 use iceberg::{
-    Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent,
-    io::{
-        S3_ACCESS_KEY_ID, S3_DISABLE_CONFIG_LOAD, S3_DISABLE_EC2_METADATA, S3_ENDPOINT,
-        S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
-    },
+    Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent,
     spec::{DataFileFormat, Schema},
     table::Table,
     transaction::{ApplyTransactionAction, Transaction},
@@ -28,16 +23,13 @@ use iceberg::{
         },
     },
 };
-use iceberg_catalog_rest::{
-    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
-};
-use iceberg_storage_opendal::OpenDalStorageFactory;
 use parquet::{
     arrow::ArrowWriter,
     basic::{Compression as ParquetCompression, ZstdLevel},
     errors::ParquetError,
     file::properties::WriterProperties,
 };
+use rdl_catalog::LocalStorageMode;
 use rdl_common::Config;
 use thiserror::Error;
 
@@ -689,40 +681,7 @@ fn table_error(table: &'static str, source: LoaderError) -> LoaderError {
 }
 
 async fn connect(config: &Config) -> Result<impl Catalog> {
-    let (access, secret) = config.s3_credentials();
-    // The loader writes as the configured RustFS client. In particular, a
-    // session token from Lakekeeper must not be combined with these keys.
-    let props = [
-        (
-            REST_CATALOG_PROP_URI,
-            format!(
-                "{}/catalog",
-                config.lakekeeper_url.as_str().trim_end_matches('/')
-            ),
-        ),
-        (REST_CATALOG_PROP_WAREHOUSE, config.warehouse.clone()),
-        (
-            "header.X-Iceberg-Access-Delegation",
-            "client-managed".into(),
-        ),
-        (S3_ENDPOINT, config.s3_endpoint.to_string()),
-        (S3_PATH_STYLE_ACCESS, "true".into()),
-        (S3_REGION, rdl_common::S3_REGION.into()),
-        (S3_ACCESS_KEY_ID, access.into()),
-        (S3_SECRET_ACCESS_KEY, secret.into()),
-        (S3_DISABLE_CONFIG_LOAD, "true".into()),
-        (S3_DISABLE_EC2_METADATA, "true".into()),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value))
-    .collect();
-
-    Ok(RestCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
-            customized_credential_load: None,
-        }))
-        .load(&config.warehouse, props)
-        .await?)
+    Ok(rdl_catalog::connect_catalog(config, LocalStorageMode::ClientManaged).await?)
 }
 
 #[cfg(test)]

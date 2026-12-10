@@ -72,3 +72,12 @@ memory_mb = 20480
 [bank]
 spill_memory_fraction = 0.6
 spill_dir = "/tmp/rdl-spill"
+
+# r/joins (T38): one DataFusion session for every bank query and every scale, chosen by the T38
+# SF10 prescreen (P2/P9/P12, all MATCH, smallest warm-round sum; docs/reports/T38.md). The pool is
+# memory_fraction x [limits.stacks.r.datafusion].memory_mb; spills go to spill_dir above.
+[bank.joins]
+memory_pool = "fair"
+memory_fraction = 0.6
+target_partitions = 4
+prefer_hash_join = true

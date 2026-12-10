@@ -12,6 +12,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 2. **先看依赖。** 任务卡的"前置任务"没有完成（仓库里没有它的产出）就不要开工，直接报告。
 3. **一个任务一个分支一个 PR。** 分支名 `task/Txx-<短名>`；提交信息用英文祈使句，例如 `T04: add idempotent warehouse bootstrap`。
 4. **验收命令必须真的跑过。** 任务卡"验收"里的每条命令都要执行，把输出摘要贴进报告。跑不了的（例如没有 Docker）要明说"未验证"，不能写"应该能过"。
+   - **报告里引用的每个运行结果都要留下原始输出**（结果目录、manifest、日志、HdrHistogram 等），并在报告里写明所在机器和路径，保留到 PR 合并之后；审查时会据此核对数字。`rdl-dev2`、`rdl-dev3` 上的结果在 PR 合并前归档到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。没有原始输出的数字视为未验证。
 5. **遇到停止条件就停。** 任务卡里的"停止规则"优先于"把任务做完"。不要用以下方式绕过问题：
    - 把 RustFS 换成 MinIO、把 Lakekeeper 换成别的 catalog、把 DataFusion 换成 DuckDB/Spark（基准对照栈 `bench/stacks/` 里按设计使用的 MinIO、HMS、Spark 除外）；
    - 给失败的步骤加重试来掩盖失败；
@@ -29,7 +30,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 - 依赖版本以 `versions.lock`（T02 产出）为准；新增依赖要在报告里说明理由。
 - 每次提交前：`cargo fmt --all`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --workspace`。
 - 需要 Docker 的集成测试放在 `crates/rdl-cli/tests/`（如 `it_compose.rs`）下，需要的其他 crate 作为 `rdl-cli` 的 dev-dependencies 引入；根目录是虚拟 workspace，不要在根目录建 `tests/`，也不要用 `[[test]]` 指向包目录外的路径。测试都要标 `#[ignore]`，用 `cargo test -- --ignored` 运行；CI 中单独一个 job 跑。
-- 项目自身代码全部用 Rust。不要新增 Python / Node / Go 脚本；compose 和 YAML 配置除外。shell 脚本只允许出现在 `deploy/gcp/`（云上基准的开机脚本）。
+- 项目自身代码全部用 Rust。不要新增 Python / Node / Go 脚本；compose 和 YAML 配置除外。shell 脚本只允许出现在 `deploy/gcp/`（云上基准的开机脚本）。唯一的例外：`bench/fraud/model/train.py`（T33，开发者 2026-12-10 批准），只在 `bench/fraud/model/Dockerfile` 构建的固定版本容器里运行，用来训练 XGBoost 模型；不要在别处新增 Python。
 
 ## 开发环境
 
@@ -64,32 +65,40 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - 完整版 `it_e2e`（默认 `rdl up --stream risingwave --compaction --seed tpch-sf1`，验证 G2 ≤ 5 分钟与 compaction 守护进程；CI 中通过 `RDL_IT_E2E_SEED=tpch-sf0.1` 与 `RDL_IT_E2E_COMPACTION=false` 运行快速冒烟）。
   - `it_migrate`（T27 迁移端到端测试：同时运行 J 栈和 R 栈，依赖 J 栈的 HMS/Spark 镜像，约 10–20 分钟，CI 跳过；须在仓库根目录的检出中运行，锁内最后清理 `docker compose -f bench/stacks/j/compose.yaml --profile seed down -v --remove-orphans` 和 `rdl down --volumes --yes`）。
   - `it_migrate_validate`（T28 迁移校验端到端测试：J 栈灌 TPC-H SF0.1 加 `s3a://` 表和 MoR 表，R 栈 `migrate plan/run/validate/status`，含 22 条 TPC-H 查询两侧比对和故障注入，依赖 J 栈的 HMS/Spark 镜像，CI 跳过；运行位置和锁内清理同 `it_migrate`）。
-  - `it_migrate_rewrite`（T31 路径改写端到端测试：J 栈 7 张表，`--map-prefix s3://lake/hms-warehouse=s3://lake2/migrated`，含中断续跑、`resync`、Iceberg Java 读取改写后的表和 `rewrite_table_path` 调查，依赖 J 栈的 HMS/Spark 镜像，CI 跳过；运行位置和锁内清理同 `it_migrate`）。
+  - `it_fraud_ref`（T33 实时反欺诈基准公共部分端到端测试：`ref` 组、synthetic 数据源，W1 500 TPS × 60 秒、W2 1000 事件/秒 × 60 秒，约 5 分钟；只在 `rdl-dev2` 上运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml --profile redpanda --profile redis down -v --remove-orphans`）。
+  - `it_catalog_rest`（T39 通用 Iceberg REST catalog 端到端测试：起 `deploy/compose.polaris.yaml` 的 Apache Polaris + RustFS 测试栈验证 OAuth2 写入/查询/`INSERT INTO`/错误 secret 报错不外泄，以及以 `rest` 模式连接现有 Lakekeeper 栈核对与 `local` 模式逐行一致，CI 跳过；锁内最后清理 Polaris 测试栈和本地栈容器与数据卷）。
+  - `it_fraud_risingwave`（T34 实时反欺诈基准 R 栈端到端测试：`r-direct-default`、`r-direct-tuned`、`r-redis` 三组、synthetic 数据源，W1/W2 500 事件/秒一致性与离线判定校验，依赖 RisingWave/RustFS/Lakekeeper/rdl-compactor 镜像，约 15–20 分钟；只在 `rdl-dev2` 或 `rdl-dev3` 上运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml -f bench/fraud/groups/r-redis/compose.yaml --profile redpanda --profile redis down -v --remove-orphans`）。
+  - `it_fraud_flink`（T36 实时反欺诈基准 Flink 基线端到端测试：`f-default`、`f-tuned`、`f-tuned-kafka` 三个组的 W1/W2 一致性与离线判定校验，依赖自构建 Flink/HMS 镜像，CI 跳过；在 `rdl-dev3` 或 `rdl-dev2` 的 `/tmp/rdl-docker.lock` 锁内运行，锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml -f bench/fraud/groups/f-default/compose.yaml --profile redpanda --profile kafka --profile redis down -v --remove-orphans`）。
+  - `it_migrate_rewrite`（T31 路径改写端到端测试：J 栈 7 张表，`--map-prefix s3://lake/hms-warehouse=s3://lake2/migrated`，含中断续跑、`resync`、Iceberg Java 读取改写后的表和 `rewrite_table_path` 调查，依赖 J 栈的 HMS/Spark 镜像，约 6 分钟；CI 跳过（`--skip it_migrate` 按子串匹配已覆盖它）；运行位置和锁内清理同 `it_migrate`）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 
-### 测试机 `rdl-dev2`
+### 开发机 `rdl-dev2`
 
 - 第二台 Linux 测试机（2026-12-09 加入），用 SSH 别名 `ssh rdl-dev2` 访问，别名和密钥在开发者本机的 `~/.ssh/config` 里。
 - 规格：GCP `n2-standard-4`（4 vCPU，即 2 核 4 线程，Intel Xeon 2.8 GHz）、Ubuntu 26.10、16 GB 内存、根分区约 96 GB，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy）。没有装 sccache。主项目 `cargo build --release -p rdl-cli` 冷编译约 23.5 分钟（2026-12-09 实测）。
 - 用途：
-  - T33–T37（实时反欺诈基准）的开发、冒烟和**正式结果**都在这台机器上跑；
+  - **开发机**（开发者 2026-12-10 确定）：开发、编译、单元测试、集成测试和冒烟都可以在这里做；
+  - **不跑正式结果**：正式结果在测试机 `rdl-dev3` 上跑（见下节），本机不升级规格；
   - `rdl-dev` 被长时间基准占用时，其他任务的集成测试也可以改在这里跑，报告里写明用的是哪台。
 - 规则与 `rdl-dev` 相同：工作目录 `~/work/rustdatalake-Txx`，所有 Docker 操作在本机的 `flock /tmp/rdl-docker.lock` 内进行（两台机器的锁互相独立），锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；剩余空间不足 25 GB 时停下上报。
-- **开发者下载的数据集放在 `~/datasets/` 下**（例如 `~/datasets/sparkov/`、`~/datasets/ibm-aml/`），只读使用，不要修改、移动或提交进仓库。
+- **开发者下载的数据集放在 `~/datasets/` 下**，只读使用，不要修改、移动或提交进仓库。`rdl-dev2` 和 `rdl-dev3` 上的内容完全相同（2026-12-10 上传，两台逐文件 SHA-256 一致）：
+  - `~/datasets/sparkov/`：`fraudTrain.csv`（`fd713920…3e75d`）、`fraudTest.csv`（`12d553ab…545f0`）；
+  - `~/datasets/ibm-aml/`：IBM AML 的 HI-Small 与 HI-Medium 两组，各含 `_Trans.csv`、`_accounts.csv`、`_Patterns.txt`（`HI-Small_Trans.csv` `b19d39f5…c5b040`，`HI-Medium_Trans.csv` `3126afb8…a3d7ff5`）。LI-* 和 HI-Large、LI-Large（单个 CSV 约 17 GB）没有上传，需要时找开发者。
 - 这是按小时计费的云主机，不要在上面留下长期运行的进程或容器。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev2`。
 
-### 临时开发机 `rdl-dev3`
+### 测试机 `rdl-dev3`
 
 - 第三台 Linux 机器（2026-12-10 加入），**临时使用，到 2026-12-20 为止**，之后会删除。用 SSH 别名 `ssh rdl-dev3` 访问。
-- 规格：8 vCPU、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
+- 规格：8 vCPU（AMD EPYC 7B13，4 个物理核 × 2 线程，`lscpu -e` 显示 vCPU `i` 与 `i+4` 是同一物理核）、32 GB 内存、根分区约 190 GB，Ubuntu 26.04，Docker 29 + Compose v2 + buildx，账号已加入 `docker` 组，Rust 工具链 `1.100.1`（含 rustfmt、clippy），没有装 sccache。
 - 用途：
-  - 只做开发、编译和集成测试，用来分担 `rdl-dev`、`rdl-dev2` 的排队；
-  - **不跑任何正式基准结果**：规格与 `rdl-dev`、`rdl-dev2` 不同，结果不可比；
+  - **测试机**（开发者 2026-12-10 确定）：T37（实时反欺诈）的**正式结果**、流批一体试跑等需要 8 vCPU 的测试在这里跑；开发和编译尽量放在 `rdl-dev2`，需要时也可在这里做集成测试；
+  - CPU 划分按物理核：被测栈 `0,1,4,5`（2 个物理核），发生器、判定服务等压测侧 `2,3,6,7`（2 个物理核）。T33 profile 预留的 8 vCPU 划分正好是这个；
+  - 这里的结果只与同一台机器上的结果比较，不与 `rdl-dev`（T29、T38）或 `rdl-dev2` 上的数字直接比较；
   - 派到这台机器的任务，卡里写 `rdl-dev` 或 `rdl-dev2` 的地方按 `rdl-dev3` 执行，报告里写明。
 - 规则与 `rdl-dev2` 相同：工作目录 `~/work/rustdatalake-Txx`；所有 Docker 操作在本机 `flock /tmp/rdl-docker.lock` 内进行，锁内最后一步清理；编译设 `CARGO_PROFILE_DEV_DEBUG=0`；同时开工的代理不超过 2 个。
-- 机器到期会被删除，上面不保留任何东西。需要留存的结果在 PR 合并前拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。
+- 机器到期会被删除，上面不保留任何东西。正式结果的原始目录（含 manifest、HdrHistogram 日志、resources.csv）在 PR 合并前必须完整拷贝到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`，报告里写明归档路径。机器删除后无法在同一规格上补跑，正式运行要一次跑全。
 - **禁止**把这台机器的 IP、主机名、用户名或密钥写进仓库、日志、报告或 PR 描述，只写别名 `rdl-dev3`。
 
 ## 上游问题：一律起草 issue

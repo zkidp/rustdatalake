@@ -302,6 +302,111 @@ rdl migrate status migrate-plan.json
 | `rdl migrate validate` | Every migrated table and query matches | Any difference or read failure, or an error | — |
 | `rdl migrate status` | Status printed (read-only) | Error | — |
 
+## Connecting to an External Iceberg REST Catalog
+
+By default (`RDL_CATALOG_KIND=local`), `rdl` manages and connects to the local RustFS + Lakekeeper stack. To query (`rdl sql`, including `INSERT INTO`), load (`rdl seed`), or check (`rdl status`) an external Iceberg REST catalog, set `RDL_CATALOG_KIND=rest`. Local stack lifecycle commands (`rdl up`, `rdl down`, `rdl init`, `rdl compact`) refuse to run when `RDL_CATALOG_KIND=rest`.
+
+### Configuration Variables
+
+| Variable | Values / Format | Description |
+| --- | --- | --- |
+| `RDL_CATALOG_KIND` | `local` (default) or `rest` | `local` preserves the local Lakekeeper + RustFS behavior unchanged |
+| `RDL_CATALOG_URI` | `http(s)://...` | Required in `rest` mode; root REST catalog URL (no `/catalog` suffix is appended) |
+| `RDL_WAREHOUSE` | String (default `lake`) | Warehouse or catalog identifier passed to the REST catalog |
+| `RDL_NAMESPACE` | String (default `demo`) | Default namespace for `rdl sql`, `rdl seed`, and `rdl status` |
+| `RDL_CATALOG_AUTH` | `none` (default), `token`, `oauth2` | Authentication mode in `rest` mode |
+| `RDL_CATALOG_TOKEN` | String | Static bearer token when `RDL_CATALOG_AUTH=token` |
+| `RDL_CATALOG_CREDENTIAL` | `client_id:client_secret` | OAuth2 client credentials when `RDL_CATALOG_AUTH=oauth2` |
+| `RDL_CATALOG_OAUTH2_URI` | `http(s)://...` | Optional OAuth2 token endpoint; defaults to `<RDL_CATALOG_URI>/v1/oauth/tokens` |
+| `RDL_CATALOG_SCOPE` | String (default `catalog`) | Optional OAuth2 scope (e.g. `PRINCIPAL_ROLE:ALL` for Polaris / Snowflake Open Catalog) |
+| `RDL_CATALOG_HEADER_<NAME>` | String | Extra HTTP header forwarded as `header.<name>`. Conversion rule: `__` decodes to `_`, single `_` decodes to `-`, ASCII letters are lowercased (e.g. `RDL_CATALOG_HEADER_POLARIS_REALM=POLARIS` -> `polaris-realm`). Use `RDL_CATALOG_ACCESS_DELEGATION` instead of setting `X-Iceberg-Access-Delegation` manually |
+| `RDL_CATALOG_ACCESS_DELEGATION` | `vended-credentials` (default), `none` | `vended-credentials` sends `X-Iceberg-Access-Delegation: vended-credentials`; `none` omits the header and relies on local cloud credentials |
+
+All credentials (`RDL_CATALOG_TOKEN`, `RDL_CATALOG_CREDENTIAL`, custom header values, and storage keys) are redacted from `Debug` output, logs, error messages, and `rdl status`.
+
+### Storage Selection and Credentials
+
+In `rest` mode, `rdl` does **not** rewrite storage endpoints or force `path-style` / region overrides; it uses the catalog-returned table properties and selects the OpenDAL backend from each table location URI:
+
+- **S3 (`s3://`, `s3a://`):** uses catalog-vended credentials (`s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`) when returned; otherwise falls back to the standard AWS chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, `AWS_PROFILE` / `~/.aws/credentials`, Web Identity, and ECS/EC2 instance metadata).
+- **ADLS Gen2 (`abfss://`, `abfs://`, `wasbs://`, `wasb://`):** uses catalog-returned `adls.*` properties (`adls.account-name`, `adls.account-key`, `adls.sas-token`, or service principal `adls.tenant-id`/`adls.client-id`/`adls.client-secret`) when present; otherwise uses OpenDAL's Azure credential chain (`AZURE_STORAGE_ACCOUNT_NAME` + `AZURE_STORAGE_ACCOUNT_KEY`, `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_BEARER_TOKEN`, Azure CLI `az login`, service principal `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET` or `AZURE_CLIENT_CERTIFICATE_PATH`, Azure Pipelines / Workload Identity, and Azure VM Managed Identity).
+- **GCS (`gs://`, `gcs://`):** uses catalog-returned `gcs.*` properties (`gcs.oauth2.token`, `gcs.credentials-json`) when present; otherwise uses OpenDAL's Google Cloud credential chain (`GOOGLE_APPLICATION_CREDENTIALS`, Application Default Credentials from `gcloud auth application-default login`, and GCE VM metadata).
+
+### Examples
+
+#### Local Apache Polaris (verified via `it_catalog_rest`)
+
+Start the test stack with `deploy/compose.polaris.yaml`, create a catalog, then connect with OAuth2:
+
+```bash
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="http://127.0.0.1:18181/api/catalog"
+export RDL_WAREHOUSE="polaris_wh"
+export RDL_NAMESPACE="demo"
+export RDL_CATALOG_AUTH=oauth2
+export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+export RDL_CATALOG_SCOPE="PRINCIPAL_ROLE:ALL"
+export RDL_CATALOG_HEADER_POLARIS_REALM="POLARIS"
+# Use `none` + AWS_* env vars when local S3-compatible storage has no STS endpoint:
+export RDL_CATALOG_ACCESS_DELEGATION=none
+export AWS_ACCESS_KEY_ID="<s3_access_key>"
+export AWS_SECRET_ACCESS_KEY="<s3_secret_key>"
+export AWS_REGION="us-east-1"
+export AWS_ENDPOINT_URL="http://127.0.0.1:19000"
+
+rdl status
+rdl seed tpch-sf0.1
+rdl sql -e "SELECT count(*) FROM demo.lineitem"
+```
+
+#### Databricks Unity Catalog *(not verified on a real account; planned for T40)*
+
+```bash
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="https://<workspace-host>/api/2.1/unity-catalog/iceberg-rest"
+export RDL_WAREHOUSE="<unity_catalog_name>"
+export RDL_NAMESPACE="<schema_name>"
+# Option A: Personal access token
+export RDL_CATALOG_AUTH=token
+export RDL_CATALOG_TOKEN="<databricks_pat>"
+# Option B: OAuth2 service principal (replace AUTH/TOKEN above)
+# export RDL_CATALOG_AUTH=oauth2
+# export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+# export RDL_CATALOG_OAUTH2_URI="https://<workspace-host>/oidc/v1/token"
+# export RDL_CATALOG_SCOPE="all-apis"
+
+rdl status
+rdl sql -e "SHOW TABLES"
+```
+
+#### Snowflake Open Catalog and Horizon *(not verified on a real account; planned for T40)*
+
+```bash
+# Snowflake Open Catalog (Polaris-based)
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="https://<account-identifier>.snowflakecomputing.com/polaris/api/catalog"
+export RDL_WAREHOUSE="<catalog_name>"
+export RDL_NAMESPACE="<namespace>"
+export RDL_CATALOG_AUTH=oauth2
+export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+export RDL_CATALOG_SCOPE="PRINCIPAL_ROLE:<role_name>"
+
+# Snowflake Horizon Iceberg REST
+# export RDL_CATALOG_URI="https://<account-identifier>.snowflakecomputing.com/polaris/api/catalog"
+# export RDL_WAREHOUSE="<database_name>"
+# export RDL_CATALOG_AUTH=token
+# export RDL_CATALOG_TOKEN="<programmatic_access_token_or_oauth_token>"
+
+rdl status
+rdl sql -e "SHOW TABLES"
+```
+
+### Currently Unsupported (External Catalogs)
+
+- **AWS SigV4 signing (`glue`, `s3tables`):** `iceberg-catalog-rest 0.11.0` does not ship SigV4 catalog authentication, so AWS Glue Data Catalog and AWS S3 Tables REST endpoints cannot be connected yet (tracked upstream in [apache/iceberg-rust#1236](https://github.com/apache/iceberg-rust/issues/1236), [#3092](https://github.com/apache/iceberg-rust/pull/3092), [#2660](https://github.com/apache/iceberg-rust/pull/2660); see [docs/reports/T39.md](docs/reports/T39.md)).
+- **Remote S3 signing (`s3.remote-signing-enabled=true`):** `iceberg-rust 0.11.0` does not support remote signing; `rdl` fails explicitly instead of silently falling back.
+- **ADLS Gen2 (`abfss://`) end-to-end emulator verification:** `opendal-azdls` is enabled and covered by URI-selection unit tests, but Azurite lacks full ADLS Gen2 DFS API compatibility; live Azure verification is deferred to T40.
+
 ## Known Limitations
 
 - **Development only (authentication disabled):** No service authentication is enabled; host ports bind only to `127.0.0.1` and credentials are written to `deploy/.env`. High availability, multi-tenancy, Kerberos, Hadoop API compatibility, and Helm/Kubernetes are out of scope for v1 ([docs/DESIGN.md](docs/DESIGN.md), [docs/reports/T05.md](docs/reports/T05.md)).

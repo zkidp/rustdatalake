@@ -1,0 +1,242 @@
+# T36 Flink baseline: f-tuned-kafka (identical engine/lakehouse stack to f-tuned; broker is
+# switched to Apache Kafka 4.3.2 KRaft via group.toml `broker = "kafka"`).
+# Merged with bench/fraud/compose.yaml by `rdl bench fraud run`.
+# All images are pinned to digests from versions.lock.
+
+services:
+  minio:
+    image: ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
+    user: "0:0"
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+      MINIO_ROOT_PASSWORD: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+    volumes:
+      - flink-minio-data:/data
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_FLINK_MINIO:-512m}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  minio-init:
+    image: ghcr.io/zkidp/minio:RELEASE.2026-11-23T00-10-37Z@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc --config-dir /tmp/.mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc --config-dir /tmp/.mc mb --ignore-existing local/lake
+        mc --config-dir /tmp/.mc mb --ignore-existing local/checkpoints
+    environment:
+      MINIO_ROOT_USER: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+      MINIO_ROOT_PASSWORD: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: 256m
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_USER: ${RDL_FRAUD_PG_USER:-rdlbench}
+      POSTGRES_PASSWORD: ${RDL_FRAUD_PG_PASS:-rdlbench123}
+      POSTGRES_DB: metastore
+    volumes:
+      - flink-pg-data:/var/lib/postgresql/data
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_FLINK_POSTGRES:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d metastore"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  hive-metastore:
+    build:
+      context: ../../flink
+      dockerfile: Dockerfile.hms
+    image: rdl-fraud-hms:3.1.3
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if ! HADOOP_CLIENT_OPTS="-Xmx512m $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -info >/dev/null 2>&1; then
+          HADOOP_CLIENT_OPTS="-Xmx512m $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -initSchema
+        fi
+        export HADOOP_HEAPSIZE=512
+        export IS_RESUME=true
+        exec /entrypoint.sh
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      AWS_ACCESS_KEY_ID: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+      AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+      AWS_REGION: us-east-1
+      SERVICE_OPTS: "-Xmx512m -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${RDL_FRAUD_PG_USER:-rdlbench} -Djavax.jdo.option.ConnectionPassword=${RDL_FRAUD_PG_PASS:-rdlbench123} -Dhive.metastore.warehouse.dir=file:///opt/hive/data/warehouse -Dhive.metastore.disallow.incompatible.col.type.changes=false"
+    configs:
+      - source: flink-hms-core-site
+        target: /opt/hive/conf/core-site.xml
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_FLINK_HMS:-1g}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9083'"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 15s
+
+  jobmanager:
+    build:
+      context: ../../flink
+      dockerfile: Dockerfile
+    image: rdl-fraud-flink:2.3.1-iceberg-1.12.0
+    command: ["jobmanager"]
+    ports:
+      - "127.0.0.1:18081:8081"
+    volumes:
+      - ${RDL_FRAUD_FLINK_METRICS_DIR:-/tmp/rdl-flink-metrics}:/metrics
+    environment:
+      AWS_ACCESS_KEY_ID: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+      AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+      AWS_REGION: us-east-1
+      RDL_FRAUD_WORKLOAD: ${RDL_FRAUD_WORKLOAD:-w1}
+      RDL_FRAUD_BROKER: ${RDL_FRAUD_BROKER:-broker:29092}
+      RDL_FRAUD_STACK_CPUS: ${RDL_FRAUD_STACK_CPUS:-0,2}
+      RDL_FRAUD_REDIS_URL: redis://redis:6379
+      RDL_FRAUD_FAN_IN_MIN_SENDERS: ${RDL_FRAUD_FAN_IN_MIN_SENDERS:-10}
+      RDL_FRAUD_FAN_OUT_MIN_RECEIVERS: ${RDL_FRAUD_FAN_OUT_MIN_RECEIVERS:-10}
+      RDL_FRAUD_STRUCTURING_MIN_CENTS: ${RDL_FRAUD_STRUCTURING_MIN_CENTS:-900000}
+      RDL_FRAUD_STRUCTURING_MAX_CENTS: ${RDL_FRAUD_STRUCTURING_MAX_CENTS:-1000000}
+      RDL_FRAUD_STRUCTURING_MIN_COUNT: ${RDL_FRAUD_STRUCTURING_MIN_COUNT:-3}
+      RDL_FLINK_CHECKPOINT_INTERVAL_MS: ${RDL_FLINK_CHECKPOINT_INTERVAL_MS:-15000}
+      RDL_FLINK_BUFFER_TIMEOUT_MS: ${RDL_FLINK_BUFFER_TIMEOUT_MS:-5}
+      RDL_FLINK_PARALLELISM: ${RDL_FLINK_PARALLELISM:-auto}
+      RDL_FLINK_STATE_TTL_HOURS: ${RDL_FLINK_STATE_TTL_HOURS:-48}
+      RDL_FLINK_REDIS_BATCH_SIZE: ${RDL_FLINK_REDIS_BATCH_SIZE:-50}
+      RDL_FLINK_REDIS_FLUSH_MS: ${RDL_FLINK_REDIS_FLUSH_MS:-10}
+      RDL_FLINK_HMS_URI: thrift://hive-metastore:9083
+      RDL_FLINK_S3_ENDPOINT: http://minio:9000
+      RDL_FLINK_WAREHOUSE: s3://lake/warehouse
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        jobmanager.memory.process.size: 768m
+        execution.buffer-timeout: 5ms
+        state.backend.type: rocksdb
+        state.backend.incremental: true
+        state.backend.rocksdb.memory.managed: true
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: s3a://checkpoints/flink
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+        s3.secret-key: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+        rest.flamegraph.enabled: false
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_FLINK_JM:-1g}
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/overview | grep -q '\"taskmanagers\"'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  taskmanager:
+    build:
+      context: ../../flink
+      dockerfile: Dockerfile
+    image: rdl-fraud-flink:2.3.1-iceberg-1.12.0
+    command: ["taskmanager"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+      AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+      AWS_REGION: us-east-1
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.memory.process.size: 2560m
+        taskmanager.memory.managed.fraction: 0.4
+        taskmanager.numberOfTaskSlots: 4
+        execution.buffer-timeout: 5ms
+        state.backend.type: rocksdb
+        state.backend.incremental: true
+        state.backend.rocksdb.memory.managed: true
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: s3a://checkpoints/flink
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: ${RDL_FRAUD_MINIO_USER:-rdlbench}
+        s3.secret-key: ${RDL_FRAUD_MINIO_PASS:-rdlbench123}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_FLINK_TM:-3g}
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://jobmanager:8081/taskmanagers | grep -q '\"slotsNumber\"'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+configs:
+  flink-hms-core-site:
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <configuration>
+        <property>
+          <name>fs.s3.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.impl</name>
+          <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+        </property>
+        <property>
+          <name>fs.s3a.endpoint</name>
+          <value>http://minio:9000</value>
+        </property>
+        <property>
+          <name>fs.s3a.path.style.access</name>
+          <value>true</value>
+        </property>
+        <property>
+          <name>fs.s3a.connection.ssl.enabled</name>
+          <value>false</value>
+        </property>
+        <property>
+          <name>fs.s3a.aws.credentials.provider</name>
+          <value>com.amazonaws.auth.EnvironmentVariableCredentialsProvider</value>
+        </property>
+      </configuration>
+
+networks:
+  default:
+    # RFC-1123 network name without underscores (Hive 3.1.3 HiveMetaStoreClient.resolveUris
+    # reverse-resolves container hostnames and rejects underscores in Java URI).
+    name: rdl-fraud-net
+
+volumes:
+  flink-minio-data:
+  flink-pg-data:
