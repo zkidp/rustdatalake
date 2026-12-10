@@ -106,9 +106,15 @@ WHERE to_timestamp(day / 1000) + INTERVAL '172800 seconds' >= NOW();
 
 -- W2 alerts (CONTRACT.md §6.3): fire immediately on the first transfer in offset order that
 -- satisfies each rule, exactly once per (account_id, day, rule).
--- Running w2_alerts at streaming_parallelism = 1 preserves strict FIFO kafka_offset ordering
--- between the first-occurrence dedup stage and the N-th counterparty TopN stage so no
--- cross-actor reordering can trigger a retraction or duplicate emission.
+-- 1. Running w2_alerts at streaming_parallelism = 1 preserves barrier-aligned FIFO ordering
+--    from the single-partition transfer source across barriers.
+-- 2. Within a single barrier, Stage 1's StreamGroupTopN (deduping counterparties) may iterate
+--    its dirty-group hash table in non-offset order and split output across 256-row chunks,
+--    causing Stage 2 to momentarily emit a higher-offset trigger and then retract/replace it
+--    within the same barrier (observed on IBM AML HI-Small bursts).
+-- 3. Wrapping the UNION ALL in an outer GROUP BY (account_id, day, rule) places a
+--    barrier-flushed StreamHashAgg ahead of w2_alerts_sink, coalescing all intra-barrier
+--    insert/delete/insert churn into a single final INSERT per alert key per barrier.
 SET streaming_parallelism = 1;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS w2_alerts AS
@@ -211,12 +217,22 @@ structuring_alerts AS (
         WHERE amount_cents >= :structuring_min AND amount_cents < :structuring_max
     ) t
     WHERE cnt_rn = :structuring_cnt
+),
+raw_alerts AS (
+    SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM fan_in_alerts
+    UNION ALL
+    SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM fan_out_alerts
+    UNION ALL
+    SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM structuring_alerts
 )
-SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM fan_in_alerts
-UNION ALL
-SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM fan_out_alerts
-UNION ALL
-SELECT account_id, day, rule, trigger_event_time, trigger_transfer_id FROM structuring_alerts;
+SELECT
+    account_id,
+    day,
+    rule,
+    MIN(trigger_event_time)::BIGINT AS trigger_event_time,
+    MIN(trigger_transfer_id)::BIGINT AS trigger_transfer_id
+FROM raw_alerts
+GROUP BY account_id, day, rule;
 
 CREATE SINK IF NOT EXISTS w2_alerts_sink AS
 SELECT
