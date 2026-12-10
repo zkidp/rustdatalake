@@ -1,6 +1,6 @@
 # Upstream PR Draft: `apache/iceberg`
 
-> Status: Local branch ready for developer review (do NOT push or open automatically).
+> Status: Opened 2026-12-11 as [apache/iceberg#19451](https://github.com/apache/iceberg/pull/19451) from `zkidp/iceberg:docs-flink-hive-connector-2x`, with the developer's approval.
 > Source issue draft: [iceberg-flink2-hive-connector-doc-404.md](iceberg-flink2-hive-connector-doc-404.md) (tracker row 14). Task: T45.
 > Local branch: `docs-flink-hive-connector-2x`, commit `5db1aca7ab951a6d8d9b57d667ae4a299b318512`, based on `apache/iceberg` `main` at `fed6f30e19275a32f6619ed66bcf00d884c9662b` (2026-12-10). Only `docs/docs/flink.md` changes (+14 / −7).
 > Duplicate check (2026-12-11): `gh search issues` / `gh search prs` in `apache/iceberg` for `flink-sql-connector-hive`, `flink-sql-connector-hive-2.3.9`, `flink hive connector 404` and `Flink 2 hive catalog docs`, plus open PRs touching `docs/docs/flink.md`, found no issue or PR about this link. [#18460](https://github.com/apache/iceberg/pull/18460) (merged) fixed other broken links in the same file but not this one.
