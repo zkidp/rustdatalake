@@ -78,6 +78,19 @@ impl Default for ProbeSettings {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RisingWaveTunedSettings {
+    pub barrier_interval_ms: Option<u64>,
+    pub checkpoint_frequency: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RisingWaveSettings {
+    pub tuned: RisingWaveTunedSettings,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FraudProfile {
     pub name: String,
@@ -100,6 +113,8 @@ pub struct FraudProfile {
     pub w2: AlertThresholds,
     #[serde(default)]
     pub synthetic: SyntheticConfig,
+    #[serde(default)]
+    pub risingwave: RisingWaveSettings,
 }
 
 impl FraudProfile {

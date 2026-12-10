@@ -15,7 +15,7 @@ use rdl_fraud::{
     load::{self, LoadOptions, WorkloadKind},
     refengine::{self, RefEngineOptions},
     results::{read_json, write_json},
-    run::{self, RunOptions},
+    run::{self, ColdIdleOptions, RunOptions, SuiteOptions},
     serve::{self, ServeOptions},
     source::{DatasetPaths, SourceKind, expand_home},
     training::{self, Split},
@@ -49,6 +49,11 @@ enum FraudCommand {
     /// Compare an XGBoost JSON model with train.py predictions (fails above 1e-6).
     #[command(name = "model-check")]
     ModelCheck(ModelCheckArgs),
+    /// Run a multi-group formal suite with progressive stopping, resume, and per-tier directories.
+    Suite(SuiteArgs),
+    /// Measure cold-start time and idle memory (T14 methodology) for one or more groups.
+    #[command(name = "cold-idle")]
+    ColdIdle(ColdIdleArgs),
 }
 
 #[derive(Args, Clone)]
@@ -102,8 +107,90 @@ struct RunArgs {
     /// Override measurement seconds.
     #[arg(long)]
     duration: Option<u64>,
+    /// Stop advancing to higher rates once a tier is unsustainable (T37).
+    #[arg(long)]
+    stop_when_unsustainable: bool,
+    /// Skip rate tiers that already have a completed tier.json.
+    #[arg(long)]
+    resume: bool,
+    /// Verify Iceberg lakehouse row counts after check (before teardown).
+    #[arg(long)]
+    verify_lakehouse: bool,
+    /// Optional Step-0 override for RisingWave barrier_interval_ms (tuned groups only).
+    #[arg(long)]
+    rw_barrier_ms: Option<u64>,
+    /// Optional Step-0 override for RisingWave checkpoint_frequency (tuned groups only).
+    #[arg(long)]
+    rw_checkpoint_freq: Option<u64>,
     #[command(flatten)]
     datasets: DatasetArgs,
+}
+
+#[derive(Args)]
+struct SuiteArgs {
+    /// Comma-separated groups to run in order.
+    #[arg(long, value_delimiter = ',')]
+    groups: Vec<String>,
+    /// Comma-separated workloads (`w1`, `w2`).
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["w1".to_owned(), "w2".to_owned()])]
+    workloads: Vec<String>,
+    /// `synthetic`, `sparkov` or `ibm-aml`.
+    #[arg(long, default_value = "synthetic")]
+    source: String,
+    /// Comma-separated rate tiers (events/s); defaults to the profile's.
+    #[arg(long, value_delimiter = ',')]
+    rates: Vec<u32>,
+    /// Profile name under bench/fraud/profiles or a path to a .toml file.
+    #[arg(long, default_value = "rdl-dev3")]
+    profile: String,
+    /// CPU layout from the profile; defaults to the profile's.
+    #[arg(long)]
+    layout: Option<String>,
+    /// Root output directory (each group/workload/rate gets its own subdirectory).
+    #[arg(long)]
+    output: PathBuf,
+    /// XGBoost JSON model; without it the built-in logistic fallback is used.
+    #[arg(long)]
+    model: Option<PathBuf>,
+    /// Override warmup seconds.
+    #[arg(long)]
+    warmup: Option<u64>,
+    /// Override measurement seconds.
+    #[arg(long)]
+    duration: Option<u64>,
+    /// Stop advancing to higher rates once a tier is unsustainable (default true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    stop_when_unsustainable: bool,
+    /// Skip completed tiers on rerun (default true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    resume: bool,
+    /// Verify Iceberg lakehouse row counts after check (before teardown).
+    #[arg(long)]
+    verify_lakehouse: bool,
+    #[command(flatten)]
+    datasets: DatasetArgs,
+}
+
+#[derive(Args)]
+struct ColdIdleArgs {
+    /// Comma-separated groups to measure.
+    #[arg(long, value_delimiter = ',')]
+    groups: Vec<String>,
+    /// Profile name under bench/fraud/profiles or a path to a .toml file.
+    #[arg(long, default_value = "rdl-dev3")]
+    profile: String,
+    /// CPU layout from the profile; defaults to the profile's.
+    #[arg(long)]
+    layout: Option<String>,
+    /// Output directory for cold_idle.json, resources.csv, and fraud_cold_idle.csv.
+    #[arg(long)]
+    output: PathBuf,
+    /// Idle sampling duration in seconds after stack is ready.
+    #[arg(long, default_value_t = 60)]
+    idle_secs: u64,
+    /// Workload mode used when bringing up the stack (`w1` or `w2`).
+    #[arg(long, default_value = "w1")]
+    workload: String,
 }
 
 #[derive(Args)]
@@ -300,6 +387,8 @@ pub(crate) fn run(root: &Path, args: FraudArgs) -> Result<()> {
             );
             Ok(())
         }
+        FraudCommand::Suite(a) => cmd_suite(root, a),
+        FraudCommand::ColdIdle(a) => cmd_cold_idle(root, a),
     }
 }
 
@@ -329,6 +418,11 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
         warmup_secs: a.warmup,
         measure_secs: a.duration,
         rdl_exe: std::env::current_exe().context("locate the rdl executable")?,
+        stop_when_unsustainable: a.stop_when_unsustainable,
+        resume: a.resume,
+        verify_lakehouse: a.verify_lakehouse,
+        rw_barrier_interval_ms: a.rw_barrier_ms,
+        rw_checkpoint_frequency: a.rw_checkpoint_freq,
     };
     println!(
         "Fraud benchmark group={} workload={} source={} rates={:?} → {}",
@@ -341,14 +435,32 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
     let summary = runtime()?.block_on(run::run(&opts))?;
     for t in &summary.tiers {
         println!(
-            "  rate {:>6}: check {} | offline decisions {} | ref late {} | engine late {}",
+            "  rate {:>6}: check {} | offline decisions {} | ref late {} | engine late {} | sustainable {:?}",
             t.rate,
             t.check,
             t.offline_decisions,
             t.ref_late,
             t.engine_late
-                .map_or_else(|| "n/a".into(), |v| v.to_string())
+                .map_or_else(|| "n/a".into(), |v| v.to_string()),
+            t.sustainable,
         );
+        if !t.unsustainable_reasons.is_empty() {
+            println!("    unsustainable: {}", t.unsustainable_reasons.join("; "));
+        }
+        if let Some(restored) = t.flink_restored {
+            println!(
+                "    flink checkpoints: restored={} completed={:?} failed={:?}",
+                restored, t.flink_ckpt_completed, t.flink_ckpt_failed
+            );
+        }
+        if let Some(lh) = &t.lakehouse {
+            for tbl in &lh.tables {
+                println!(
+                    "    lakehouse {}: expected={} actual={:?} files={:?} status={}",
+                    tbl.table, tbl.expected_records, tbl.actual_records, tbl.data_files, tbl.status
+                );
+            }
+        }
         if let Some(e) = &t.error {
             println!("    error: {e}");
         }
@@ -357,8 +469,110 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
         }
     }
     println!("Results written to: {}", summary.output_dir.display());
-    if !summary.all_match() {
+    if !a.stop_when_unsustainable && !summary.all_match() {
         bail!("consistency check failed (see tier.json / check.json)");
+    }
+    if a.stop_when_unsustainable && summary.tiers.iter().any(|t| t.is_sustainable_mismatch()) {
+        bail!(
+            "STOP RULE #1: sustainable tier had consistency MISMATCH (see tier.json / check.json)"
+        );
+    }
+    Ok(())
+}
+
+fn cmd_suite(root: &Path, a: SuiteArgs) -> Result<()> {
+    let (profile_path, profile) = load_profile(root, &a.profile)?;
+    if a.groups.is_empty() {
+        bail!("--groups must specify at least one group");
+    }
+    let workloads: Vec<WorkloadKind> = a
+        .workloads
+        .iter()
+        .map(|w| WorkloadKind::parse(w))
+        .collect::<std::result::Result<_, _>>()?;
+    let rates = if a.rates.is_empty() {
+        profile.run.rates.clone()
+    } else {
+        a.rates
+    };
+    let opts = SuiteOptions {
+        repo_root: root.to_path_buf(),
+        groups: a.groups,
+        workloads,
+        source: SourceKind::parse(&a.source)?,
+        rates,
+        profile_path,
+        layout: a.layout,
+        output_dir: a.output,
+        datasets: a.datasets.paths(),
+        model_file: a.model,
+        warmup_secs: a.warmup,
+        measure_secs: a.duration,
+        rdl_exe: std::env::current_exe().context("locate the rdl executable")?,
+        stop_when_unsustainable: a.stop_when_unsustainable,
+        resume: a.resume,
+        verify_lakehouse: a.verify_lakehouse,
+    };
+    println!(
+        "Fraud suite groups={:?} workloads={:?} source={} rates={:?} → {}",
+        opts.groups,
+        opts.workloads
+            .iter()
+            .map(|w| w.as_str())
+            .collect::<Vec<_>>(),
+        opts.source.as_str(),
+        opts.rates,
+        opts.output_dir.display()
+    );
+    let progress = runtime()?.block_on(run::run_suite(&opts))?;
+    println!("Suite finished ({} tier records):", progress.records.len());
+    for rec in &progress.records {
+        println!(
+            "  {:<18} {:<3} {:>6}: {:<22} check={:<8} offline={:<15} late={} flink_restored={:?}",
+            rec.group,
+            rec.workload,
+            rec.rate,
+            rec.status,
+            rec.tier.check,
+            rec.tier.offline_decisions,
+            rec.tier.ref_late,
+            rec.tier.flink_restored,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cold_idle(root: &Path, a: ColdIdleArgs) -> Result<()> {
+    let (profile_path, _profile) = load_profile(root, &a.profile)?;
+    if a.groups.is_empty() {
+        bail!("--groups must specify at least one group");
+    }
+    let workload = WorkloadKind::parse(&a.workload)?;
+    let rt = runtime()?;
+    for group in &a.groups {
+        let opts = ColdIdleOptions {
+            repo_root: root.to_path_buf(),
+            group: group.clone(),
+            profile_path: profile_path.clone(),
+            layout: a.layout.clone(),
+            output_dir: a.output.clone(),
+            idle_secs: a.idle_secs,
+            workload,
+        };
+        let summary = rt.block_on(run::cold_idle(&opts))?;
+        let r = &summary.row;
+        println!(
+            "cold-idle {:<18}: cold_start={:.2}s (up={:.2}s setup={:.2}s) | idle_med total={:.1} MiB (engine={:.1}, lakehouse={:.1}, infra={:.1}) peak={:.1} MiB",
+            r.group,
+            r.cold_start_ms as f64 / 1000.0,
+            r.compose_up_ms as f64 / 1000.0,
+            r.setup_ms as f64 / 1000.0,
+            r.total_idle_mib_median,
+            r.engine_idle_mib_median,
+            r.lakehouse_idle_mib_median,
+            r.infra_idle_mib_median,
+            r.total_idle_mib_peak,
+        );
     }
     Ok(())
 }

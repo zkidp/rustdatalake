@@ -25,8 +25,9 @@ use crate::{
     FraudError, Result,
     check::{self, CheckOptions, CheckOutcome},
     config::{FraudProfile, GroupConfig, ReadyCheck, StoreKind},
+    contract::{TOPIC_DECISIONS, TOPIC_TRANSFER, TOPIC_TXN},
     event::now_ms,
-    kafka::Broker,
+    kafka::{self, Broker},
     load::{LoadOptions, LoadResult, WorkloadKind},
     results::{CheckRow, LatencyRow, RowKey, ThroughputRow, append_csv, read_json, write_json},
     serve::StatsReport,
@@ -40,6 +41,13 @@ pub const COMPOSE_PROJECT: &str = "rdl-fraud";
 pub const BROKER_HOST: &str = "127.0.0.1:19092";
 /// In-network address engines use (`broker` alias on the compose network).
 pub const BROKER_INTERNAL: &str = "broker:29092";
+
+/// T37 sustainability thresholds (docs/tasks/T37-fraud-formal.md).
+pub const W1_LATENCY_P99_LIMIT_MS: f64 = 100.0;
+pub const W1_FRESHNESS_P99_LIMIT_MS: f64 = 2_000.0;
+pub const W2_ALERT_P99_LIMIT_MS: f64 = 10_000.0;
+pub const MIN_ACHIEVED_RATE_RATIO: f64 = 0.99;
+pub const MAX_SETTLE_SECS: f64 = 30.0;
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -57,6 +65,33 @@ pub struct RunOptions {
     pub measure_secs: Option<u64>,
     /// Path of the `rdl` binary used to spawn the service, engine and load generator.
     pub rdl_exe: PathBuf,
+    /// Stop advancing to higher rate tiers once a tier fails the T37 sustainability criteria.
+    pub stop_when_unsustainable: bool,
+    /// Skip rate tiers whose `tier.json` already exists without errors.
+    pub resume: bool,
+    /// Verify Iceberg lakehouse row counts after check (before `down -v`).
+    pub verify_lakehouse: bool,
+    /// Optional Step-0 override for RisingWave `RW_BARRIER_INTERVAL_MS`.
+    pub rw_barrier_interval_ms: Option<u64>,
+    /// Optional Step-0 override for RisingWave `RW_CHECKPOINT_FREQUENCY`.
+    pub rw_checkpoint_frequency: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LakehouseTableCheck {
+    pub table: String,
+    pub expected_records: u64,
+    pub actual_records: Option<u64>,
+    pub data_files: Option<u64>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LakehouseCheck {
+    pub wait_secs: f64,
+    pub tables: Vec<LakehouseTableCheck>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,6 +117,12 @@ pub struct FraudManifest {
     pub tiers: Vec<TierSummary>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sustainability {
+    pub sustainable: bool,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TierSummary {
     pub rate: u32,
@@ -92,6 +133,96 @@ pub struct TierSummary {
     pub diffs: Vec<String>,
     pub offline_diffs: Vec<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub sustainable: Option<bool>,
+    #[serde(default)]
+    pub unsustainable_reasons: Vec<String>,
+    #[serde(default)]
+    pub flink_restored: Option<u64>,
+    #[serde(default)]
+    pub flink_ckpt_completed: Option<u64>,
+    #[serde(default)]
+    pub flink_ckpt_failed: Option<u64>,
+    #[serde(default)]
+    pub lakehouse: Option<LakehouseCheck>,
+}
+
+impl TierSummary {
+    /// True when a sustainable tier has a genuine consistency mismatch (not caused by late events).
+    pub fn is_sustainable_mismatch(&self) -> bool {
+        if self.sustainable != Some(true) || self.error.is_some() || self.ref_late > 0 {
+            return false;
+        }
+        self.check == "MISMATCH" || self.offline_decisions.starts_with("MISMATCH")
+    }
+}
+
+/// Evaluate T37 sustainability criteria for a completed tier.
+pub fn evaluate_sustainability(
+    workload: WorkloadKind,
+    rate: u32,
+    load: &LoadResult,
+    settle_secs: f64,
+) -> Sustainability {
+    let mut reasons = Vec::new();
+    let min_rate = f64::from(rate) * MIN_ACHIEVED_RATE_RATIO;
+    let achieved = load.achieved_rate();
+    if achieved < min_rate {
+        reasons.push(format!(
+            "achieved_rate {achieved:.1}/s < 99% of {rate} ({min_rate:.1}/s)"
+        ));
+    }
+    if settle_secs > MAX_SETTLE_SECS {
+        reasons.push(format!(
+            "settle_secs {settle_secs:.1}s > {MAX_SETTLE_SECS:.0}s"
+        ));
+    }
+    match workload {
+        WorkloadKind::W1 => {
+            match load.latency.iter().find(|r| r.stage == "client") {
+                Some(c) if c.count > 0 => {
+                    if c.p99_ms > W1_LATENCY_P99_LIMIT_MS {
+                        reasons.push(format!(
+                            "decision p99 {:.2} ms > {:.0} ms",
+                            c.p99_ms, W1_LATENCY_P99_LIMIT_MS
+                        ));
+                    }
+                }
+                _ => reasons.push("no client decision latency samples".into()),
+            }
+            match &load.freshness {
+                Some(f) if f.probes > 0 => {
+                    if f.p99_ms > W1_FRESHNESS_P99_LIMIT_MS {
+                        reasons.push(format!(
+                            "freshness p99 {:.1} ms > {:.0} ms",
+                            f.p99_ms, W1_FRESHNESS_P99_LIMIT_MS
+                        ));
+                    }
+                }
+                _ => reasons.push("no freshness probe samples".into()),
+            }
+        }
+        WorkloadKind::W2 => {
+            let mut total_alerts = 0u64;
+            for a in &load.alerts {
+                total_alerts += a.alerts;
+                if a.alerts > 0 && a.p99_ms > W2_ALERT_P99_LIMIT_MS {
+                    reasons.push(format!(
+                        "alert {} p99 {:.1} ms > {:.0} ms",
+                        a.rule, a.p99_ms, W2_ALERT_P99_LIMIT_MS
+                    ));
+                }
+            }
+            let measure_ms = load.measure_end_ms.saturating_sub(load.measure_start_ms);
+            if total_alerts == 0 && measure_ms >= 60_000 {
+                reasons.push("no alerts observed during measurement/drain window".into());
+            }
+        }
+    }
+    Sustainability {
+        sustainable: reasons.is_empty(),
+        reasons,
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -154,13 +285,33 @@ async fn run_checked(mut cmd: Command, what: &str) -> Result<String> {
 }
 
 struct Stack<'a> {
-    o: &'a RunOptions,
+    repo_root: &'a Path,
     group: &'a GroupConfig,
     group_dir: &'a Path,
     env: BTreeMap<String, String>,
 }
 
-impl Stack<'_> {
+impl<'a> Stack<'a> {
+    fn with_metrics_dir(&self, tier_dir: &Path) -> Self {
+        let mut env = self.env.clone();
+        let abs = tier_dir
+            .canonicalize()
+            .unwrap_or_else(|_| tier_dir.to_path_buf());
+        let dir_str = abs.to_string_lossy().into_owned();
+        if std::env::var_os("RDL_FRAUD_FLINK_METRICS_DIR").is_none() {
+            env.insert("RDL_FRAUD_FLINK_METRICS_DIR".into(), dir_str.clone());
+        }
+        if std::env::var_os("RDL_SPARK_METRICS_DIR").is_none() {
+            env.insert("RDL_SPARK_METRICS_DIR".into(), dir_str);
+        }
+        Self {
+            repo_root: self.repo_root,
+            group: self.group,
+            group_dir: self.group_dir,
+            env,
+        }
+    }
+
     fn compose(&self) -> Command {
         let mut c = Command::new("docker");
         c.arg("compose")
@@ -168,8 +319,7 @@ impl Stack<'_> {
             .arg(COMPOSE_PROJECT)
             .arg("-f")
             .arg(
-                self.o
-                    .repo_root
+                self.repo_root
                     .join("bench")
                     .join("fraud")
                     .join("compose.yaml"),
@@ -352,34 +502,25 @@ async fn stop_child(child: &mut Child, name: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 }
 
-pub async fn run(o: &RunOptions) -> Result<RunSummary> {
-    let profile = FraudProfile::load(&o.profile_path)?;
-    let layout_name = o
-        .layout
-        .clone()
-        .unwrap_or_else(|| profile.default_layout.clone());
-    let layout = profile.layout(Some(&layout_name))?.clone();
-    let (group, group_dir) = GroupConfig::load(&o.repo_root, &o.group)?;
-    if !group.workloads.iter().any(|w| w == o.workload.as_str()) {
-        return Err(FraudError::Config(format!(
-            "group {} does not implement workload {}",
-            group.name,
-            o.workload.as_str()
-        )));
-    }
-    std::fs::create_dir_all(&o.output_dir).map_err(|e| FraudError::io(&o.output_dir, e))?;
-    let use_taskset = has_taskset();
-    if !use_taskset {
-        tracing::warn!("taskset not available: processes are not pinned to CPUs");
-    }
+fn env_u64_override(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+}
 
+fn build_stack_env(
+    profile: &FraudProfile,
+    layout: &crate::config::CpuLayout,
+    group: &GroupConfig,
+    workload: WorkloadKind,
+    rw_barrier_override: Option<u64>,
+    rw_ckpt_override: Option<u64>,
+) -> (BTreeMap<String, String>, GroupConfig) {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     env.insert("RDL_FRAUD_STACK_CPUS".into(), layout.stack.clone());
     env.insert("RDL_FRAUD_LOAD_CPUS".into(), layout.load.clone());
     for (k, v) in &profile.memory {
         env.insert(format!("RDL_FRAUD_MEM_{}", k.to_uppercase()), v.clone());
     }
-    env.insert("RDL_FRAUD_WORKLOAD".into(), o.workload.as_str().into());
+    env.insert("RDL_FRAUD_WORKLOAD".into(), workload.as_str().into());
     env.insert("RDL_FRAUD_BROKER".into(), BROKER_INTERNAL.into());
     env.insert(
         "RDL_FRAUD_FAN_IN_MIN_SENDERS".into(),
@@ -402,16 +543,70 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
         profile.w2.structuring_min_count.to_string(),
     );
     env.extend(group.env.clone());
+
+    let mut effective_group = group.clone();
+    if matches!(group.name.as_str(), "r-direct-tuned" | "r-redis") {
+        let barrier = rw_barrier_override
+            .or_else(|| env_u64_override("RDL_FRAUD_RW_BARRIER_INTERVAL_MS"))
+            .or(profile.risingwave.tuned.barrier_interval_ms);
+        if let Some(v) = barrier {
+            env.insert("RW_BARRIER_INTERVAL_MS".into(), v.to_string());
+            effective_group
+                .env
+                .insert("RW_BARRIER_INTERVAL_MS".into(), v.to_string());
+        }
+        let ckpt = rw_ckpt_override
+            .or_else(|| env_u64_override("RDL_FRAUD_RW_CHECKPOINT_FREQUENCY"))
+            .or(profile.risingwave.tuned.checkpoint_frequency);
+        if let Some(v) = ckpt {
+            env.insert("RW_CHECKPOINT_FREQUENCY".into(), v.to_string());
+            effective_group
+                .env
+                .insert("RW_CHECKPOINT_FREQUENCY".into(), v.to_string());
+        }
+    }
+    (env, effective_group)
+}
+
+pub async fn run(o: &RunOptions) -> Result<RunSummary> {
+    let profile = FraudProfile::load(&o.profile_path)?;
+    let layout_name = o
+        .layout
+        .clone()
+        .unwrap_or_else(|| profile.default_layout.clone());
+    let layout = profile.layout(Some(&layout_name))?.clone();
+    let (group, group_dir) = GroupConfig::load(&o.repo_root, &o.group)?;
+    if !group.workloads.iter().any(|w| w == o.workload.as_str()) {
+        return Err(FraudError::Config(format!(
+            "group {} does not implement workload {}",
+            group.name,
+            o.workload.as_str()
+        )));
+    }
+    std::fs::create_dir_all(&o.output_dir).map_err(|e| FraudError::io(&o.output_dir, e))?;
+    let use_taskset = has_taskset();
+    if !use_taskset {
+        tracing::warn!("taskset not available: processes are not pinned to CPUs");
+    }
+
+    let (env, effective_group) = build_stack_env(
+        &profile,
+        &layout,
+        &group,
+        o.workload,
+        o.rw_barrier_interval_ms,
+        o.rw_checkpoint_frequency,
+    );
     let stack = Stack {
-        o,
-        group: &group,
+        repo_root: &o.repo_root,
+        group: &effective_group,
         group_dir: &group_dir,
         env,
     };
 
     // Long-term profiles (W1) are computed once per run from the source's history.
     let profiles_file = o.output_dir.join("profiles.csv");
-    if o.workload == WorkloadKind::W1 {
+    if o.workload == WorkloadKind::W1 && !(o.resume && profiles_file.is_file()) {
         let p = training::profiles_for(o.source, &profile.synthetic, &o.datasets)?;
         p.save(&profiles_file)?;
         tracing::info!(accounts = p.len(), "long-term profiles written");
@@ -426,15 +621,39 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
     for &rate in &o.rates {
         let tier_dir = o.output_dir.join(format!(
             "{}_{}_{}_{rate}",
-            group.name,
+            effective_group.name,
             o.workload.as_str(),
             o.source.as_str()
         ));
         std::fs::create_dir_all(&tier_dir).map_err(|e| FraudError::io(&tier_dir, e))?;
+
+        let tier_json_path = tier_dir.join("tier.json");
+        if o.resume
+            && tier_json_path.is_file()
+            && let Ok(existing) = read_json::<TierSummary>(&tier_json_path)
+            && existing.error.is_none()
+        {
+            tracing::info!(
+                group = %effective_group.name,
+                workload = o.workload.as_str(),
+                rate,
+                check = %existing.check,
+                sustainable = ?existing.sustainable,
+                "resuming: skipping already completed tier"
+            );
+            let stop_here = o.stop_when_unsustainable && existing.sustainable == Some(false);
+            summary.tiers.push(existing);
+            if stop_here {
+                break;
+            }
+            continue;
+        }
+
+        let tier_stack = stack.with_metrics_dir(&tier_dir);
         let ctx = TierCtx {
             o,
             profile: &profile,
-            stack: &stack,
+            stack: &tier_stack,
             layout_stack: &layout.stack,
             layout_load: &layout.load,
             use_taskset,
@@ -445,7 +664,7 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let outcome = run_tier(&ctx, samples.clone(), &mut sampler_kind).await;
         // Always tear down, whatever happened.
-        if let Err(e) = stack.down().await {
+        if let Err(e) = tier_stack.down().await {
             tracing::warn!(error = %e, "compose down failed");
         }
         let mut tier_samples = samples.lock().map(|s| s.clone()).unwrap_or_default();
@@ -463,16 +682,28 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
                 check: "ERROR".into(),
                 offline_decisions: "skipped".into(),
                 error: Some(e.to_string()),
+                sustainable: Some(false),
+                unsustainable_reasons: vec![format!("tier failed: {e}")],
                 ..TierSummary::default()
             },
         };
         rdl_bench::write_resources_csv(&tier_dir.join("resources.csv"), &tier_samples)?;
         all_samples.extend(tier_samples);
-        write_json(&tier_dir.join("tier.json"), &tier)?;
+        write_json(&tier_json_path, &tier)?;
+        let stop_here = o.stop_when_unsustainable
+            && (tier.error.is_some()
+                || tier.sustainable == Some(false)
+                || tier.is_sustainable_mismatch());
         summary.tiers.push(tier);
+        if stop_here {
+            break;
+        }
     }
-    rdl_bench::write_resources_csv(&o.output_dir.join("resources.csv"), &all_samples)?;
+    if !all_samples.is_empty() || !o.output_dir.join("resources.csv").is_file() {
+        rdl_bench::write_resources_csv(&o.output_dir.join("resources.csv"), &all_samples)?;
+    }
 
+    let images = stack.images().await;
     let (git_commit, git_dirty) = rdl_bench::manifest::collect_git_info(&o.repo_root);
     let manifest = FraudManifest {
         kind: "fraud".into(),
@@ -480,7 +711,7 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
         git_commit,
         git_dirty,
         machine: rdl_bench::manifest::collect_machine_info(),
-        group: group.clone(),
+        group: effective_group,
         workload: o.workload.as_str().into(),
         source: o.source.as_str().into(),
         rates: o.rates.clone(),
@@ -493,7 +724,7 @@ pub async fn run(o: &RunOptions) -> Result<RunSummary> {
             .model_file
             .as_ref()
             .map_or_else(|| "logistic-fallback".into(), |p| p.display().to_string()),
-        images: stack.images().await,
+        images,
         sampler: sampler_kind,
         tiers: summary.tiers.clone(),
     };
@@ -742,6 +973,28 @@ async fn run_tier(
             s.extend(container_samples);
         }
 
+        // Capture Flink checkpoint restoration counts while metrics are flushed.
+        let flink_metrics_dir = c
+            .stack
+            .env
+            .get("RDL_FRAUD_FLINK_METRICS_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("RDL_FRAUD_FLINK_METRICS_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| c.tier_dir.to_path_buf());
+        let (flink_restored, flink_ckpt_completed, flink_ckpt_failed) =
+            read_flink_checkpoint_counts(&flink_metrics_dir);
+
+        // Optional Step-3 lakehouse verification (runs after resource sampling stops, before down).
+        let lakehouse = if o.verify_lakehouse {
+            let lh = verify_lakehouse(&group.name, o.workload, &broker, c.stack).await;
+            let _ = write_json(&c.tier_dir.join("lakehouse_check.json"), &lh);
+            Some(lh)
+        } else {
+            None
+        };
+
+        let sust = evaluate_sustainability(o.workload, c.rate, &load, settle_secs);
+
         // Tables.
         let out = &o.output_dir;
         append_csv(&out.join("fraud_latency.csv"), &latency)?;
@@ -780,6 +1033,12 @@ async fn run_tier(
                 diffs: outcome.diffs.clone(),
                 offline_diffs: outcome.offline_diffs.clone(),
                 error: None,
+                sustainable: Some(sust.sustainable),
+                unsustainable_reasons: sust.reasons,
+                flink_restored,
+                flink_ckpt_completed,
+                flink_ckpt_failed,
+                lakehouse,
             },
             load,
         ))
@@ -803,6 +1062,760 @@ async fn run_tier(
     result
 }
 
+/// Parse `flink_metrics_latest.json` (written by `FlinkMetricsSampler`) for checkpoint counts.
+pub fn read_flink_checkpoint_counts(dir: &Path) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let path = dir.join("flink_metrics_latest.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (None, None, None);
+    };
+    parse_flink_checkpoint_counts(&text)
+}
+
+fn parse_flink_checkpoint_counts(json_text: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return (None, None, None);
+    };
+    let counts = v.pointer("/checkpoints/counts");
+    let get = |k: &str| counts.and_then(|c| c.get(k)).and_then(|n| n.as_u64());
+    (get("restored"), get("completed"), get("failed"))
+}
+
+/// Parse stdout of `com.rustdatalake.fraud.IcebergRowCounter`.
+fn parse_iceberg_row_counter(stdout: &str) -> BTreeMap<String, (Option<u64>, Option<u64>, String)> {
+    let mut out = BTreeMap::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let table = lhs.strip_prefix("fraud.").unwrap_or(lhs).trim().to_owned();
+        let rhs = rhs.trim();
+        if rhs == "NOT_EXISTS" {
+            out.insert(table, (None, None, "NOT_EXISTS".into()));
+            continue;
+        }
+        let mut recs = None;
+        let mut files = None;
+        for tok in rhs.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("total_records=") {
+                recs = v.parse::<u64>().ok();
+            } else if let Some(v) = tok.strip_prefix("total_data_files=") {
+                files = v.parse::<u64>().ok();
+            }
+        }
+        out.insert(table, (recs, files, rhs.to_owned()));
+    }
+    out
+}
+
+async fn query_lakekeeper_table(
+    http: &reqwest::Client,
+    prefix: &str,
+    table: &str,
+) -> std::result::Result<(Option<u64>, Option<u64>, String), String> {
+    let url = format!("http://127.0.0.1:8181/catalog/v1/{prefix}/namespaces/fraud/tables/{table}");
+    let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok((None, None, "NOT_EXISTS".into()));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let cur_id = body
+        .pointer("/metadata/current-snapshot-id")
+        .and_then(|v| v.as_i64());
+    let Some(cur_id) = cur_id else {
+        return Ok((Some(0), Some(0), "snapshots=0".into()));
+    };
+    let snaps = body
+        .pointer("/metadata/snapshots")
+        .and_then(|v| v.as_array());
+    if let Some(snaps) = snaps
+        && let Some(snap) = snaps
+            .iter()
+            .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(cur_id))
+    {
+        let get_sum = |k: &str| {
+            snap.pointer(&format!("/summary/{k}")).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+        };
+        let recs = get_sum("total-records");
+        let files = get_sum("total-data-files");
+        return Ok((recs, files, format!("snapshot_id={cur_id}")));
+    }
+    Ok((Some(0), Some(0), format!("snapshot_id={cur_id} missing")))
+}
+
+async fn discover_hms_network() -> Option<String> {
+    let mut ps = Command::new("docker");
+    ps.args([
+        "ps",
+        "-q",
+        "--filter",
+        &format!("label=com.docker.compose.project={COMPOSE_PROJECT}"),
+        "--filter",
+        "label=com.docker.compose.service=hive-metastore",
+    ]);
+    let cid = run_checked(ps, "docker ps hive-metastore").await.ok()?;
+    let cid = cid.lines().next()?.trim().to_owned();
+    if cid.is_empty() {
+        return None;
+    }
+    let mut insp = Command::new("docker");
+    insp.args([
+        "inspect",
+        "-f",
+        "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+        &cid,
+    ]);
+    let nets = run_checked(insp, "docker inspect hive-metastore")
+        .await
+        .ok()?;
+    nets.split_whitespace().next().map(str::to_owned)
+}
+
+async fn verify_lakehouse(
+    group: &str,
+    workload: WorkloadKind,
+    broker: &Broker,
+    stack: &Stack<'_>,
+) -> LakehouseCheck {
+    let start = Instant::now();
+    let specs: Vec<(&str, &str)> = match workload {
+        WorkloadKind::W1 => vec![("txn", TOPIC_TXN), ("decisions", TOPIC_DECISIONS)],
+        WorkloadKind::W2 => vec![("transfer", TOPIC_TRANSFER)],
+    };
+    let mut expected: Vec<(String, u64)> = Vec::new();
+    for (tbl, topic) in &specs {
+        let count = match broker.partition(topic).await {
+            Ok(p) => kafka::high_watermark(&p)
+                .await
+                .map(|hw| hw.max(0) as u64)
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        expected.push(((*tbl).to_owned(), count));
+    }
+
+    if group.starts_with("r-") && workload == WorkloadKind::W2 {
+        return LakehouseCheck {
+            wait_secs: start.elapsed().as_secs_f64(),
+            tables: expected
+                .into_iter()
+                .map(|(table, expected_records)| LakehouseTableCheck {
+                    table,
+                    expected_records,
+                    actual_records: None,
+                    data_files: None,
+                    status: "NOT_CONFIGURED".into(),
+                    detail: Some(
+                        "T34 bench/fraud/r/03_lakehouse_sinks.sql sinks txn and decisions only"
+                            .into(),
+                    ),
+                })
+                .collect(),
+        };
+    }
+    if !(group.starts_with("r-") || group.starts_with("f-") || group.starts_with("j-")) {
+        return LakehouseCheck {
+            wait_secs: start.elapsed().as_secs_f64(),
+            tables: expected
+                .into_iter()
+                .map(|(table, expected_records)| LakehouseTableCheck {
+                    table,
+                    expected_records,
+                    actual_records: None,
+                    data_files: None,
+                    status: "NOT_CONFIGURED".into(),
+                    detail: Some(format!("group {group} has no Iceberg lakehouse sink")),
+                })
+                .collect(),
+        };
+    }
+
+    let timeout = Duration::from_secs(150);
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let lk_prefix = if group.starts_with("r-") {
+        match http
+            .get("http://127.0.0.1:8181/catalog/v1/config?warehouse=lake")
+            .send()
+            .await
+        {
+            Ok(resp) => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/overrides/prefix")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "lake".into()),
+            Err(_) => "lake".into(),
+        }
+    } else {
+        "lake".into()
+    };
+    let j_net = if group.starts_with("j-") {
+        discover_hms_network().await
+    } else {
+        None
+    };
+
+    let mut latest: Vec<LakehouseTableCheck>;
+    loop {
+        let mut results: Vec<LakehouseTableCheck> = Vec::new();
+        if group.starts_with("r-") {
+            for (tbl, exp) in &expected {
+                match query_lakekeeper_table(&http, &lk_prefix, tbl).await {
+                    Ok((recs, files, detail)) => {
+                        let status = if recs == Some(*exp) {
+                            "MATCH"
+                        } else {
+                            "PENDING"
+                        };
+                        results.push(LakehouseTableCheck {
+                            table: tbl.clone(),
+                            expected_records: *exp,
+                            actual_records: recs,
+                            data_files: files,
+                            status: status.into(),
+                            detail: Some(detail),
+                        });
+                    }
+                    Err(e) => results.push(LakehouseTableCheck {
+                        table: tbl.clone(),
+                        expected_records: *exp,
+                        actual_records: None,
+                        data_files: None,
+                        status: "ERROR".into(),
+                        detail: Some(e),
+                    }),
+                }
+            }
+        } else if group.starts_with("f-") {
+            let mut c = stack.compose();
+            c.args([
+                "exec",
+                "-T",
+                "jobmanager",
+                "java",
+                "-cp",
+                "/opt/flink/usrlib/fraud-flink.jar",
+                "com.rustdatalake.fraud.IcebergRowCounter",
+            ]);
+            for (tbl, _) in &expected {
+                c.arg(tbl);
+            }
+            match run_checked(c, "flink IcebergRowCounter").await {
+                Ok(out) => {
+                    let parsed = parse_iceberg_row_counter(&out);
+                    for (tbl, exp) in &expected {
+                        let (recs, files, detail) = parsed.get(tbl).cloned().unwrap_or((
+                            None,
+                            None,
+                            "missing output".into(),
+                        ));
+                        let status = if recs == Some(*exp) {
+                            "MATCH"
+                        } else {
+                            "PENDING"
+                        };
+                        results.push(LakehouseTableCheck {
+                            table: tbl.clone(),
+                            expected_records: *exp,
+                            actual_records: recs,
+                            data_files: files,
+                            status: status.into(),
+                            detail: Some(detail),
+                        });
+                    }
+                }
+                Err(e) => {
+                    for (tbl, exp) in &expected {
+                        results.push(LakehouseTableCheck {
+                            table: tbl.clone(),
+                            expected_records: *exp,
+                            actual_records: None,
+                            data_files: None,
+                            status: "ERROR".into(),
+                            detail: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+        } else if group.starts_with("j-") {
+            if let Some(net) = &j_net {
+                let mut c = Command::new("docker");
+                c.args([
+                    "run",
+                    "--rm",
+                    "--network",
+                    net,
+                    "-e",
+                    "RDL_FLINK_HMS_URI=thrift://hive-metastore:9083",
+                    "-e",
+                    "RDL_FLINK_S3_ENDPOINT=http://minio:9000",
+                    "-e",
+                    "RDL_FLINK_WAREHOUSE=s3://lake/warehouse",
+                    "-e",
+                    "AWS_ACCESS_KEY_ID=benchminio",
+                    "-e",
+                    "AWS_SECRET_ACCESS_KEY=benchminiopass",
+                    "-e",
+                    "AWS_REGION=us-east-1",
+                    "--entrypoint",
+                    "java",
+                    "rdl-fraud-flink:2.3.1-iceberg-1.12.0",
+                    "-cp",
+                    "/opt/flink/usrlib/fraud-flink.jar",
+                    "com.rustdatalake.fraud.IcebergRowCounter",
+                ]);
+                for (tbl, _) in &expected {
+                    c.arg(tbl);
+                }
+                match run_checked(c, "j-stack IcebergRowCounter").await {
+                    Ok(out) => {
+                        let parsed = parse_iceberg_row_counter(&out);
+                        for (tbl, exp) in &expected {
+                            let (recs, files, detail) = parsed.get(tbl).cloned().unwrap_or((
+                                None,
+                                None,
+                                "missing output".into(),
+                            ));
+                            let status = if recs == Some(*exp) {
+                                "MATCH"
+                            } else {
+                                "PENDING"
+                            };
+                            results.push(LakehouseTableCheck {
+                                table: tbl.clone(),
+                                expected_records: *exp,
+                                actual_records: recs,
+                                data_files: files,
+                                status: status.into(),
+                                detail: Some(detail),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        for (tbl, exp) in &expected {
+                            results.push(LakehouseTableCheck {
+                                table: tbl.clone(),
+                                expected_records: *exp,
+                                actual_records: None,
+                                data_files: None,
+                                status: "ERROR".into(),
+                                detail: Some(e.to_string()),
+                            });
+                        }
+                    }
+                }
+            } else {
+                for (tbl, exp) in &expected {
+                    results.push(LakehouseTableCheck {
+                        table: tbl.clone(),
+                        expected_records: *exp,
+                        actual_records: None,
+                        data_files: None,
+                        status: "ERROR".into(),
+                        detail: Some("could not discover hive-metastore network".into()),
+                    });
+                }
+            }
+        }
+
+        let all_match = results.iter().all(|r| r.status == "MATCH");
+        latest = results;
+        if all_match || start.elapsed() >= timeout {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    for r in &mut latest {
+        if r.status == "PENDING" {
+            r.status = "MISMATCH".into();
+        }
+    }
+    LakehouseCheck {
+        wait_secs: start.elapsed().as_secs_f64(),
+        tables: latest,
+    }
+}
+
+/// Options for Step-3 cold start and idle memory measurement (`rdl bench fraud cold-idle`).
+#[derive(Clone, Debug)]
+pub struct ColdIdleOptions {
+    pub repo_root: PathBuf,
+    pub group: String,
+    pub profile_path: PathBuf,
+    pub layout: Option<String>,
+    pub output_dir: PathBuf,
+    pub idle_secs: u64,
+    pub workload: WorkloadKind,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ColdIdleRow {
+    pub group: String,
+    pub workload: String,
+    pub compose_up_ms: u64,
+    pub setup_ms: u64,
+    pub cold_start_ms: u64,
+    pub idle_secs: u64,
+    pub engine_idle_mib_median: f64,
+    pub lakehouse_idle_mib_median: f64,
+    pub infra_idle_mib_median: f64,
+    pub total_idle_mib_median: f64,
+    pub total_idle_mib_peak: f64,
+    pub sampler: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColdIdleSummary {
+    pub row: ColdIdleRow,
+    pub per_container_mib_median: BTreeMap<String, f64>,
+    pub per_container_mib_peak: BTreeMap<String, f64>,
+}
+
+fn classify_container(container: &str) -> &'static str {
+    let c = container.to_ascii_lowercase();
+    if c.contains("redpanda") || c.contains("kafka") || c.contains("redis") {
+        "infra"
+    } else if c.contains("risingwave")
+        || c.contains("spark")
+        || c.contains("jobmanager")
+        || c.contains("taskmanager")
+    {
+        "engine"
+    } else {
+        "lakehouse"
+    }
+}
+
+fn median_f64(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Measure cold-start time (`docker compose up` -> ready + setup) and idle memory (T14 methodology).
+pub async fn cold_idle(o: &ColdIdleOptions) -> Result<ColdIdleSummary> {
+    let profile = FraudProfile::load(&o.profile_path)?;
+    let layout_name = o
+        .layout
+        .clone()
+        .unwrap_or_else(|| profile.default_layout.clone());
+    let layout = profile.layout(Some(&layout_name))?.clone();
+    let (group, group_dir) = GroupConfig::load(&o.repo_root, &o.group)?;
+    let group_out = o.output_dir.join(&group.name);
+    std::fs::create_dir_all(&group_out).map_err(|e| FraudError::io(&group_out, e))?;
+
+    let (env, effective_group) = build_stack_env(&profile, &layout, &group, o.workload, None, None);
+    let base_stack = Stack {
+        repo_root: &o.repo_root,
+        group: &effective_group,
+        group_dir: &group_dir,
+        env,
+    };
+    let stack = base_stack.with_metrics_dir(&group_out);
+
+    let _ = stack.down().await;
+    let t0 = Instant::now();
+    let res = async {
+        stack.up().await?;
+        let broker = Broker::connect_with_wait(BROKER_HOST, Duration::from_secs(120)).await?;
+        broker.ensure_topics().await?;
+        stack.wait_ready().await?;
+        let compose_up_ms = t0.elapsed().as_millis() as u64;
+        stack.setup().await?;
+        let cold_start_ms = t0.elapsed().as_millis() as u64;
+        let setup_ms = cold_start_ms.saturating_sub(compose_up_ms);
+
+        let (kind, targets) = discover_containers(COMPOSE_PROJECT)?;
+        let handle = PhaseSamplingHandle::start_labeled(
+            ResourceSampler::new(kind, targets),
+            effective_group.name.clone(),
+            "idle".into(),
+            "idle".into(),
+            Duration::from_secs(1),
+        );
+        tokio::time::sleep(Duration::from_secs(o.idle_secs)).await;
+        let samples = handle.stop().await;
+        Ok::<_, FraudError>((
+            compose_up_ms,
+            setup_ms,
+            cold_start_ms,
+            kind.as_str().to_owned(),
+            samples,
+        ))
+    }
+    .await;
+
+    if let Err(e) = stack.down().await {
+        tracing::warn!(error = %e, "compose down failed after cold_idle");
+    }
+    let (compose_up_ms, setup_ms, cold_start_ms, sampler, samples) = res?;
+
+    rdl_bench::write_resources_csv(&group_out.join("resources.csv"), &samples)?;
+
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mut by_container: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut by_ts_total: BTreeMap<String, f64> = BTreeMap::new();
+    let mut by_ts_bucket: BTreeMap<(&'static str, String), f64> = BTreeMap::new();
+    for s in &samples {
+        let mib = s.mem_bytes as f64 / MIB;
+        by_container
+            .entry(s.container.clone())
+            .or_default()
+            .push(mib);
+        *by_ts_total.entry(s.ts.clone()).or_insert(0.0) += mib;
+        let bucket = classify_container(&s.container);
+        *by_ts_bucket.entry((bucket, s.ts.clone())).or_insert(0.0) += mib;
+    }
+
+    let mut per_container_mib_median = BTreeMap::new();
+    let mut per_container_mib_peak = BTreeMap::new();
+    for (c, vals) in by_container {
+        let peak = vals.iter().copied().fold(0.0f64, f64::max);
+        per_container_mib_median.insert(c.clone(), median_f64(vals));
+        per_container_mib_peak.insert(c, peak);
+    }
+
+    let bucket_med = |b: &'static str| {
+        let vals: Vec<f64> = by_ts_bucket
+            .iter()
+            .filter(|((k, _), _)| *k == b)
+            .map(|(_, v)| *v)
+            .collect();
+        median_f64(vals)
+    };
+    let totals: Vec<f64> = by_ts_total.values().copied().collect();
+    let total_idle_mib_peak = totals.iter().copied().fold(0.0f64, f64::max);
+    let total_idle_mib_median = median_f64(totals);
+
+    let row = ColdIdleRow {
+        group: effective_group.name.clone(),
+        workload: o.workload.as_str().into(),
+        compose_up_ms,
+        setup_ms,
+        cold_start_ms,
+        idle_secs: o.idle_secs,
+        engine_idle_mib_median: bucket_med("engine"),
+        lakehouse_idle_mib_median: bucket_med("lakehouse"),
+        infra_idle_mib_median: bucket_med("infra"),
+        total_idle_mib_median,
+        total_idle_mib_peak,
+        sampler,
+    };
+    let summary = ColdIdleSummary {
+        row: row.clone(),
+        per_container_mib_median,
+        per_container_mib_peak,
+    };
+    write_json(&group_out.join("cold_idle.json"), &summary)?;
+    append_csv(&o.output_dir.join("fraud_cold_idle.csv"), &[row])?;
+    Ok(summary)
+}
+
+/// Options for running the T37 multi-group formal suite (`rdl bench fraud suite`).
+#[derive(Clone, Debug)]
+pub struct SuiteOptions {
+    pub repo_root: PathBuf,
+    pub groups: Vec<String>,
+    pub workloads: Vec<WorkloadKind>,
+    pub source: SourceKind,
+    pub rates: Vec<u32>,
+    pub profile_path: PathBuf,
+    pub layout: Option<String>,
+    pub output_dir: PathBuf,
+    pub datasets: DatasetPaths,
+    pub model_file: Option<PathBuf>,
+    pub warmup_secs: Option<u64>,
+    pub measure_secs: Option<u64>,
+    pub rdl_exe: PathBuf,
+    pub stop_when_unsustainable: bool,
+    pub resume: bool,
+    pub verify_lakehouse: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SuiteTierRecord {
+    pub group: String,
+    pub workload: String,
+    pub source: String,
+    pub rate: u32,
+    pub output_dir: String,
+    pub status: String,
+    pub tier: TierSummary,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SuiteProgress {
+    pub started_ms: i64,
+    pub updated_ms: i64,
+    pub halted_reason: Option<String>,
+    pub records: Vec<SuiteTierRecord>,
+}
+
+/// Run multiple `(group, workload, rate)` tiers in order, each into its own output directory,
+/// with progressive stopping, resume support, and T37 stop-rule enforcement.
+pub async fn run_suite(o: &SuiteOptions) -> Result<SuiteProgress> {
+    std::fs::create_dir_all(&o.output_dir).map_err(|e| FraudError::io(&o.output_dir, e))?;
+    let progress_path = o.output_dir.join("suite_progress.json");
+    let mut progress = SuiteProgress {
+        started_ms: now_ms(),
+        updated_ms: now_ms(),
+        halted_reason: None,
+        records: Vec::new(),
+    };
+
+    for group in &o.groups {
+        for &workload in &o.workloads {
+            for &rate in &o.rates {
+                let rate_out = o
+                    .output_dir
+                    .join(group)
+                    .join(workload.as_str())
+                    .join(format!("rate_{rate}"));
+                let tier_subdir = rate_out.join(format!(
+                    "{group}_{}_{}_{rate}",
+                    workload.as_str(),
+                    o.source.as_str()
+                ));
+                let tier_json = tier_subdir.join("tier.json");
+
+                let (tier, resumed) = if o.resume
+                    && rate_out.join("manifest.json").is_file()
+                    && tier_json.is_file()
+                    && let Ok(existing) = read_json::<TierSummary>(&tier_json)
+                    && existing.error.is_none()
+                {
+                    tracing::info!(
+                        group = %group,
+                        workload = workload.as_str(),
+                        rate,
+                        check = %existing.check,
+                        sustainable = ?existing.sustainable,
+                        "suite resume: skipping completed tier"
+                    );
+                    (existing, true)
+                } else {
+                    let run_opts = RunOptions {
+                        repo_root: o.repo_root.clone(),
+                        group: group.clone(),
+                        workload,
+                        source: o.source,
+                        rates: vec![rate],
+                        profile_path: o.profile_path.clone(),
+                        layout: o.layout.clone(),
+                        output_dir: rate_out.clone(),
+                        datasets: o.datasets.clone(),
+                        model_file: o.model_file.clone(),
+                        warmup_secs: o.warmup_secs,
+                        measure_secs: o.measure_secs,
+                        rdl_exe: o.rdl_exe.clone(),
+                        stop_when_unsustainable: false,
+                        resume: false,
+                        verify_lakehouse: o.verify_lakehouse,
+                        rw_barrier_interval_ms: None,
+                        rw_checkpoint_frequency: None,
+                    };
+                    let summary = run(&run_opts).await?;
+                    let t = summary
+                        .tiers
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| TierSummary {
+                            rate,
+                            check: "ERROR".into(),
+                            offline_decisions: "skipped".into(),
+                            error: Some("no tier summary returned".into()),
+                            sustainable: Some(false),
+                            ..TierSummary::default()
+                        });
+                    (t, false)
+                };
+
+                let status = if tier.error.is_some() {
+                    "ERROR"
+                } else if tier.is_sustainable_mismatch() {
+                    "STOP_MISMATCH"
+                } else if tier.sustainable == Some(true) {
+                    "SUSTAINABLE"
+                } else {
+                    "UNSUSTAINABLE"
+                };
+
+                progress.records.push(SuiteTierRecord {
+                    group: group.clone(),
+                    workload: workload.as_str().into(),
+                    source: o.source.as_str().into(),
+                    rate,
+                    output_dir: rate_out.display().to_string(),
+                    status: if resumed {
+                        format!("{status}(resumed)")
+                    } else {
+                        status.into()
+                    },
+                    tier: tier.clone(),
+                });
+                progress.updated_ms = now_ms();
+                write_json(&progress_path, &progress)?;
+
+                if tier.is_sustainable_mismatch() {
+                    let msg = format!(
+                        "STOP RULE #1: sustainable tier {group}/{}/{} had MISMATCH with ref_late=0 (check={}, offline={})",
+                        workload.as_str(),
+                        rate,
+                        tier.check,
+                        tier.offline_decisions
+                    );
+                    progress.halted_reason = Some(msg.clone());
+                    write_json(&progress_path, &progress)?;
+                    return Err(FraudError::Data(msg));
+                }
+
+                if tier.error.is_some() {
+                    tracing::warn!(
+                        group = %group,
+                        workload = workload.as_str(),
+                        rate,
+                        error = ?tier.error,
+                        "tier errored; skipping higher rates for this group/workload"
+                    );
+                    break;
+                }
+                if o.stop_when_unsustainable && tier.sustainable == Some(false) {
+                    tracing::info!(
+                        group = %group,
+                        workload = workload.as_str(),
+                        rate,
+                        reasons = ?tier.unsustainable_reasons,
+                        "tier unsustainable; stopping rate progression for this group/workload"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(progress)
+}
+
 /// Check rows of a finished run (for printing).
 pub fn read_check_rows(dir: &Path) -> Result<Vec<CheckRow>> {
     let path = dir.join("fraud_check.csv");
@@ -813,6 +1826,108 @@ pub fn read_check_rows(dir: &Path) -> Result<Vec<CheckRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::{AlertRow, FreshnessRow};
+
+    #[test]
+    fn sustainability_w1_checks_all_criteria() {
+        let ok_load = LoadResult {
+            measure_start_ms: 0,
+            measure_end_ms: 600_000,
+            sent: 600_000,
+            completed: 598_000,
+            errors: 0,
+            latency: vec![LatencyRow {
+                group: "r-redis".into(),
+                workload: "w1".into(),
+                source: "synthetic".into(),
+                rate: 1000,
+                stage: "client".into(),
+                count: 598_000,
+                errors: 0,
+                p50_ms: 5.0,
+                p95_ms: 15.0,
+                p99_ms: 45.0,
+                p999_ms: 90.0,
+                max_ms: 150.0,
+                mean_ms: 6.0,
+            }],
+            freshness: Some(FreshnessRow {
+                group: "r-redis".into(),
+                source: "synthetic".into(),
+                rate: 1000,
+                probes: 600,
+                timeouts: 0,
+                p50_ms: 300.0,
+                p95_ms: 900.0,
+                p99_ms: 1500.0,
+                max_ms: 1800.0,
+            }),
+            ..LoadResult::default()
+        };
+        let s = evaluate_sustainability(WorkloadKind::W1, 1000, &ok_load, 10.0);
+        assert!(s.sustainable, "expected sustainable: {:?}", s.reasons);
+
+        let mut slow_fresh = ok_load.clone();
+        if let Some(f) = &mut slow_fresh.freshness {
+            f.p99_ms = 2500.0;
+        }
+        let s2 = evaluate_sustainability(WorkloadKind::W1, 1000, &slow_fresh, 10.0);
+        assert!(!s2.sustainable);
+        assert!(s2.reasons.iter().any(|r| r.contains("freshness p99")));
+
+        let s3 = evaluate_sustainability(WorkloadKind::W1, 1000, &ok_load, 31.5);
+        assert!(!s3.sustainable);
+        assert!(s3.reasons.iter().any(|r| r.contains("settle_secs")));
+    }
+
+    #[test]
+    fn sustainability_w2_checks_alert_p99_and_rate() {
+        let ok_w2 = LoadResult {
+            measure_start_ms: 0,
+            measure_end_ms: 600_000,
+            sent: 300_000,
+            completed: 300_000,
+            alerts: vec![AlertRow {
+                group: "f-tuned".into(),
+                source: "synthetic".into(),
+                rate: 500,
+                rule: "fan_in".into(),
+                alerts: 500,
+                unmatched: 0,
+                p50_ms: 10.0,
+                p95_ms: 100.0,
+                p99_ms: 800.0,
+                max_ms: 1200.0,
+            }],
+            ..LoadResult::default()
+        };
+        assert!(evaluate_sustainability(WorkloadKind::W2, 500, &ok_w2, 12.0).sustainable);
+
+        let mut slow_alert = ok_w2;
+        slow_alert.alerts[0].p99_ms = 12_000.0;
+        let s = evaluate_sustainability(WorkloadKind::W2, 500, &slow_alert, 12.0);
+        assert!(!s.sustainable);
+        assert!(s.reasons.iter().any(|r| r.contains("alert fan_in p99")));
+    }
+
+    #[test]
+    fn parses_flink_checkpoints_and_iceberg_counter() {
+        let json = r#"{"checkpoints":{"counts":{"restored":2,"completed":15,"failed":1}}}"#;
+        assert_eq!(
+            parse_flink_checkpoint_counts(json),
+            (Some(2), Some(15), Some(1))
+        );
+        let out = "fraud.txn: snapshot_id=123 total_records=50037 total_data_files=4\nfraud.decisions: NOT_EXISTS\n";
+        let m = parse_iceberg_row_counter(out);
+        assert_eq!(
+            m.get("txn").map(|(r, f, _)| (*r, *f)),
+            Some((Some(50037), Some(4)))
+        );
+        assert_eq!(
+            m.get("decisions").map(|(r, f, _)| (*r, *f)),
+            Some((None, None))
+        );
+    }
 
     #[test]
     fn phases_follow_measure_window() {
