@@ -132,3 +132,18 @@ And in `TryFrom<&str> for Resource`:
 ```
 
 *(Note: `Resource::is_valid` already validates that the suffix is `*`, `key/<id>`, or `alias/<name>`.)*
+
+---
+
+## PR 准备（T43，2026-12-11）
+
+- **上游现状核对：** 截至 2026-12-11，[rustfs/rustfs#10245](https://github.com/rustfs/rustfs/issues/10245) 仍为 `OPEN`（0 条评论、无关联 PR；`loverustfs` 机器人自动贴 `S-reproducing` 并指派），`origin/main`（`9ce140a8`）上 `crates/policy/src/policy/resource.rs` 仍只接受 `arn:aws:kms:::`。
+- **本地分支与提交：** `rdl-dev2:~/work/upstream/rustfs`，分支 `fix/kms-arn-session-policy`，基于 `9ce140a8ba97036654dbcef8c0eeb5dcd5e11e06`，提交 `8055b9eebf86560a3b0adae515652fa53346a715`（`fix(policy): accept standard six-part AWS KMS ARNs`）。未 fork、未推送、未开 PR、未在 GitHub 留言。
+- **实现取舍：** 在 `crates/policy/src/policy/resource.rs` 新增 `parse_kms_arn_suffix`（配合 `kms_region_is_valid`、`kms_account_is_valid`），接受 `aws` / `aws-cn` / `aws-us-gov` 三个分区的六段式 KMS ARN（region、account 可为空、`*` 或合法具体/通配值；保留含 `:` 的策略变量如 `key/${aws:username}`），校验通过后丢弃 partition/region/account，归约为 `Resource::Kms(suffix)` 并按规范前缀 `arn:aws:kms:::` 序列化。与请求侧 `RequestedKmsKey::parse` 保持一致，不改动 `pub enum Resource` 与策略匹配语义。同时更新 `docs/operations/kms-per-key-authorization.md`。
+- **验证：**
+  - `rustfs-policy`：修复前 17 项新增用例失败（`InvalidResource("unknown", ...)`），修复后 `cargo fmt --all --check`、`cargo clippy -p rustfs-policy --all-targets -- -D warnings` 与全量 `cargo test -p rustfs-policy`（806 单测 + 9 proptest + 53 `policy_is_allowed` + 3 `bucket_iam_authz_matrix` + 7 `quantified_negation`）全部通过；
+  - `rustfs-iam`：`clippy` 干净，495 项测试全部通过（其中 1 项全局 tracing 用例单独运行通过）；
+  - `rustfs` `session_policy`：经 `Dockerfile.source` `builder` 阶段运行 `cargo test --locked -p rustfs --lib session_policy`，11/11 通过（含新增 `session_policy_accepts_standard_kms_arn`）；
+  - 本地 Docker 复现：基于 `Dockerfile.source` 构建 `rustfs:t43-local`（`sha256:ca40daa03b179c87bdc820708485512673ec109b1a26c3fff8d80b50dce1fcc6`），`curl --aws-sigv4` `AssumeRole` 对标准 ARN、简写、`aws-us-gov`、`*:*` 均返回 HTTP 200 并下发临时凭据，对非法 account（`not-an-account`）返回 HTTP 400 `InvalidRequest`。
+- **PR 描述草稿：** [`rustfs-10245-pr.md`](rustfs-10245-pr.md)
+- **原始输出归档：** `rdl-dev:/mnt/nas/rustdatalake/T43/`（含 8 份原始日志与 `8055b9e-fix-policy-kms-arn.patch`）。
