@@ -88,6 +88,17 @@ fn parse_row(rec: &csv::StringRecord, line: usize) -> Result<ReplayRow<Transfer>
     })
 }
 
+/// Stream every row of a file in file order (`line` is the 1-based CSV line number).
+pub fn for_each_row(path: &Path, mut f: impl FnMut(usize, ReplayRow<Transfer>)) -> Result<u64> {
+    let file = File::open(path).map_err(|e| FraudError::io(path, e))?;
+    let mut n = 0;
+    for (i, rec) in reader(BufReader::new(file)).records().enumerate() {
+        f(i + 2, parse_row(&rec?, i + 2)?);
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Parse every row (small files and tests).
 pub fn parse<R: Read>(r: R) -> Result<Vec<ReplayRow<Transfer>>> {
     let mut rd = reader(r);

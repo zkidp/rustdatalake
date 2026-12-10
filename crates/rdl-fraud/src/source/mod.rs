@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub mod ibm_aml;
+pub mod inspect;
 pub mod replay;
 pub mod sparkov;
 pub mod synthetic;
