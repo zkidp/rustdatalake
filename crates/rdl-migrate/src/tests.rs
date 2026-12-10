@@ -2107,6 +2107,66 @@ mod rewrite_runs {
     }
 
     #[tokio::test]
+    async fn deleted_entries_outside_every_source_prefix_block_the_table() {
+        let world = rewrite_world(false).await;
+        // m1 also carries a tombstone for a file outside `SRC`.
+        let (m1, _) = write_manifest(
+            &p("metadata/m1.avro"),
+            FormatVersion::V2,
+            false,
+            1,
+            1,
+            vec![
+                (
+                    ManifestStatus::Added,
+                    data_file(&p("data/a.parquet"), 100, 1),
+                    1,
+                    1,
+                    1,
+                ),
+                (
+                    ManifestStatus::Added,
+                    data_file(&p("data/b.parquet"), 120, 2),
+                    1,
+                    1,
+                    1,
+                ),
+                (
+                    ManifestStatus::Deleted,
+                    data_file("s3://lake/elsewhere/old.parquet", 10, 1),
+                    1,
+                    1,
+                    1,
+                ),
+            ],
+        )
+        .await;
+        world.source.put(&p("metadata/m1.avro"), m1);
+        let mapped_plan = plan_with(&world, mapped()).await;
+        let t = table(&mapped_plan, "mig.t");
+        assert_eq!(t.reason.as_deref(), Some("unmapped-path"), "{t:?}");
+        // Tombstones are not copied: without a mapping the table is still ready.
+        let identity = plan_with(&world, Vec::new()).await;
+        assert_eq!(table(&identity, "mig.t").status, TableStatus::Ready);
+        assert!(
+            table(&identity, "mig.t")
+                .objects
+                .iter()
+                .all(|object| !object.path.contains("elsewhere"))
+        );
+        // Covering the tombstone's prefix makes the table rewritable again.
+        let covered = plan_with(
+            &world,
+            vec![
+                rule(SRC, DST),
+                rule("s3://lake/elsewhere", "s3://lake2/elsewhere"),
+            ],
+        )
+        .await;
+        assert_eq!(table(&covered, "mig.t").status, TableStatus::Ready);
+    }
+
+    #[tokio::test]
     async fn resync_rewrites_only_new_files_with_old_manifest_lengths_from_the_target() {
         let world = rewrite_world(false).await;
         let plan = plan_with(&world, mapped()).await;

@@ -738,8 +738,14 @@ async fn plan_table(
         return Ok(plan.block(reason));
     }
 
-    let files = match inventory::enumerate(ctx.store, &metadata_location, &metadata).await {
-        Ok(files) => files,
+    let (files, tombstones) = match inventory::enumerate_with_tombstones(
+        ctx.store,
+        &metadata_location,
+        &metadata,
+    )
+    .await
+    {
+        Ok(enumerated) => enumerated,
         Err(error) => return Ok(plan.block(unreadable(error))),
     };
     let referenced = || {
@@ -764,7 +770,10 @@ async fn plan_table(
                     .unwrap_or_else(|| "unsupported-scheme:none".into()),
             ));
         }
-        if referenced().any(|path| !mapping.covers(path)) {
+        // DELETED entries are not copied, but the rewritten manifest maps them too.
+        if referenced().any(|path| !mapping.covers(path))
+            || tombstones.iter().any(|path| !mapping.covers(path))
+        {
             return Ok(plan.block("unmapped-path"));
         }
         if worst == SchemeClass::Hdfs {
