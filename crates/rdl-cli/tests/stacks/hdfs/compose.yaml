@@ -1,0 +1,169 @@
+# Test-only HDFS source stack for `it_migrate_hdfs` (T32).
+# Never used by `rdl up`. Simple auth only (no Kerberos).
+# Ports bind only to 127.0.0.1 and avoid all R-stack (9000/9001/8181) and
+# J-stack (29000/29001/29083/24040/28181) ports:
+#   - namenode RPC: 127.0.0.1:28020
+#   - HMS Thrift:   127.0.0.1:29084
+
+services:
+  namenode:
+    image: ${HADOOP_IMAGE:?copy the hadoop_test image reference from versions.lock}
+    hostname: namenode
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /tmp/hadoop-nn /tmp/hadoop-shared-edits
+        if [ ! -f /tmp/hadoop-nn/current/VERSION ]; then
+          /opt/hadoop/bin/hdfs namenode -format -force -nonInteractive -clusterid rdl-hdfs-test
+        fi
+        /opt/hadoop/bin/hdfs namenode &
+        NN_PID=$$!
+        for i in $$(seq 1 60); do
+          if /opt/hadoop/bin/hdfs haadmin -getServiceState nn2 >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        /opt/hadoop/bin/hdfs haadmin -transitionToActive --forceactive nn2
+        wait "$$NN_PID"
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_USER_NAME: hadoop
+    volumes:
+      - ./conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    ports:
+      - "127.0.0.1:28020:8020"
+    networks: [rdl-hdfs]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/hadoop/bin/hdfs haadmin -getServiceState nn2 2>/dev/null | grep -qx active"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  datanode:
+    image: ${HADOOP_IMAGE:?copy the hadoop_test image reference from versions.lock}
+    hostname: datanode
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /tmp/hadoop-dn
+        exec /opt/hadoop/bin/hdfs datanode
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_USER_NAME: hadoop
+    volumes:
+      - ./conf/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./conf/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      namenode:
+        condition: service_healthy
+    networks: [rdl-hdfs]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/hadoop/bin/hdfs dfsadmin -report 2>/dev/null | grep -q 'Live datanodes (1)'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  postgres:
+    image: ${POSTGRES_IMAGE:?copy the postgres image reference from versions.lock}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    configs:
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/01-create-databases.sql
+    networks: [rdl-hdfs]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d metastore"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  hive-metastore:
+    build:
+      context: ../../../../../bench/stacks/j
+      dockerfile: Dockerfile.hms
+      args:
+        HIVE_METASTORE_IMAGE: ${HIVE_METASTORE_IMAGE:?copy the hive_metastore image reference from versions.lock}
+    image: rdl-bench-hms:3.1.3
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if ! HADOOP_CLIENT_OPTS="-Xmx1G $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -info >/dev/null 2>&1; then
+          HADOOP_CLIENT_OPTS="-Xmx1G $${SERVICE_OPTS}" /opt/hive/bin/schematool -dbType postgres -initSchema
+        fi
+        export IS_RESUME=true
+        exec /entrypoint.sh
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      HADOOP_CONF_DIR: /opt/hive/conf
+      HADOOP_USER_NAME: hadoop
+      SERVICE_OPTS: "-Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore -Djavax.jdo.option.ConnectionUserName=${POSTGRES_USER:?required} -Djavax.jdo.option.ConnectionPassword=${POSTGRES_PASSWORD:?required} -Dhive.metastore.warehouse.dir=hdfs://rdlns/warehouse -Dhive.metastore.disallow.incompatible.col.type.changes=false"
+    volumes:
+      - ./conf/core-site.xml:/opt/hive/conf/core-site.xml:ro
+      - ./conf/hdfs-site.xml:/opt/hive/conf/hdfs-site.xml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:29084:9083"
+    networks: [rdl-hdfs]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9083'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
+
+  spark:
+    build:
+      context: ../../../../../bench/stacks/j
+      dockerfile: Dockerfile.spark
+      args:
+        SPARK_IMAGE: ${SPARK_IMAGE:?copy the spark image reference from versions.lock}
+    image: rdl-bench-spark:4.1.4-iceberg-1.12.0
+    entrypoint: ["sleep", "infinity"]
+    environment:
+      HADOOP_CONF_DIR: /opt/spark/conf
+      HADOOP_USER_NAME: hadoop
+      SPARK_LOCAL_DIRS: /tmp/spark-local
+    volumes:
+      - ./conf/core-site.xml:/opt/spark/conf/core-site.xml:ro
+      - ./conf/hdfs-site.xml:/opt/spark/conf/hdfs-site.xml:ro
+      - ./conf/spark.conf:/etc/rdl-spark/hdfs.conf:ro
+      - ./conf/log4j2.properties:/opt/spark/conf/log4j2.properties:ro
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+    networks: [rdl-hdfs]
+    healthcheck:
+      test: ["CMD", "test", "-x", "/opt/spark/bin/spark-sql"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+configs:
+  postgres-init:
+    content: |
+      CREATE DATABASE metastore;
+
+networks:
+  rdl-hdfs:
+
+volumes:
+  postgres-data:
