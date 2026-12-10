@@ -150,7 +150,7 @@ services:
       RW_STATE_STORE: "hummock+s3://stream-state"
       RW_DATA_DIRECTORY: risingwave
     cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
-    mem_limit: ${RDL_FRAUD_MEM_RW_META:-384m}
+    mem_limit: ${RDL_FRAUD_MEM_RW_META:-320m}
     depends_on:
       postgres:
         condition: service_healthy
@@ -173,10 +173,10 @@ services:
       RW_LISTEN_ADDR: "0.0.0.0:5688"
       RW_ADVERTISE_ADDR: "risingwave-compute:5688"
       RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1222"
-      RW_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPUTE_BYTES:-2147483648}
+      RW_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPUTE_BYTES:-1879048192}
       RW_COMPUTE_NODE_ROLE: both
     cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
-    mem_limit: ${RDL_FRAUD_MEM_RW_COMPUTE:-2560m}
+    mem_limit: ${RDL_FRAUD_MEM_RW_COMPUTE:-2176m}
     depends_on:
       risingwave-meta:
         condition: service_healthy
@@ -197,9 +197,9 @@ services:
       RW_LISTEN_ADDR: "0.0.0.0:6660"
       RW_ADVERTISE_ADDR: "risingwave-compactor:6660"
       RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1260"
-      RW_COMPACTOR_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPACTOR_BYTES:-536870912}
+      RW_COMPACTOR_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPACTOR_BYTES:-1073741824}
     cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
-    mem_limit: ${RDL_FRAUD_MEM_RW_COMPACTOR:-640m}
+    mem_limit: ${RDL_FRAUD_MEM_RW_COMPACTOR:-1152m}
     depends_on:
       risingwave-meta:
         condition: service_healthy
@@ -220,11 +220,11 @@ services:
       RW_LISTEN_ADDR: "0.0.0.0:4566"
       RW_ADVERTISE_ADDR: "risingwave-frontend:4566"
       RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:2222"
-      RW_FRONTEND_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_FRONTEND_BYTES:-402653184}
+      RW_FRONTEND_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_FRONTEND_BYTES:-335544320}
     ports:
       - "127.0.0.1:4566:4566"
     cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
-    mem_limit: ${RDL_FRAUD_MEM_RW_FRONTEND:-512m}
+    mem_limit: ${RDL_FRAUD_MEM_RW_FRONTEND:-448m}
     depends_on:
       risingwave-meta:
         condition: service_healthy
