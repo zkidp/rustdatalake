@@ -67,19 +67,19 @@ Verify the SHA-256 checksum, extract the archive, and enter `rustdatalake-<versi
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf rustdatalake-1.0.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustdatalake-1.0.0
+tar -xzf rustdatalake-1.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustdatalake-1.1.0
 ```
 
 **PowerShell**
 
 ```powershell
-$archive = "rustdatalake-1.0.0-x86_64-pc-windows-msvc.zip"
+$archive = "rustdatalake-1.1.0-x86_64-pc-windows-msvc.zip"
 $expected = (Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($archive))).Line.Split()[0]
 $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
 if ($actual -ne $expected.ToLowerInvariant()) { throw "Checksum mismatch: $actual != $expected" }
 Expand-Archive -Path $archive -DestinationPath .
-Set-Location rustdatalake-1.0.0
+Set-Location rustdatalake-1.1.0
 ```
 
 Run commands below as `./rdl ...` (or `.\rdl.exe ...` on Windows), or add the extracted directory to your `PATH`.
