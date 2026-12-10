@@ -121,7 +121,10 @@ fn run_group_workload(
                 .to_string_lossy()
                 .starts_with("spark_microbatches_")
         });
-    ensure!(has_microbatch_csv, "expected spark_microbatches_*.csv output");
+    ensure!(
+        has_microbatch_csv,
+        "expected spark_microbatches_*.csv output"
+    );
     Ok(())
 }
 
@@ -141,8 +144,22 @@ fn it_fraud_spark() -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        run_group_workload(&repo, &out.path().join(format!("{group}_w1")), group, &profile, "w1", "500")?;
-        run_group_workload(&repo, &out.path().join(format!("{group}_w2")), group, &profile, "w2", "500")?;
+        run_group_workload(
+            &repo,
+            &out.path().join(format!("{group}_w1")),
+            group,
+            &profile,
+            "w1",
+            "500",
+        )?;
+        run_group_workload(
+            &repo,
+            &out.path().join(format!("{group}_w2")),
+            group,
+            &profile,
+            "w2",
+            "500",
+        )?;
     }
     Ok(())
 }
