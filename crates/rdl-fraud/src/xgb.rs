@@ -261,6 +261,38 @@ mod tests {
     }
 }
 
+/// Compare the model with a `train.py` predictions CSV (20 features, `label`, `prediction`).
+/// Returns the row count and the largest |Rust - Python| probability difference.
+pub fn compare_predictions(model: &XgbModel, csv_path: &Path) -> Result<(usize, f64)> {
+    let mut r = csv::Reader::from_path(csv_path).map_err(|e| FraudError::Data(e.to_string()))?;
+    let mut n = 0;
+    let mut worst = 0f64;
+    for rec in r.records() {
+        let rec = rec.map_err(|e| FraudError::Data(e.to_string()))?;
+        let vals: Vec<f64> = rec
+            .iter()
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| FraudError::Data(format!("bad number {s:?}")))
+            })
+            .collect::<Result<_>>()?;
+        if vals.len() < model.num_feature() + 2 {
+            return Err(FraudError::Data(format!(
+                "row {} has {} columns, expected {} features + label + prediction",
+                n + 2,
+                vals.len(),
+                model.num_feature()
+            )));
+        }
+        let nf = model.num_feature();
+        let x: Vec<f32> = vals[..nf].iter().map(|v| *v as f32).collect();
+        let got = f64::from(model.predict(&x));
+        worst = worst.max((got - vals[nf + 1]).abs());
+        n += 1;
+    }
+    Ok((n, worst))
+}
+
 #[cfg(test)]
 mod python_parity {
     use super::*;
@@ -272,25 +304,7 @@ mod python_parity {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xgb");
         let model = XgbModel::load(&dir.join("model.json"))?;
         assert_eq!(model.num_feature(), 20);
-        let mut r = csv::Reader::from_path(dir.join("test_predictions.csv"))
-            .map_err(|e| FraudError::Data(e.to_string()))?;
-        let mut n = 0;
-        let mut worst = 0f64;
-        for rec in r.records() {
-            let rec = rec.map_err(|e| FraudError::Data(e.to_string()))?;
-            let vals: Vec<f64> = rec
-                .iter()
-                .map(|s| {
-                    s.parse::<f64>()
-                        .map_err(|_| FraudError::Data(format!("bad number {s:?}")))
-                })
-                .collect::<Result<_>>()?;
-            let x: Vec<f32> = vals[..20].iter().map(|v| *v as f32).collect();
-            let expected = vals[21];
-            let got = f64::from(model.predict(&x));
-            worst = worst.max((got - expected).abs());
-            n += 1;
-        }
+        let (n, worst) = compare_predictions(&model, &dir.join("test_predictions.csv"))?;
         assert_eq!(n, 1000);
         println!("xgboost parity: {n} rows, max |rust - python| = {worst:e}");
         assert!(worst <= 1e-6, "max |rust - python| = {worst}");

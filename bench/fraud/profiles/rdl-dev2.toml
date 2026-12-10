@@ -42,6 +42,32 @@ flink_minio = "512m"
 flink_postgres = "256m"
 flink_hms = "1g"
 
+# T34 RisingWave R stack memory split (same across r-direct-default, r-direct-tuned, r-redis):
+# RisingWave engine = 320m (meta) + 2176m (compute) + 448m (frontend) + 1152m (compactor) = 4096m (4g)
+# Note: RisingWave v3.1.2 compactor asserts compactor_memory_limit > 2 * sstable_size (256 MiB),
+# requiring at least 1 GiB (1073741824 bytes) for compactor_total_memory_bytes.
+rw_meta = "320m"
+rw_compute = "2176m"
+rw_compute_bytes = "1879048192"
+rw_frontend = "448m"
+rw_frontend_bytes = "335544320"
+rw_compactor = "1152m"
+rw_compactor_bytes = "1073741824"
+# R stack lakehouse & state-store services = 384m + 768m + 384m + 512m = 2048m (2g)
+rw_postgres = "384m"
+rw_rustfs = "768m"
+rw_lakekeeper = "384m"
+rw_rdl_compactor = "512m"
+# T34 tuned compute-node parameters (used by r-direct-tuned and r-redis; ignored by r-direct-default):
+# - parallelism=2 matches the 2 stack vCPUs (0,2), cutting context switches and vnode fanout
+# - block_cache=384m / meta_cache=192m / shared_buffer=192m (of 1280 MiB non-reserved) give
+#   ~2.5x larger block cache than default (153 MiB) to keep hot 1h W1 buckets resident in RAM
+rw_parallelism = "2"
+rw_reserved_bytes = "536870912"
+rw_block_cache_mb = "384"
+rw_meta_cache_mb = "192"
+rw_shared_buffer_mb = "192"
+
 [run]
 rates = [500, 1000, 2000, 5000, 10000]
 warmup_secs = 300
