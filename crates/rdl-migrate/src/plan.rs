@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{MigrateError, Result, StoreError},
     filter::Filters,
+    hdfs::SourceHdfsSettings,
     inventory::{self, InventoryError, ObjectKind},
     location::{ObjectUri, SchemeClass},
     mapping::PathMapping,
@@ -341,7 +342,10 @@ pub struct Plan {
     pub rdl_version: String,
     pub created_at_unix_ms: u64,
     pub source: SourceSpec,
-    pub source_s3: SourceS3Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_s3: Option<SourceS3Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hdfs: Option<SourceHdfsSettings>,
     pub filters: Filters,
     pub namespace_map: BTreeMap<String, String>,
     /// Path mappings (T31); empty means identity mapping.
@@ -383,7 +387,8 @@ impl Plan {
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
     pub source: SourceSpec,
-    pub source_s3: SourceS3Settings,
+    pub source_s3: Option<SourceS3Settings>,
+    pub source_hdfs: Option<SourceHdfsSettings>,
     pub filters: Filters,
     pub namespace_map: BTreeMap<String, String>,
     /// Accept `s3a://` / `s3n://` tables (T28).
@@ -483,11 +488,6 @@ pub(crate) enum SourceClass {
     Iceberg(String),
 }
 
-/// Detail of `source-unreadable` for `hdfs://` sources covered by a mapping:
-/// reading HDFS comes with T32.
-pub const HDFS_NOT_SUPPORTED: &str =
-    "source-unreadable:hdfs source storage is not supported by this version (T32)";
-
 pub(crate) fn classify_source(
     table: &SourceTable,
     allow_alternative: bool,
@@ -504,6 +504,11 @@ pub(crate) fn classify_source(
     };
     let class = SchemeClass::of(location);
     if mapping.is_identity() {
+        // T32: hdfs:// tables are really read and enumerated before being
+        // classified as `rewrite-required` when no --map-prefix is given.
+        if class == SchemeClass::Hdfs {
+            return SourceClass::Iceberg(location.to_owned());
+        }
         return match class.blocked_reason_allowing(allow_alternative) {
             Some(reason) => SourceClass::Blocked(reason),
             None => SourceClass::Iceberg(location.to_owned()),
@@ -518,7 +523,6 @@ pub(crate) fn classify_source(
                 .unwrap_or_else(|| "unsupported-scheme:none".into()),
         ),
         _ if !mapping.covers(location) => SourceClass::Blocked("unmapped-path".into()),
-        SchemeClass::Hdfs => SourceClass::Blocked(HDFS_NOT_SUPPORTED.into()),
         _ => SourceClass::Iceberg(location.to_owned()),
     }
 }
@@ -671,6 +675,7 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
             .unwrap_or(0),
         source: options.source,
         source_s3: options.source_s3,
+        source_hdfs: options.source_hdfs,
         filters: options.filters,
         namespace_map: options.namespace_map,
         mappings: options.mappings,
@@ -682,12 +687,13 @@ pub async fn build_plan(ctx: &Context<'_>, options: PlanOptions) -> Result<Plan>
     })
 }
 
-fn unreadable(error: InventoryError) -> String {
+fn unreadable(error: InventoryError) -> std::result::Result<String, MigrateError> {
     match error {
-        InventoryError::Scheme(class) => class
+        InventoryError::Scheme(class) => Ok(class
             .blocked_reason()
-            .unwrap_or_else(|| "source-unreadable:scheme".into()),
-        InventoryError::Unreadable(detail) => format!("source-unreadable:{detail}"),
+            .unwrap_or_else(|| "source-unreadable:scheme".into())),
+        InventoryError::Unavailable(detail) => Err(MigrateError::Source(detail)),
+        InventoryError::Unreadable(detail) => Ok(format!("source-unreadable:{detail}")),
     }
 }
 
@@ -718,7 +724,7 @@ async fn plan_table(
 
     let metadata = match inventory::read_metadata(ctx.store, &metadata_location).await {
         Ok(metadata) => metadata,
-        Err(error) => return Ok(plan.block(unreadable(error))),
+        Err(error) => return Ok(plan.block(unreadable(error)?)),
     };
     plan.table_uuid = Some(metadata.uuid().to_string());
     plan.format_version = Some(format_version_number(&metadata));
@@ -731,12 +737,6 @@ async fn plan_table(
     if let Some(key) = props::first_rejected(metadata.properties().keys()) {
         return Ok(plan.block(format!("unsupported-property:{key}")));
     }
-    if identity
-        && let Some(reason) =
-            SchemeClass::of(metadata.location()).blocked_reason_allowing(allow_alternative)
-    {
-        return Ok(plan.block(reason));
-    }
 
     let (files, tombstones) = match inventory::enumerate_with_tombstones(
         ctx.store,
@@ -746,7 +746,7 @@ async fn plan_table(
     .await
     {
         Ok(enumerated) => enumerated,
-        Err(error) => return Ok(plan.block(unreadable(error))),
+        Err(error) => return Ok(plan.block(unreadable(error)?)),
     };
     let referenced = || {
         files
@@ -775,9 +775,6 @@ async fn plan_table(
             || tombstones.iter().any(|path| !mapping.covers(path))
         {
             return Ok(plan.block("unmapped-path"));
-        }
-        if worst == SchemeClass::Hdfs {
-            return Ok(plan.block(HDFS_NOT_SUPPORTED));
         }
         referenced().any(|path| mapping.map(path).as_deref() != Some(path))
     };
@@ -881,18 +878,25 @@ async fn plan_table(
         Option<String>,
         Option<u64>,
     );
-    let heads: Vec<Head> = stream::iter(parsed)
+    let head_results: std::result::Result<Vec<Head>, (String, StoreError)> = stream::iter(parsed)
         .map(|(file, uri, target_path)| async move {
-            match ctx.store.head(&uri.authority, &uri.key).await {
+            match ctx.store.head_uri(&uri).await {
                 Ok(meta) => Ok((file, uri, target_path, meta.map(|meta| meta.size))),
                 Err(StoreError::NotFound) => Ok((file, uri, target_path, None)),
-                Err(error) => Err(format!("{}: {error}", file.path)),
+                Err(error) => Err((file.path, error)),
             }
         })
         .buffer_unordered(HEAD_CONCURRENCY)
         .try_collect()
-        .await
-        .map_err(MigrateError::Source)?;
+        .await;
+    let heads = match head_results {
+        Ok(heads) => heads,
+        Err((_, StoreError::HdfsAuth(detail))) => {
+            return Ok(plan.block(format!("source-unreadable:hdfs-auth: {detail}")));
+        }
+        Err((_, StoreError::Unavailable(detail))) => return Err(MigrateError::Source(detail)),
+        Err((path, error)) => return Err(MigrateError::Source(format!("{path}: {error}"))),
+    };
     let mut objects = Vec::with_capacity(heads.len());
     for (file, uri, target_path, size) in heads {
         match size {
@@ -947,20 +951,31 @@ async fn plan_table(
         plan.rewrite_count = Some(objects.iter().filter(|object| object.rewrite).count());
         plan.verbatim_count = Some(objects.iter().filter(|object| !object.rewrite).count());
         // D8 point 4: position deletes with `row` data cannot be rewritten.
-        let checks: Vec<position_delete::RowCheck> = stream::iter(
+        let check_results: std::result::Result<
+            Vec<position_delete::RowCheck>,
+            (String, StoreError),
+        > = stream::iter(
             objects
                 .iter()
                 .filter(|object| object.rewrite && object.position_delete),
         )
         .map(|object| async move {
-            position_delete::check_row_data(ctx.store, &object.bucket, &object.key, object.size)
+            position_delete::check_row_data(ctx.store, &object.path, object.size)
                 .await
-                .map_err(|error| format!("{}: {error}", object.path))
+                .map_err(|error| (object.path.clone(), error))
         })
         .buffer_unordered(HEAD_CONCURRENCY)
         .try_collect()
-        .await
-        .map_err(MigrateError::Source)?;
+        .await;
+        let checks = match check_results {
+            Ok(checks) => checks,
+            Err((_, StoreError::HdfsAuth(detail))) => {
+                plan.objects = objects;
+                return Ok(plan.block(format!("source-unreadable:hdfs-auth: {detail}")));
+            }
+            Err((_, StoreError::Unavailable(detail))) => return Err(MigrateError::Source(detail)),
+            Err((path, error)) => return Err(MigrateError::Source(format!("{path}: {error}"))),
+        };
         plan.position_delete_bytes_read = Some(checks.iter().map(|check| check.bytes_read).sum());
         if checks.iter().any(|check| check.has_row_data) {
             plan.objects = objects;

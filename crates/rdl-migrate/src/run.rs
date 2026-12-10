@@ -40,6 +40,7 @@ use iceberg::spec::{FormatVersion, ManifestFile, ManifestList, TableMetadata};
 use crate::{
     error::{MigrateError, Result},
     inventory::{self, ObjectKind},
+    location::ObjectUri,
     mapping::PathMapping,
     plan::{
         Action, Context, ObjectConflict, Plan, PlannedObject, TablePlan, TableStatus, TargetRef,
@@ -433,6 +434,12 @@ pub async fn run_plan(ctx: &Context<'_>, plan: &Plan, options: &RunOptions) -> R
     Ok(report)
 }
 
+fn source_uri(object: &PlannedObject) -> Result<ObjectUri> {
+    ObjectUri::parse(&object.path).ok_or_else(|| {
+        MigrateError::InvalidArgument(format!("invalid source path {}", object.path))
+    })
+}
+
 impl Runner<'_> {
     fn part_size(&self) -> u64 {
         self.options.part_size.max(1)
@@ -442,6 +449,7 @@ impl Runner<'_> {
     /// `part_size` ranges so memory stays bounded for large data files.
     async fn checksums_match(&self, object: &PlannedObject) -> Result<bool> {
         let ctx = self.ctx;
+        let uri = source_uri(object)?;
         let mut source_hash = Sha256::new();
         let mut target_hash = Sha256::new();
         let mut offset = 0u64;
@@ -451,7 +459,7 @@ impl Runner<'_> {
             let (source, target) = futures::try_join!(
                 async {
                     ctx.store
-                        .get_range(&object.bucket, &object.key, offset, len)
+                        .get_range_uri(&uri, offset, len)
                         .await
                         .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))
                 },
@@ -519,10 +527,14 @@ impl Runner<'_> {
         }
         let metadata = match inventory::read_metadata(ctx.store, planned_location).await {
             Ok(metadata) => metadata,
+            Err(inventory::InventoryError::Unavailable(detail)) => {
+                return Err(MigrateError::Source(detail));
+            }
             Err(error) => {
                 let detail = match error {
                     inventory::InventoryError::Unreadable(detail) => detail,
                     inventory::InventoryError::Scheme(_) => "scheme".into(),
+                    inventory::InventoryError::Unavailable(_) => unreachable!(),
                 };
                 return Ok(run.blocked(format!("source-unreadable:{detail}")));
             }
@@ -913,11 +925,8 @@ impl Runner<'_> {
         let outcome = if object.size > self.options.multipart_threshold {
             self.copy_multipart(object).await?
         } else {
-            let body = ctx
-                .store
-                .get(&object.bucket, &object.key)
-                .await
-                .map_err(source_error)?;
+            let uri = source_uri(object)?;
+            let body = ctx.store.get_uri(&uri).await.map_err(source_error)?;
             if body.len() as u64 != object.size {
                 return Err(MigrateError::Source(format!(
                     "{}: read {} bytes, planned {}",
@@ -996,6 +1005,7 @@ impl Runner<'_> {
             .await
             .map_err(target_error)?;
         let result: Result<PutOutcome> = async {
+            let uri = source_uri(object)?;
             let mut parts = Vec::new();
             let mut offset = 0u64;
             let mut number = 1i32;
@@ -1003,7 +1013,7 @@ impl Runner<'_> {
                 let len = self.part_size().min(object.size - offset);
                 let body: Bytes = ctx
                     .store
-                    .get_range(&object.bucket, &object.key, offset, len)
+                    .get_range_uri(&uri, offset, len)
                     .await
                     .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))?;
                 if body.len() as u64 != len {
@@ -1190,24 +1200,24 @@ impl Runner<'_> {
         metadata: &TableMetadata,
     ) -> Result<HashMap<String, ManifestFile>> {
         let version = metadata.format_version();
-        let lists: Vec<ManifestList> = stream::iter(
-            plan.objects
-                .iter()
-                .filter(|object| object.kind == ObjectKind::ManifestList),
-        )
-        .map(|object| async move {
-            let bytes = self
-                .ctx
-                .store
-                .get(&object.bucket, &object.key)
-                .await
-                .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))?;
-            ManifestList::parse_with_version(&bytes, version)
-                .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))
-        })
-        .buffer_unordered(self.options.concurrency.max(1))
-        .try_collect()
-        .await?;
+        let lists: Vec<ManifestList> =
+            stream::iter(
+                plan.objects
+                    .iter()
+                    .filter(|object| object.kind == ObjectKind::ManifestList),
+            )
+            .map(|object| async move {
+                let uri = source_uri(object)?;
+                let bytes =
+                    self.ctx.store.get_uri(&uri).await.map_err(|error| {
+                        MigrateError::Source(format!("{}: {error}", object.path))
+                    })?;
+                ManifestList::parse_with_version(&bytes, version)
+                    .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))
+            })
+            .buffer_unordered(self.options.concurrency.max(1))
+            .try_collect()
+            .await?;
         let mut entries = HashMap::new();
         for list in lists {
             for manifest in list.consume_entries() {
@@ -1266,9 +1276,10 @@ impl Runner<'_> {
             return Ok(ObjectOutcome::NotAttempted);
         }
 
+        let uri = source_uri(object)?;
         let source = ctx
             .store
-            .get(&object.bucket, &object.key)
+            .get_uri(&uri)
             .await
             .map_err(|error| MigrateError::Source(format!("{}: {error}", object.path)))?;
         if source.len() as u64 != object.size {

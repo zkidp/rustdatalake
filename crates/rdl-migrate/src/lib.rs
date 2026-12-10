@@ -32,6 +32,7 @@
 
 pub mod error;
 pub mod filter;
+pub mod hdfs;
 pub mod inventory;
 pub mod location;
 pub mod mapping;

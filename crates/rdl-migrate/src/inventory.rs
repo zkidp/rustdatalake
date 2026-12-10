@@ -16,6 +16,7 @@ use iceberg::spec::{Manifest, ManifestList, ManifestStatus, TableMetadata};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    error::StoreError,
     location::{ObjectUri, SchemeClass},
     store::SourceStore,
 };
@@ -70,8 +71,10 @@ pub struct ReachableFile {
 /// Why the reachable set could not be enumerated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InventoryError {
-    /// A metadata file that must be read is not on S3: classify by its scheme.
+    /// A metadata file uses an unsupported scheme: classify by its scheme.
     Scheme(SchemeClass),
+    /// The source storage endpoint or nameservice could not be reached (abort with exit 1).
+    Unavailable(String),
     /// A file could not be read or parsed (`source-unreadable:<detail>`).
     Unreadable(String),
 }
@@ -105,18 +108,17 @@ async fn read(
     path: &str,
     what: &str,
 ) -> Result<bytes::Bytes, InventoryError> {
-    // `s3a://` / `s3n://` tables only get this far with --allow-alternative-schemes;
-    // the planner decides whether the scheme blocks the table.
     let class = SchemeClass::of(path);
-    if !class.is_s3_family() {
+    if !class.is_readable() {
         return Err(InventoryError::Scheme(class));
     }
     let uri = ObjectUri::parse(path)
         .ok_or_else(|| InventoryError::Unreadable(format!("{what}: invalid path")))?;
-    store
-        .get(&uri.authority, &uri.key)
-        .await
-        .map_err(|error| InventoryError::Unreadable(format!("{what} {path}: {error}")))
+    store.get_uri(&uri).await.map_err(|error| match error {
+        StoreError::HdfsAuth(detail) => InventoryError::Unreadable(format!("hdfs-auth: {detail}")),
+        StoreError::Unavailable(detail) => InventoryError::Unavailable(detail),
+        other => InventoryError::Unreadable(format!("{what} {path}: {other}")),
+    })
 }
 
 /// Enumerate every file reachable from `metadata` (which was read from `metadata_location`).
