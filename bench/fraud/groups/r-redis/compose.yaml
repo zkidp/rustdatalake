@@ -1,0 +1,297 @@
+# T34 RisingWave + Redis group (`r-redis`): identical RisingWave tuned configuration and
+# container resource budgets to `r-direct-tuned`, plus Redis sinks (04_redis_sinks.sql).
+# Redis itself is started by bench/fraud/compose.yaml (`--profile redis`).
+
+x-rw-image: &rw-image
+  image: risingwavelabs/risingwave:v3.1.2@sha256:7efe24b9006baf4b40cd9623557ebc1c344d3740b81f0b16dac7605aed082d38
+
+x-rw-env: &rw-env
+  ENABLE_TELEMETRY: "false"
+  AWS_ACCESS_KEY_ID: ${RDL_FRAUD_S3_KEY:-rdlfraudbench}
+  AWS_SECRET_ACCESS_KEY: ${RDL_FRAUD_S3_SECRET:-rdlfraudbenchsecret}
+  AWS_REGION: us-east-1
+  RW_S3_ENDPOINT: http://rustfs:9000
+  RW_IS_FORCE_PATH_STYLE: "true"
+  RW_DO_NOT_CONFIG_BUCKET_LIFECYCLE: "true"
+  RW_META_ADDR: http://risingwave-meta:5690
+
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_DATABASE_URL_READ: "postgresql://${RDL_FRAUD_PG_USER:-rdl}:${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}@postgres:5432/lakekeeper"
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: "postgresql://${RDL_FRAUD_PG_USER:-rdl}:${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}@postgres:5432/lakekeeper"
+  LAKEKEEPER__PG_ENCRYPTION_KEY: "${RDL_FRAUD_LK_KEY:-rdlfraudbenchpgencryptionkey0000}"
+  LAKEKEEPER__AUTHZ_BACKEND: allowall
+
+services:
+  postgres:
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_USER: ${RDL_FRAUD_PG_USER:-rdl}
+      POSTGRES_PASSWORD: ${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./r:/sql:ro
+    configs:
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/01-create-databases.sql
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_POSTGRES:-384m}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d lakekeeper"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  rustfs:
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    environment:
+      RUSTFS_ACCESS_KEY: ${RDL_FRAUD_S3_KEY:-rdlfraudbench}
+      RUSTFS_SECRET_KEY: ${RDL_FRAUD_S3_SECRET:-rdlfraudbenchsecret}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - rustfs-data:/data
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_RUSTFS:-768m}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec
+    command: ["migrate"]
+    restart: "no"
+    environment: *lakekeeper-env
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_LAKEKEEPER:-384m}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1@sha256:22dcb6044c106a962c242b70051bd226bd50c9134c763121d8713c37fe9a70ec
+    command: ["serve"]
+    environment: *lakekeeper-env
+    ports:
+      - "127.0.0.1:8181:8181"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_LAKEKEEPER:-384m}
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  r-init:
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for b in stream-state lake; do
+          code=$$(curl -sS -o /dev/null -w '%{http_code}' -X PUT \
+            --aws-sigv4 "aws:amz:us-east-1:s3" --user "$${RUSTFS_ACCESS_KEY}:$${RUSTFS_SECRET_KEY}" \
+            "http://rustfs:9000/$${b}")
+          case "$$code" in 200|204|409) ;; *) echo "create bucket $$b failed: HTTP $$code" >&2; exit 1 ;; esac
+        done
+        code=$$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+          -H 'Content-Type: application/json' \
+          -d '{"accept-terms-of-use":true}' \
+          http://lakekeeper:8181/management/v1/bootstrap)
+        case "$$code" in 200|204|400|409) ;; *) echo "bootstrap failed: HTTP $$code" >&2; exit 1 ;; esac
+        wh_json=$$(curl -fsS -X POST \
+          -H 'Content-Type: application/json' \
+          -d "{\"warehouse-name\":\"lake\",\"storage-profile\":{\"type\":\"s3\",\"flavor\":\"s3-compat\",\"bucket\":\"lake\",\"region\":\"us-east-1\",\"endpoint\":\"http://rustfs:9000\",\"path-style-access\":true,\"sts-enabled\":true,\"remote-signing-enabled\":true},\"storage-credential\":{\"type\":\"s3\",\"credential-type\":\"access-key\",\"aws-access-key-id\":\"$${RUSTFS_ACCESS_KEY}\",\"aws-secret-access-key\":\"$${RUSTFS_SECRET_KEY}\"},\"delete-profile\":{\"type\":\"hard\"}}" \
+          http://lakekeeper:8181/management/v1/warehouse)
+        wh_id=$$(printf '%s' "$$wh_json" | sed -n 's/.*"warehouse-id":"\([^"]*\)".*/\1/p')
+        test -n "$$wh_id"
+        code=$$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+          -H 'Content-Type: application/json' \
+          -d '{"namespace":["fraud"]}' \
+          "http://lakekeeper:8181/catalog/v1/$${wh_id}/namespaces")
+        case "$$code" in 200|201|409) ;; *) echo "create namespace fraud failed: HTTP $$code" >&2; exit 1 ;; esac
+    environment:
+      RUSTFS_ACCESS_KEY: ${RDL_FRAUD_S3_KEY:-rdlfraudbench}
+      RUSTFS_SECRET_KEY: ${RDL_FRAUD_S3_SECRET:-rdlfraudbenchsecret}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_LAKEKEEPER:-384m}
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+
+  risingwave-meta:
+    <<: *rw-image
+    command: ["meta-node"]
+    environment:
+      <<: *rw-env
+      RW_LISTEN_ADDR: "0.0.0.0:5690"
+      RW_ADVERTISE_ADDR: "risingwave-meta:5690"
+      RW_DASHBOARD_HOST: "0.0.0.0:5691"
+      RW_PROMETHEUS_HOST: "0.0.0.0:1250"
+      RW_BACKEND: postgres
+      RW_SQL_ENDPOINT: "postgres:5432"
+      RW_SQL_USERNAME: ${RDL_FRAUD_PG_USER:-rdl}
+      RW_SQL_PASSWORD: ${RDL_FRAUD_PG_PASSWORD:-rdlfraudbench}
+      RW_SQL_DATABASE: risingwave_meta
+      RW_STATE_STORE: "hummock+s3://stream-state"
+      RW_DATA_DIRECTORY: risingwave
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_META:-320m}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      r-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5690'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-compute:
+    <<: *rw-image
+    command: ["compute-node"]
+    environment:
+      <<: *rw-env
+      RW_LISTEN_ADDR: "0.0.0.0:5688"
+      RW_ADVERTISE_ADDR: "risingwave-compute:5688"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1222"
+      RW_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPUTE_BYTES:-1879048192}
+      RW_RESERVED_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_RESERVED_BYTES:-536870912}
+      RW_PARALLELISM: ${RDL_FRAUD_MEM_RW_PARALLELISM:-2}
+      RW_CONFIG_PATH: /etc/risingwave/risingwave.toml
+      RW_COMPUTE_NODE_ROLE: both
+    configs:
+      - source: risingwave-tuned
+        target: /etc/risingwave/risingwave.toml
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_COMPUTE:-2176m}
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5688'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-compactor:
+    <<: *rw-image
+    command: ["compactor-node"]
+    environment:
+      <<: *rw-env
+      RW_LISTEN_ADDR: "0.0.0.0:6660"
+      RW_ADVERTISE_ADDR: "risingwave-compactor:6660"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1260"
+      RW_COMPACTOR_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_COMPACTOR_BYTES:-1073741824}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_COMPACTOR:-1152m}
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6660'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  risingwave-frontend:
+    <<: *rw-image
+    command: ["frontend-node"]
+    environment:
+      <<: *rw-env
+      RW_LISTEN_ADDR: "0.0.0.0:4566"
+      RW_ADVERTISE_ADDR: "risingwave-frontend:4566"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:2222"
+      RW_FRONTEND_TOTAL_MEMORY_BYTES: ${RDL_FRAUD_MEM_RW_FRONTEND_BYTES:-335544320}
+    ports:
+      - "127.0.0.1:4566:4566"
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_FRONTEND:-448m}
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      risingwave-compute:
+        condition: service_healthy
+      risingwave-compactor:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/4566'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  rdl-compactor:
+    image: ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:7e5e72742813c107cec9909c7581d84bbe5dfd5f85d060af379d742b1e438c12
+    restart: unless-stopped
+    environment:
+      RUST_LOG: info,iceberg_compaction_core=info
+      RDL_CATALOG_URI: http://lakekeeper:8181/catalog
+      RDL_WAREHOUSE: lake
+      RDL_COMPACTION_CREDENTIAL_MODE: vended
+      RDL_S3_ENDPOINT: http://rustfs:9000
+      RDL_S3_REGION: us-east-1
+      RDL_COMPACTION_TARGET_FILE_SIZE: 128MB
+      RDL_COMPACTION_MIN_FILES: "4"
+      RDL_COMPACTION_INTERVAL_SECS: "60"
+      RDL_COMPACTION_TABLE_PATTERN: "fraud.*"
+      RDL_COMPACTION_MAX_RETRIES: "3"
+      RUSTFS_ACCESS_KEY: ${RDL_FRAUD_S3_KEY:-rdlfraudbench}
+      RUSTFS_SECRET_KEY: ${RDL_FRAUD_S3_SECRET:-rdlfraudbenchsecret}
+    cpuset: "${RDL_FRAUD_STACK_CPUS:-0,2}"
+    mem_limit: ${RDL_FRAUD_MEM_RW_RDL_COMPACTOR:-512m}
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      lakekeeper:
+        condition: service_healthy
+      r-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rdl-compactor", "--help"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+configs:
+  postgres-init:
+    content: |
+      CREATE DATABASE lakekeeper;
+      CREATE DATABASE risingwave_meta;
+  risingwave-tuned:
+    content: |
+      [storage]
+      shared_buffer_capacity_mb = ${RDL_FRAUD_MEM_RW_SHARED_BUFFER_MB:-192}
+
+      [storage.cache]
+      block_cache_capacity_mb = ${RDL_FRAUD_MEM_RW_BLOCK_CACHE_MB:-384}
+      meta_cache_capacity_mb = ${RDL_FRAUD_MEM_RW_META_CACHE_MB:-192}
+
+volumes:
+  postgres-data:
+  rustfs-data:
