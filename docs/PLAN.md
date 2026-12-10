@@ -152,7 +152,7 @@ graph LR
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
 | T28 | 已合并：`rdl migrate validate`（metadata / count / sample 三级，按映射比较）、`status`（只读，列出未完成分片上传）、`--allow-alternative-schemes`（重传 rdl 凭据，开发者决定）；修复 T27 读不了 gzip metadata.json 的缺陷；`it_migrate_validate` 8 项全过；lakekeeper#843 评论草稿待发 | [#34](https://github.com/zkidp/rustdatalake/pull/34) `d14e56e` | [T28](reports/T28.md) |
-| T31 | 已写卡（前置 T27、T28） | `task/T31-migrate-rewrite` |  |
+| T31 | 已合并：`plan --map-prefix`（最长前缀、按段匹配），改写 metadata.json / manifest / manifest list / position delete 并逐条读回检查，按 9 步顺序执行、带标记可续跑、`resync` 只改写新文件；读回检查中源 manifest 的 schema id 按 iceberg-rust#3635 语义取值（开发者选做法 1，上游发版后删除）；`it_migrate_rewrite` 11 项通过（含 Iceberg Java 读取），T27/T28 回归通过；原始输出 `/mnt/nas/rustdatalake/T31/` | [#38](https://github.com/zkidp/rustdatalake/pull/38) `a625409` | [T31](reports/T31.md) |
 | T32 | 已写卡（前置 T31） | `task/T32-migrate-hdfs` |  |
 
 ## 目标仓库结构
