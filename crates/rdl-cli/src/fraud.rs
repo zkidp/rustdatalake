@@ -44,6 +44,11 @@ enum FraudCommand {
     Features(FeaturesArgs),
     /// Compute long-term account profiles for a W1 source.
     Profiles(ProfilesArgs),
+    /// Parse a whole dataset file with the replay mapping and print counts as JSON.
+    Inspect(InspectArgs),
+    /// Compare an XGBoost JSON model with train.py predictions (fails above 1e-6).
+    #[command(name = "model-check")]
+    ModelCheck(ModelCheckArgs),
 }
 
 #[derive(Args, Clone)]
@@ -202,6 +207,26 @@ struct FeaturesArgs {
 }
 
 #[derive(Args)]
+struct InspectArgs {
+    /// `sparkov` (inspects fraudTrain.csv and fraudTest.csv) or `ibm-aml` (the --ibm-aml-file).
+    #[arg(long)]
+    source: String,
+    #[arg(long, default_value = "rdl-dev2")]
+    profile: String,
+    #[command(flatten)]
+    datasets: DatasetArgs,
+}
+
+#[derive(Args)]
+struct ModelCheckArgs {
+    #[arg(long)]
+    model: PathBuf,
+    /// `test_predictions.csv` written by bench/fraud/model/train.py.
+    #[arg(long)]
+    predictions: PathBuf,
+}
+
+#[derive(Args)]
 struct ProfilesArgs {
     #[arg(long, default_value = "synthetic")]
     source: String,
@@ -245,6 +270,19 @@ pub(crate) fn run(root: &Path, args: FraudArgs) -> Result<()> {
                 &a.out,
             )?;
             println!("Wrote {n} rows to {}", a.out.display());
+            Ok(())
+        }
+        FraudCommand::Inspect(a) => cmd_inspect(root, a),
+        FraudCommand::ModelCheck(a) => {
+            let model = rdl_fraud::xgb::XgbModel::load(&a.model)?;
+            let (n, worst) = rdl_fraud::xgb::compare_predictions(&model, &a.predictions)?;
+            println!(
+                "{n} rows, {} trees, max |rust - python| = {worst:e}",
+                model.num_trees()
+            );
+            if worst > 1e-6 {
+                bail!("prediction difference {worst} exceeds 1e-6");
+            }
             Ok(())
         }
         FraudCommand::Profiles(a) => {
@@ -471,5 +509,27 @@ fn cmd_ref_engine(root: &Path, a: RefEngineArgs) -> Result<()> {
             _ = tokio::signal::ctrl_c() => Ok(()),
         }
     })?;
+    Ok(())
+}
+
+fn cmd_inspect(root: &Path, a: InspectArgs) -> Result<()> {
+    let paths = a.datasets.paths();
+    match SourceKind::parse(&a.source)? {
+        SourceKind::Sparkov => {
+            for p in [paths.sparkov_history(), paths.sparkov_replay()] {
+                let s = rdl_fraud::source::inspect::sparkov(&p)?;
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+        }
+        SourceKind::IbmAml => {
+            let (_, p) = load_profile(root, &a.profile)?;
+            let s = rdl_fraud::source::inspect::ibm_aml(
+                &paths.ibm_aml_file,
+                (p.w2.structuring_min_cents, p.w2.structuring_max_cents),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        SourceKind::Synthetic => bail!("inspect reads dataset files (sparkov | ibm-aml)"),
+    }
     Ok(())
 }
