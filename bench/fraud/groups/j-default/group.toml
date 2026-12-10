@@ -23,4 +23,4 @@ setup = [
 [env]
 RDL_FRAUD_GROUP = "j-default"
 RDL_SPARK_MODE = "default"
-RDL_SPARK_LAKE_TRIGGER_SECS = "10"
+RDL_SPARK_LAKE_TRIGGER_SECS = "60"

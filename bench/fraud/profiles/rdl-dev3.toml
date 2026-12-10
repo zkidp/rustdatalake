@@ -39,7 +39,7 @@ state_store = "HDFSBackedStateStoreProvider"
 shuffle_partitions = 200
 trigger = "default"
 max_offsets_per_trigger = "unbounded"
-lake_trigger_secs = 10
+lake_trigger_secs = 60
 
 [j_tuned]
 deploy_mode = "local[*]"
@@ -48,12 +48,12 @@ executor_memory = "3g"
 state_store = "RocksDBStateStoreProvider"
 rocksdb_changelog_checkpointing = true
 rocksdb_max_memory_mb = 1024
-# 2x stack vCPU (4 vCPU on rdl-dev3 -> 8 partitions).
-shuffle_partitions = 8
+# 1x stack vCPU (4 vCPU on rdl-dev3 -> 4 partitions) for single-wave micro-batches.
+shuffle_partitions = 4
 trigger_ms = 0
 max_offsets_per_trigger = 10000
 min_batches_to_retain = 5
-lake_trigger_secs = 10
+lake_trigger_secs = 60
 
 [run]
 rates = [500, 1000, 2000, 5000, 10000]

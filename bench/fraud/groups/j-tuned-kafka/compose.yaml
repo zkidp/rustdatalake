@@ -113,7 +113,7 @@ services:
         DRIVER_MEM="$${RDL_FRAUD_MEM_J_SPARK_TUNED_DRIVER_MEMORY:-1536m}"
         ROCKSDB_MB="$${RDL_FRAUD_MEM_J_SPARK_ROCKSDB_MAX_MB:-512}"
         CPUS=$$(nproc)
-        SHUFFLE_PARTS="$${RDL_SPARK_SHUFFLE_PARTITIONS:-$$((CPUS * 2))}"
+        SHUFFLE_PARTS="$${RDL_SPARK_SHUFFLE_PARTITIONS:-$${CPUS}}"
         exec /opt/spark/bin/spark-submit \
           --master "local[*]" \
           --class io.rustdatalake.fraud.FraudStreamingApp \
@@ -159,7 +159,7 @@ services:
       RDL_SPARK_TRIGGER_MS: ${RDL_SPARK_TRIGGER_MS:-0}
       RDL_SPARK_MAX_OFFSETS_PER_TRIGGER: ${RDL_SPARK_MAX_OFFSETS_PER_TRIGGER:-10000}
       RDL_SPARK_LAKE_ENABLED: ${RDL_SPARK_LAKE_ENABLED:-true}
-      RDL_SPARK_LAKE_TRIGGER_SECS: ${RDL_SPARK_LAKE_TRIGGER_SECS:-10}
+      RDL_SPARK_LAKE_TRIGGER_SECS: ${RDL_SPARK_LAKE_TRIGGER_SECS:-60}
       RDL_SPARK_METRICS_DIR: /var/log/rdl-spark
     volumes:
       - ${RDL_SPARK_METRICS_DIR:-/tmp/rdl-fraud-spark-metrics}:/var/log/rdl-spark
