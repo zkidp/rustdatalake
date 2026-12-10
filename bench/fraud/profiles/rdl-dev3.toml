@@ -116,6 +116,13 @@ history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
 
+# RisingWave tuned barrier/checkpoint parameters (T37 Step 0 calibration on rdl-dev3:
+# Candidate A 250/4 freshness p99=3481.6 ms, Candidate B 250/1 freshness p99=589.3 ms,
+# Candidate C 100/1 stalled/MISMATCH -> selected B: 250/1 for both r-direct-tuned and r-redis).
+[risingwave.tuned]
+barrier_interval_ms = 250
+checkpoint_frequency = 1
+
 # Spark baseline resource and tuning parameters (T35; applied via group.toml [env] / compose.yaml).
 [spark.default]
 deploy_mode = "local[*]"
