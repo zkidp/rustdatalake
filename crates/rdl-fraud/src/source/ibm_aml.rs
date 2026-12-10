@@ -151,7 +151,7 @@ fn replay_rows<R: Read>(
     kept.sort_by_key(|(i, r)| (r.orig_ms, *i));
     let mut out = Vec::with_capacity(kept.len());
     for (rank, (_, mut row)) in kept.into_iter().enumerate() {
-        let off = plan.offset_us(row.orig_ms, rank);
+        let off = plan.offset_us(rank);
         if off >= duration_us {
             break;
         }

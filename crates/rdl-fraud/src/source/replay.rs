@@ -1,12 +1,15 @@
 //! Proportional time compression for dataset replays.
 //!
-//! Rows are stably sorted by original time. A run of `d` seconds at `r` events/s needs
-//! `N = ceil(r * d)` rows; the first `N` rows span `[t0, t_N)` of dataset time (`t_N` is the
-//! time of row `N + 1`), and every row is scheduled at `(t - t0) * d / (t_N - t0)` after the run
-//! start. The replayed window therefore averages the target rate while keeping the dataset's
-//! relative timing (bursts stay bursts). A dataset with fewer than `N` rows is replayed whole,
-//! scaled so it averages `r`. Relative order (including ties) is preserved. IDs are re-assigned as the 1-based
-//! replay sequence number; the original identifier is kept in the label.
+//! Rows are stably sorted by original time. Rows that share a timestamp (IBM AML has minute
+//! resolution) are first spread evenly over the gap to the next distinct timestamp: the `k`-th
+//! of `c` rows at time `t` gets the effective time `t + k / c * (t_next - t)`; the last group
+//! keeps `t`. A run of `d` seconds at `r` events/s needs `N = ceil(r * d)` rows; with `e_i` the
+//! effective time of the row of sorted rank `i`, row `i` is scheduled at
+//! `(e_i - e_0) * d / (e_N - e_0)` after the run start, so the replayed window averages the
+//! target rate while keeping the dataset's relative timing. A dataset with fewer than `N` rows is
+//! replayed whole, scaled so it averages `r`. Relative order (including ties) is preserved. IDs
+//! are re-assigned as the 1-based replay sequence number; the original identifier is kept in
+//! the label.
 
 use crate::{
     FraudError, Result,
@@ -44,10 +47,11 @@ impl Retime for Transfer {
     }
 }
 
-/// Mapping from original time (ms) to offset after the run start (µs).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Mapping from sorted rank to offset after the run start (µs).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Compression {
-    pub t0: i64,
+    /// Effective times (ms) of ranks `0..=last needed rank`.
+    eff: Vec<f64>,
     pub t_end: i64,
     pub window_us: u64,
     /// All needed rows share one timestamp: schedule by rank at the target rate instead.
@@ -65,29 +69,49 @@ impl Compression {
             return Err(FraudError::Config("rate must be positive".into()));
         }
         let needed = (rate * duration_us as f64 / 1e6).ceil().max(1.0) as usize;
-        let t0 = sorted[0];
-        let (t_end, window_us) = if needed < sorted.len() {
-            (sorted[needed], duration_us)
+        let last = needed.min(sorted.len() - 1);
+        let mut eff = Vec::with_capacity(last + 1);
+        let mut i = 0;
+        while i <= last {
+            let t = sorted[i];
+            let mut j = i;
+            while j < sorted.len() && sorted[j] == t {
+                j += 1;
+            }
+            let count = (j - i) as f64;
+            let gap = sorted.get(j).map_or(0.0, |next| (next - t) as f64);
+            for k in i..j.min(last + 1) {
+                eff.push(t as f64 + (k - i) as f64 / count * gap);
+            }
+            i = j;
+        }
+        let window_us = if needed < sorted.len() {
+            duration_us
         } else {
-            let last = sorted[sorted.len() - 1];
-            (last, (sorted.len() as f64 / rate * 1e6).round() as u64)
+            (sorted.len() as f64 / rate * 1e6).round() as u64
         };
+        let by_rank = eff[last] <= eff[0];
         Ok(Self {
-            t0,
-            t_end,
+            eff,
+            t_end: sorted[last],
             window_us,
-            by_rank: t_end <= t0,
+            by_rank,
             rate,
         })
     }
 
-    /// Offset of the row with original time `orig_ms` and 0-based sorted rank `rank`.
-    pub fn offset_us(&self, orig_ms: i64, rank: usize) -> u64 {
+    /// Offset of the row of 0-based sorted rank `rank` (`u64::MAX` beyond the planned rows).
+    pub fn offset_us(&self, rank: usize) -> u64 {
         if self.by_rank {
             return (rank as f64 * 1e6 / self.rate) as u64;
         }
-        let frac = (orig_ms - self.t0) as f64 / (self.t_end - self.t0) as f64;
-        (frac * self.window_us as f64).round().max(0.0) as u64
+        let Some(e) = self.eff.get(rank) else {
+            return u64::MAX;
+        };
+        let (e0, e_end) = (self.eff[0], self.eff[self.eff.len() - 1]);
+        ((e - e0) / (e_end - e0) * self.window_us as f64)
+            .round()
+            .max(0.0) as u64
     }
 }
 
@@ -103,7 +127,7 @@ pub fn compress<E: Retime>(
     let plan = Compression::plan(&times, rate, duration_us)?;
     let mut out = Vec::new();
     for (i, mut r) in rows.into_iter().enumerate() {
-        let off = plan.offset_us(r.orig_ms, i);
+        let off = plan.offset_us(i);
         if off >= duration_us {
             break;
         }
@@ -159,7 +183,8 @@ mod tests {
         let tags: Vec<_> = out.iter().map(|s| s.label.original_id.clone()).collect();
         assert_eq!(tags, ["a", "b", "c", "d", "e"]);
         let offs: Vec<_> = out.iter().map(|s| s.offset_us).collect();
-        assert_eq!(offs, [0, 1_250, 1_250, 2_500, 5_000]);
+        // The two rows at 100 s are spread over the gap to 200 s.
+        assert_eq!(offs, [0, 1_250, 1_875, 2_500, 5_000]);
         assert_eq!(out[3].event.event_time, 2);
         let ids: Vec<_> = out.iter().map(|s| s.event.txn_id).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5]);
@@ -188,12 +213,12 @@ mod window_tests {
         let kept = times
             .iter()
             .enumerate()
-            .filter(|(i, t)| plan.offset_us(**t, *i) < 5_000_000)
+            .filter(|(i, _)| plan.offset_us(*i) < 5_000_000)
             .count();
         assert_eq!(kept, 500);
         // Proportional: equal dataset gaps stay equal.
-        let d1 = plan.offset_us(10, 1) - plan.offset_us(0, 0);
-        let d2 = plan.offset_us(20, 2) - plan.offset_us(10, 1);
+        let d1 = plan.offset_us(1) - plan.offset_us(0);
+        let d2 = plan.offset_us(2) - plan.offset_us(1);
         assert_eq!(d1, d2);
         Ok(())
     }
@@ -202,10 +227,16 @@ mod window_tests {
     fn short_dataset_is_replayed_whole_and_ties_fall_back_to_rank() -> Result<()> {
         let plan = Compression::plan(&[0, 1_000, 2_000, 3_000], 2.0, 60_000_000)?;
         assert_eq!(plan.window_us, 2_000_000);
-        assert_eq!(plan.offset_us(3_000, 3), 2_000_000);
+        assert_eq!(plan.offset_us(3), 2_000_000);
         let tied = Compression::plan(&[5, 5, 5, 5], 2.0, 1_000_000)?;
         assert!(tied.by_rank);
-        assert_eq!(tied.offset_us(5, 1), 500_000);
+        assert_eq!(tied.offset_us(1), 500_000);
+        // Minute-resolution ties are spread over the minute.
+        let minutes = Compression::plan(&[0, 0, 0, 0, 60_000, 60_000], 4.0, 1_000_000)?;
+        assert_eq!(
+            (0..5).map(|i| minutes.offset_us(i)).collect::<Vec<_>>(),
+            [0, 250_000, 500_000, 750_000, 1_000_000]
+        );
         Ok(())
     }
 }
