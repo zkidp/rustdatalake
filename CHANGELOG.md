@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `rdl migrate` (T27, T28): move Iceberg tables from Hive Metastore + S3 to rustdatalake with `plan`, `run`, `validate` (metadata, count and sample levels) and `status`, including `--allow-alternative-schemes` for `s3a://` / `s3n://` tables ([docs/MIGRATION.md](docs/MIGRATION.md)).
+- `rdl migrate plan --map-prefix SRC=DST` (T31): move tables to another bucket or prefix. Metadata, manifest lists, manifests and position delete files are rewritten through iceberg-rust's public writers and read back against the source before registration; rewritten objects carry resume markers, and `resync` rewrites only new files.
 
 ## [1.0.0] - 2026-12-08
 

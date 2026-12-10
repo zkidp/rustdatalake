@@ -70,6 +70,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
   - `it_fraud_risingwave`（T34 实时反欺诈基准 R 栈端到端测试：`r-direct-default`、`r-direct-tuned`、`r-redis` 三组、synthetic 数据源，W1/W2 500 事件/秒一致性与离线判定校验，依赖 RisingWave/RustFS/Lakekeeper/rdl-compactor 镜像，约 15–20 分钟；只在 `rdl-dev2` 或 `rdl-dev3` 上运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml -f bench/fraud/groups/r-redis/compose.yaml --profile redpanda --profile redis down -v --remove-orphans`）。
   - `it_fraud_spark`（T35 Spark 实时反欺诈基线端到端测试：默认 `j-tuned` 组、synthetic 数据源 W1/W2 @ 500 TPS，可通过 `RDL_IT_FRAUD_SPARK_GROUPS` 跑全部三组；在 `rdl-dev2` 或 `rdl-dev3` 锁内运行，CI 跳过；锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml -f bench/fraud/groups/j-tuned/compose.yaml --profile redpanda --profile kafka --profile redis down -v --remove-orphans`）。
   - `it_fraud_flink`（T36 实时反欺诈基准 Flink 基线端到端测试：`f-default`、`f-tuned`、`f-tuned-kafka` 三个组的 W1/W2 一致性与离线判定校验，依赖自构建 Flink/HMS 镜像，CI 跳过；在 `rdl-dev3` 或 `rdl-dev2` 的 `/tmp/rdl-docker.lock` 锁内运行，锁内最后清理 `docker compose -p rdl-fraud -f bench/fraud/compose.yaml -f bench/fraud/groups/f-default/compose.yaml --profile redpanda --profile kafka --profile redis down -v --remove-orphans`）。
+  - `it_migrate_rewrite`（T31 路径改写端到端测试：J 栈 7 张表，`--map-prefix s3://lake/hms-warehouse=s3://lake2/migrated`，含中断续跑、`resync`、Iceberg Java 读取改写后的表和 `rewrite_table_path` 调查，依赖 J 栈的 HMS/Spark 镜像，约 6 分钟；CI 跳过（`--skip it_migrate` 按子串匹配已覆盖它）；运行位置和锁内清理同 `it_migrate`）。
 - 跑完后执行 `rdl down --volumes --yes` 清理，不要长期占用资源；不要改动服务器的系统配置。
 - **禁止**把服务器的 IP、主机名、用户名、密码或密钥写进仓库、日志、报告或 PR 描述。提到它时只写别名 `rdl-dev`。
 

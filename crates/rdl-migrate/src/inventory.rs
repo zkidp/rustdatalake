@@ -63,6 +63,8 @@ pub struct ReachableFile {
     pub kind: ObjectKind,
     /// Size recorded in the referencing metadata, when there is one.
     pub declared_size: Option<u64>,
+    /// A position delete file (rewritten when the table's paths are, T31).
+    pub position_delete: bool,
 }
 
 /// Why the reachable set could not be enumerated.
@@ -123,12 +125,26 @@ pub async fn enumerate(
     metadata_location: &str,
     metadata: &TableMetadata,
 ) -> Result<Vec<ReachableFile>, InventoryError> {
+    enumerate_with_tombstones(store, metadata_location, metadata)
+        .await
+        .map(|(files, _)| files)
+}
+
+/// Like [`enumerate`], also returning the paths of DELETED manifest entries
+/// (tombstones). They are not copied, but a path rewrite maps them too, so with
+/// `--map-prefix` they must be under some SRC as well (T31).
+pub async fn enumerate_with_tombstones(
+    store: &dyn SourceStore,
+    metadata_location: &str,
+    metadata: &TableMetadata,
+) -> Result<(Vec<ReachableFile>, BTreeSet<String>), InventoryError> {
     let mut files: BTreeMap<String, ReachableFile> = BTreeMap::new();
-    let mut add = |path: &str, kind: ObjectKind, declared_size: Option<u64>| {
+    let mut add = |path: &str, kind: ObjectKind, declared_size: Option<u64>, position_delete| {
         files.entry(path.to_owned()).or_insert(ReachableFile {
             path: path.to_owned(),
             kind,
             declared_size,
+            position_delete,
         });
     };
 
@@ -156,7 +172,7 @@ pub async fn enumerate(
 
     let mut manifests: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for (path, list) in &lists {
-        add(path, ObjectKind::ManifestList, None);
+        add(path, ObjectKind::ManifestList, None, false);
         for manifest in list.entries() {
             manifests.insert(
                 manifest.manifest_path.clone(),
@@ -165,15 +181,21 @@ pub async fn enumerate(
         }
     }
     for (path, length) in &manifests {
-        add(path, ObjectKind::Manifest, *length);
+        add(path, ObjectKind::Manifest, *length, false);
     }
 
-    let entries: Vec<Vec<ReachableFile>> = stream::iter(manifests.keys().cloned())
+    let entries: Vec<(Vec<ReachableFile>, Vec<String>)> = stream::iter(manifests.keys().cloned())
         .map(|path| async move {
             let bytes = read(store, &path, "manifest").await?;
             let manifest = Manifest::parse_avro(&bytes)
                 .map_err(|error| InventoryError::Unreadable(format!("manifest {path}: {error}")))?;
-            Ok::<_, InventoryError>(
+            let tombstones = manifest
+                .entries()
+                .iter()
+                .filter(|entry| entry.status() == ManifestStatus::Deleted)
+                .map(|entry| entry.file_path().to_owned())
+                .collect();
+            Ok::<_, InventoryError>((
                 manifest
                     .entries()
                     .iter()
@@ -191,15 +213,29 @@ pub async fn enumerate(
                             ObjectKind::DeleteFile
                         },
                         declared_size: Some(entry.file_size_in_bytes()),
+                        position_delete: entry.content_type()
+                            == iceberg::spec::DataContentType::PositionDeletes,
                     })
                     .collect(),
-            )
+                tombstones,
+            ))
         })
         .buffer_unordered(READ_CONCURRENCY)
         .try_collect()
         .await?;
-    for file in entries.into_iter().flatten() {
-        add(&file.path, file.kind, file.declared_size);
+    let mut tombstones = BTreeSet::new();
+    let mut live = Vec::new();
+    for (files, deleted) in entries {
+        live.extend(files);
+        tombstones.extend(deleted);
+    }
+    for file in live {
+        add(
+            &file.path,
+            file.kind,
+            file.declared_size,
+            file.position_delete,
+        );
     }
 
     for statistics in metadata.statistics_iter() {
@@ -207,6 +243,7 @@ pub async fn enumerate(
             &statistics.statistics_path,
             ObjectKind::Statistics,
             u64::try_from(statistics.file_size_in_bytes).ok(),
+            false,
         );
     }
     for statistics in metadata.partition_statistics_iter() {
@@ -214,11 +251,17 @@ pub async fn enumerate(
             &statistics.statistics_path,
             ObjectKind::PartitionStatistics,
             u64::try_from(statistics.file_size_in_bytes).ok(),
+            false,
         );
     }
     for entry in metadata.metadata_log() {
         if entry.metadata_file != metadata_location {
-            add(&entry.metadata_file, ObjectKind::PreviousMetadata, None);
+            add(
+                &entry.metadata_file,
+                ObjectKind::PreviousMetadata,
+                None,
+                false,
+            );
         }
     }
     files.insert(
@@ -227,12 +270,13 @@ pub async fn enumerate(
             path: metadata_location.to_owned(),
             kind: ObjectKind::CurrentMetadata,
             declared_size: None,
+            position_delete: false,
         },
     );
 
     let mut files: Vec<ReachableFile> = files.into_values().collect();
     files.sort_by(|a, b| (a.kind.phase(), &a.path).cmp(&(b.kind.phase(), &b.path)));
-    Ok(files)
+    Ok((files, tombstones))
 }
 
 #[cfg(test)]
