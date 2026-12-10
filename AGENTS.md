@@ -12,6 +12,7 @@ rustdatalake 是一个零 JVM 的湖仓一键脚手架：RustFS（对象存储�
 2. **先看依赖。** 任务卡的"前置任务"没有完成（仓库里没有它的产出）就不要开工，直接报告。
 3. **一个任务一个分支一个 PR。** 分支名 `task/Txx-<短名>`；提交信息用英文祈使句，例如 `T04: add idempotent warehouse bootstrap`。
 4. **验收命令必须真的跑过。** 任务卡"验收"里的每条命令都要执行，把输出摘要贴进报告。跑不了的（例如没有 Docker）要明说"未验证"，不能写"应该能过"。
+   - **报告里引用的每个运行结果都要留下原始输出**（结果目录、manifest、日志、HdrHistogram 等），并在报告里写明所在机器和路径，保留到 PR 合并之后；审查时会据此核对数字。`rdl-dev2`、`rdl-dev3` 上的结果在 PR 合并前归档到 `rdl-dev` 的 `/mnt/nas/rustdatalake/Txx/`。没有原始输出的数字视为未验证。
 5. **遇到停止条件就停。** 任务卡里的"停止规则"优先于"把任务做完"。不要用以下方式绕过问题：
    - 把 RustFS 换成 MinIO、把 Lakekeeper 换成别的 catalog、把 DataFusion 换成 DuckDB/Spark（基准对照栈 `bench/stacks/` 里按设计使用的 MinIO、HMS、Spark 除外）；
    - 给失败的步骤加重试来掩盖失败；
