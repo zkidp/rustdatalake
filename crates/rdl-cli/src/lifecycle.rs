@@ -7,7 +7,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rdl_common::{Config, VersionsLock, ensure_env};
+use iceberg::{Catalog, NamespaceIdent};
+use rdl_catalog::LocalStorageMode;
+use rdl_common::{CatalogKind, Config, VersionsLock, ensure_env, redact_secrets};
 use rdl_init::{CompactionCheck, DEFAULT_MAX_SNAPSHOT_AGE, SmokeCheckOptions, SmokeCheckReport};
 use serde::Deserialize;
 
@@ -114,6 +116,13 @@ fn execute(command: &mut Process, operation: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_local_stack(root: &Path) -> Result<()> {
+    if rdl_common::detect_catalog_kind(root)? == CatalogKind::Rest {
+        bail!("该命令只用于本地栈（当前 RDL_CATALOG_KIND=rest）");
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
     match command {
         Command::Up {
@@ -122,6 +131,7 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             seed,
             timeout,
         } => {
+            require_local_stack(root)?;
             let (files, profiles) = up_files(root, stream.clone(), compaction)?;
             check_docker()?;
             let started = Instant::now();
@@ -261,10 +271,16 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             target_file_size,
             min_files,
         } => {
+            require_local_stack(root)?;
             check_docker()?;
             compaction::run_compact(root, &table, &target_file_size, min_files)?;
         }
         Command::Status => {
+            if rdl_common::detect_catalog_kind(root)? == CatalogKind::Rest {
+                let config =
+                    Config::from_project(root).context("read REST catalog configuration")?;
+                return rest_catalog_status(&config).await;
+            }
             check_docker()?;
             let output = compose(root, &all_files(root), true)
                 .args(["ps", "--all", "--format", "json"])
@@ -287,6 +303,7 @@ pub(crate) async fn run(root: &Path, command: Command) -> Result<()> {
             catalog_status(&config).await?;
         }
         Command::Down { volumes, yes } => {
+            require_local_stack(root)?;
             if volumes && !yes {
                 print!("Delete all lakehouse data volumes? Enter y to confirm: ");
                 io::stdout().flush()?;
@@ -470,6 +487,76 @@ async fn catalog_status(config: &Config) -> Result<()> {
         }
     }
     println!("{}.{} tables: {count}", config.warehouse, config.namespace);
+    Ok(())
+}
+
+async fn rest_catalog_status(config: &Config) -> Result<()> {
+    let rest = config
+        .rest_catalog()
+        .context("missing REST catalog configuration")?;
+    let secrets = config.secret_values();
+    let scrub =
+        |err: iceberg::Error| anyhow::anyhow!("{}", redact_secrets(&err.to_string(), &secrets));
+
+    let catalog = rdl_catalog::connect_catalog(config, LocalStorageMode::VendedWithLocalRewrite)
+        .await
+        .map_err(&scrub)
+        .context("connect to the Iceberg REST catalog")?;
+    // `RestCatalog` initializes lazily; listing namespaces verifies connectivity,
+    // authentication, and warehouse availability via `/v1/config` + `/v1/namespaces`.
+    let _namespaces = catalog
+        .list_namespaces(None)
+        .await
+        .map_err(&scrub)
+        .context("verify REST catalog warehouse")?;
+
+    println!("CATALOG\trest");
+    println!("ENDPOINT\tURL");
+    println!("REST catalog\t{}", rest.uri);
+    println!("Auth\t{}", rest.auth.kind_label());
+    println!("Access delegation\t{}", rest.access_delegation);
+    println!("Warehouse {}: exists", config.warehouse);
+
+    let ns_parts: Vec<String> = config
+        .namespace
+        .split('.')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ns_parts.is_empty() {
+        println!(
+            "Namespace {}: invalid; table count unavailable",
+            config.namespace
+        );
+        return Ok(());
+    }
+    let ns_ident = NamespaceIdent::from_vec(ns_parts)
+        .map_err(&scrub)
+        .context("invalid namespace")?;
+    if !catalog
+        .namespace_exists(&ns_ident)
+        .await
+        .map_err(&scrub)
+        .context("check namespace existence")?
+    {
+        println!(
+            "Namespace {}: absent; table count unavailable",
+            config.namespace
+        );
+        return Ok(());
+    }
+    let tables = catalog
+        .list_tables(&ns_ident)
+        .await
+        .map_err(&scrub)
+        .context("list tables in namespace")?;
+    println!(
+        "{}.{} tables: {}",
+        config.warehouse,
+        config.namespace,
+        tables.len()
+    );
     Ok(())
 }
 

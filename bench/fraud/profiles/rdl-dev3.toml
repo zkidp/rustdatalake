@@ -1,10 +1,10 @@
-# Fraud benchmark profile for rdl-dev3 (8 vCPU = 4 physical cores × 2 threads, 32 GB RAM).
-# `lscpu -e` pairs vCPU i and i+4 on the same physical core:
-#   stack under test: 0,1,4,5 (2 physical cores)
-#   load side:        2,3,6,7 (2 physical cores)
-# Matches the vcpu8 layout reserved in rdl-dev2.toml; shared by T34–T37.
+# Fraud benchmark profile for rdl-dev3 (GCP 8 vCPU = 4 physical cores × 2 threads,
+# AMD EPYC 7B13, 32 GB RAM). Formal results host (T37) and 8-vCPU integration test host.
+# `lscpu -e` pairs vCPU i with i+4 on the same physical core:
+#   - cores 0,1 -> vCPUs 0,1,4,5 (stack under test: engine, broker, Redis, lakehouse sidecars)
+#   - cores 2,3 -> vCPUs 2,3,6,7 (load side: generator + decision service)
 name = "rdl-dev3"
-description = "rdl-dev3, 8 vCPU / 32 GB RAM test machine for formal fraud benchmark runs (T37)"
+description = "rdl-dev3, 8 vCPU (4 cores x 2 threads, AMD EPYC 7B13), 32 GB RAM"
 default_layout = "vcpu8"
 
 [layouts.vcpu8]
@@ -14,46 +14,30 @@ load = "2,3,6,7"
 # Exported to compose as RDL_FRAUD_MEM_<KEY>. Engine groups (T34–T36) split `engine` among
 # their own containers and document the split in their group.toml / compose.yaml.
 [memory]
-broker = "2g"
-redpanda_seastar = "1536M"
-kafka_heap = "-Xms1536m -Xmx1536m"
-redis = "2g"
-engine = "8g"
-# Stack J (T35): splits the 8g engine budget across Spark + HMS + MinIO + Postgres
-# (6g + 1g + 512m + 512m = 8g).
-j_spark = "6g"
+broker = "1536m"
+redpanda_seastar = "1G"
+kafka_heap = "-Xms1g -Xmx1g"
+redis = "1g"
+engine = "4g"
+# Stack J (T35): Spark engine gets the full 4g engine budget (matching R and F engine budgets);
+# lakehouse sidecars (MinIO, Postgres, HMS) match Flink's bounded sidecar limits and are counted
+# in J stack resources.
+j_spark = "4g"
 j_hms = "1g"
 j_minio = "512m"
-j_postgres = "512m"
+j_postgres = "256m"
 j_hms_heap = "768m"
 # Spark driver/executor JVM heap limits (local[*] runs driver + executor in one JVM).
 j_spark_default_driver_memory = "1g"
-j_spark_tuned_driver_memory = "3g"
-j_spark_rocksdb_max_mb = "1024"
-
-[j_default]
-deploy_mode = "local[*]"
-driver_memory = "1g"
-executor_memory = "1g"
-state_store = "HDFSBackedStateStoreProvider"
-shuffle_partitions = 200
-trigger = "default"
-max_offsets_per_trigger = "unbounded"
-lake_trigger_secs = 60
-
-[j_tuned]
-deploy_mode = "local[*]"
-driver_memory = "3g"
-executor_memory = "3g"
-state_store = "RocksDBStateStoreProvider"
-rocksdb_changelog_checkpointing = true
-rocksdb_max_memory_mb = 1024
-# 1x stack vCPU (4 vCPU on rdl-dev3 -> 4 partitions) for single-wave micro-batches.
-shuffle_partitions = 4
-trigger_ms = 0
-max_offsets_per_trigger = 10000
-min_batches_to_retain = 5
-lake_trigger_secs = 60
+j_spark_tuned_driver_memory = "2560m"
+j_spark_rocksdb_max_mb = "768"
+# Flink (T36): JobManager (1g) + TaskManager (3g) = 4g, matching the R stack engine budget.
+# Lakehouse sidecars (MinIO, Postgres, HMS) are also bounded and counted in F stack resources.
+flink_jm = "1g"
+flink_tm = "3g"
+flink_minio = "512m"
+flink_postgres = "256m"
+flink_hms = "1g"
 
 [run]
 rates = [500, 1000, 2000, 5000, 10000]
@@ -81,7 +65,7 @@ card_testing_min_small = 3
 geo_jump_window_ms = 1800000
 score_review_threshold = 0.8
 
-# W2 alert thresholds (CONTRACT.md §6). Engines receive them as RDL_FRAUD_* environment
+# W2 alert thresholds (CONTRACT.md §6.3). Engines receive them as RDL_FRAUD_* environment
 # variables; tests and formal runs use the same values.
 [w2]
 fan_in_min_senders = 10
@@ -104,3 +88,60 @@ account_id_base = 1000000
 history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
+
+# Spark baseline resource and tuning parameters (T35; applied via group.toml [env] / compose.yaml).
+[spark.default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 60
+
+[spark.tuned]
+deploy_mode = "local[*]"
+driver_memory = "2560m"
+executor_memory = "2560m"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 768
+# 1x stack vCPU (4 vCPU on rdl-dev3 vcpu8 -> 4 partitions) for single-wave micro-batches.
+shuffle_partitions = 4
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 60
+
+# Flink baseline resource and tuning parameters (T36; applied via group.toml [env] / compose.yaml).
+[flink.default]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+state_backend = "hashmap"
+incremental_checkpoints = false
+checkpoint_interval_ms = 60000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 100
+parallelism = 1
+task_slots = 1
+state_ttl_hours = 0
+redis_batch_size = 200
+redis_flush_interval_ms = 100
+
+[flink.tuned]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+managed_memory_fraction = 0.4
+state_backend = "rocksdb"
+incremental_checkpoints = true
+checkpoint_interval_ms = 15000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 5
+parallelism = "auto" # matches stack cpuset count (4 on rdl-dev3 vcpu8)
+task_slots = 4
+state_ttl_hours = 48
+redis_batch_size = 50
+redis_flush_interval_ms = 10

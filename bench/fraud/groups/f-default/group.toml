@@ -1,0 +1,32 @@
+# T36 Flink baseline: default configuration (Redpanda + Redis + HMS/MinIO Iceberg).
+# Keeps Flink defaults: HashMap state backend, non-incremental checkpoints (60 s interval so
+# IcebergSink commits snapshots), default execution.buffer-timeout (100 ms), parallelism 1.
+name = "f-default"
+description = "Apache Flink 2.3.1 default (HashMap state, 60s checkpoint, 100ms buffer timeout, p=1, Redpanda)"
+workloads = ["w1", "w2"]
+broker = "redpanda"
+feature_store = "redis"
+compose = "compose.yaml"
+ready_timeout_secs = 300
+
+setup = [
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "flink", "run", "-d", "/opt/flink/usrlib/fraud-flink.jar"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-T", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "--wait-running", "http://127.0.0.1:8081", "120"],
+  ["docker", "compose", "-p", "rdl-fraud", "exec", "-u", "0", "-d", "jobmanager", "java", "-cp", "/opt/flink/usrlib/fraud-flink.jar", "com.rustdatalake.fraud.FlinkMetricsSampler", "http://127.0.0.1:8081", "/metrics", "f-default", "5000"],
+]
+
+[[ready]]
+kind = "http"
+url = "http://127.0.0.1:18081/overview"
+
+[env]
+RDL_FLINK_GROUP = "f-default"
+RDL_FLINK_STATE_BACKEND = "hashmap"
+RDL_FLINK_INCREMENTAL_CKPT = "false"
+RDL_FLINK_CHECKPOINT_INTERVAL_MS = "60000"
+RDL_FLINK_BUFFER_TIMEOUT_MS = "-1"
+RDL_FLINK_PARALLELISM = "1"
+RDL_FLINK_TASK_SLOTS = "1"
+RDL_FLINK_STATE_TTL_HOURS = "0"
+RDL_FLINK_REDIS_BATCH_SIZE = "200"
+RDL_FLINK_REDIS_FLUSH_MS = "100"

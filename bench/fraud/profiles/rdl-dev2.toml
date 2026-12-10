@@ -34,32 +34,13 @@ j_hms_heap = "512m"
 j_spark_default_driver_memory = "1g"
 j_spark_tuned_driver_memory = "1536m"
 j_spark_rocksdb_max_mb = "512"
-
-# Stack J (T35) Spark Structured Streaming configuration summary (referenced by groups/j-*).
-[j_default]
-deploy_mode = "local[*]"
-driver_memory = "1g"
-executor_memory = "1g"
-state_store = "HDFSBackedStateStoreProvider"
-shuffle_partitions = 200
-trigger = "default"
-max_offsets_per_trigger = "unbounded"
-lake_trigger_secs = 60
-
-[j_tuned]
-deploy_mode = "local[*]"
-driver_memory = "1536m"
-executor_memory = "1536m"
-state_store = "RocksDBStateStoreProvider"
-rocksdb_changelog_checkpointing = true
-rocksdb_max_memory_mb = 512
-# 1x stack vCPU (2 vCPU on rdl-dev2 -> 2 partitions; 4 vCPU on rdl-dev3 -> 4 partitions)
-# so each micro-batch finishes in a single task wave with minimal RocksDB instances.
-shuffle_partitions = 2
-trigger_ms = 0
-max_offsets_per_trigger = 10000
-min_batches_to_retain = 5
-lake_trigger_secs = 60
+# Flink (T36): JobManager (1g) + TaskManager (3g) = 4g, matching the R stack engine budget.
+# Lakehouse sidecars (MinIO, Postgres, HMS) are also bounded and counted in F stack resources.
+flink_jm = "1g"
+flink_tm = "3g"
+flink_minio = "512m"
+flink_postgres = "256m"
+flink_hms = "1g"
 
 [run]
 rates = [500, 1000, 2000, 5000, 10000]
@@ -110,3 +91,60 @@ account_id_base = 1000000
 history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
+
+# Spark baseline resource and tuning parameters (T35; applied via group.toml [env] / compose.yaml).
+[spark.default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 60
+
+[spark.tuned]
+deploy_mode = "local[*]"
+driver_memory = "1536m"
+executor_memory = "1536m"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 512
+# 1x stack vCPU (2 vCPU on rdl-dev2 vcpu4 -> 2 partitions) for single-wave micro-batches.
+shuffle_partitions = 2
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 60
+
+# Flink baseline resource and tuning parameters (T36; applied via group.toml [env] / compose.yaml).
+[flink.default]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+state_backend = "hashmap"
+incremental_checkpoints = false
+checkpoint_interval_ms = 60000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 100
+parallelism = 1
+task_slots = 1
+state_ttl_hours = 0
+redis_batch_size = 200
+redis_flush_interval_ms = 100
+
+[flink.tuned]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+managed_memory_fraction = 0.4
+state_backend = "rocksdb"
+incremental_checkpoints = true
+checkpoint_interval_ms = 15000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 5
+parallelism = "auto" # matches stack cpuset count (2 on vcpu4, 4 on vcpu8)
+task_slots = 4
+state_ttl_hours = 48
+redis_batch_size = 50
+redis_flush_interval_ms = 10

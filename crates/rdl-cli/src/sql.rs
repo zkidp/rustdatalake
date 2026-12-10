@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
-use rdl_common::Config;
+use rdl_common::{CatalogKind, Config, redact_secrets};
 use rdl_sql::{
     OutputFormat, SessionContext,
     arrow::{
@@ -58,14 +58,21 @@ impl From<Format> for OutputFormat {
 #[tokio::main(flavor = "multi_thread")]
 pub(crate) async fn run(root: &Path, args: SqlArgs) -> Result<()> {
     let config = Config::from_project(root).context("read lakehouse configuration")?;
+    let secrets = config.secret_values();
+    let connect_context = match config.catalog_kind() {
+        CatalogKind::Local => "connect to the Lakekeeper warehouse",
+        CatalogKind::Rest => "connect to the Iceberg REST catalog",
+    };
     let ctx = rdl_sql::connect(&config)
         .await
-        .context("connect to the Lakekeeper warehouse")?;
-    if let Some(query) = args.query {
+        .map_err(|error| anyhow::anyhow!("{}", redact_secrets(&error.to_string(), &secrets)))
+        .context(connect_context)?;
+    let result = if let Some(query) = args.query {
         query_and_print(&ctx, &query, args.format, args.timing).await
     } else {
         repl(&ctx, args.format, args.timing).await
-    }
+    };
+    result.map_err(|error| anyhow::anyhow!("{}", redact_secrets(&format!("{error:#}"), &secrets)))
 }
 
 async fn query_and_print(

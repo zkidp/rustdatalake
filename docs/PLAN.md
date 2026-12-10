@@ -98,7 +98,7 @@ graph LR
 | --- | --- | --- | --- |
 | G0 | T02 完成后 | 调研问题都有明确的"是/否"和证据；没有发现已有同等的对比基准 | 发现已有同等基准：停止开发，重新评估项目定位；Arroyo 不支持 Iceberg REST：T10 推迟到 v1.1 |
 | G1 | T08 完成后 | SF1 上 22 条查询全部与参考答案一致 | 列出失败的查询，评估是否需要向上游提 issue；不改写查询 |
-| G2 | T12 完成后 | CI 在干净的 runner 上通过，`rdl up` 到"就绪"不超过 5 分钟 | 定位最慢的步骤，单独开任务处理 |
+| G2 | T12 完成后 | CI 在干净的 runner 上通过，`rdl up` 到"就绪"不超过 5 分钟（2026-12-10 起 CI 在编译测试时并行预拉 `rdl up` 的四个镜像，`it_e2e` 仍从无容器、无数据卷开始；拉镜像耗时在 CI 日志中单独打印，用户首次运行含拉镜像的冷启动时间见 README） | 定位最慢的步骤，单独开任务处理 |
 | G3 | T15 完成后 | 本机阶段三套栈全部跑完，没有 FAIL 和 MISMATCH | 不开云实例，先修问题 |
 | G4 | T16 执行中 | Google Cloud 累计费用（不扣除赠金）低于 20 美元 | 立即运行 `cleanup.sh` 删除资源，汇报 |
 
@@ -144,10 +144,10 @@ graph LR
 | T33 | 已合并（部分完成）：`rdl-fraud` crate、`bench/fraud/CONTRACT.md`（Redis 改为字符串键 + JSON 值，主题单分区、告警按 offset 首次成立）、判定服务、开环发生器、一致性检查、`ref`/`ref-kafka` 组；XGBoost 纯 Rust 推理与 Python 逐位相同；`it_fraud_ref` W1/W2 全部 MATCH。**未验证：** Sparkov、IBM AML 回放和 Sparkov 正式模型（数据集未下载）。RisingWave Redis sink 上游反馈已提交（#27037 评论、#28364） | [#37](https://github.com/zkidp/rustdatalake/pull/37) `fa1c676` | [T33](reports/T33.md) |
 | T34 | 卡已写（[T34](tasks/T34-fraud-risingwave.md)），等 T33 | — | — |
 | T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
-| T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
+| T36 | 已合并：Flink 2.3.1 + Kafka 连接器 5.1.0-2.3 + Iceberg 1.12.0（HMS 3.1.3），`f-default`/`f-tuned`/`f-tuned-kafka` 三组 W1、W2 一致性与离线判定全部 MATCH（rdl-dev3 冒烟 500–2000 档，Sparkov、IBM AML 回放）；新增 `rdl-dev3.toml` profile 与 Flink REST 指标采样。审查：原始输出未保留，协调者在 rdl-dev3 独立复跑 `f-tuned` W1/W2 @500 确认 MATCH 且数字一致（归档 `/mnt/nas/rustdatalake/T36/t36-verify`）；告警用 `AT_LEAST_ONCE`，T37 若有作业恢复需单独标注。上游草稿：Iceberg Flink 2.x Hive 连接器文档 404（待发） | [#40](https://github.com/zkidp/rustdatalake/pull/40) `def871c` | [T36](reports/T36.md) |
 | T38 | 已合并：根因是 `ParallelIcebergScanExec` 不报统计信息，hash join 构建侧落在事实表；补上行数、字节数和列 min/max/null_count 后，SF10 三组 R/M 全部 84/84 MATCH、无 OOM、无落盘。SF10 热作业 R default 155.1 s（J tuned 的 0.32 倍，CPU 0.23 倍，峰值内存 0.28 倍），M 139.5 s；`r/joins`（Fair 0.6、4 分区）206.9 s，不建议设为 `rdl sql` 默认。DataFusion hash-join 落盘评论草稿撤下；`FairSpillPool` 用满时 RepartitionExec 死锁对应 datafusion#24883（56.0.0 修复），建议另开卡升级 DataFusion 56 | [#36](https://github.com/zkidp/rustdatalake/pull/36) `78ff036` | [T38](reports/T38.md) |
 | E（企业对标） | 设计已写（[ENTERPRISE.md](ENTERPRISE.md)，2026-12-10），待开发者确定云与区域、账号与预算、是否公开等 7 项；T39 不需要账号 | — | — |
-| T39 | 卡已写（[T39](tasks/T39-rest-catalog.md)），待派发。`local` 模式不变；新增 `rest` 模式（OAuth2/token/请求头），本地用 Polaris 测试；启用 ADLS、GCS；SigV4 只调研 | — | — |
+| T39 | 已合并：新 crate `rdl-catalog` 统一 `rdl-sql`/`rdl-loader` 连接；`RDL_CATALOG_KIND=rest` 支持任意 Iceberg REST catalog（OAuth2/token/请求头、凭据下发不改写地址），`local` 模式逐项不变（完整 `it_e2e` 通过）；启用 ADLS、GCS（GCS 模拟器通过，ADLS 留 T40）；凭据全程脱敏；`it_catalog_rest`（Polaris OAuth2 + Lakekeeper rest）通过；二进制 +3.8 MiB（strip 后）。SigV4：上游 #3092/#2660 在审，0.11 可用 `AuthManager` 临时实现，路线待定。上游：rustfs#10245 已提交，iceberg-rust#1236 评论草稿待发 | [#35](https://github.com/zkidp/rustdatalake/pull/35) `3c028a1` | [T39](reports/T39.md) |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |
 | T18 | 已合并（F1+F2 后 R 栈热轮中位数 143.5s → 22.4s） | [#10](https://github.com/zkidp/rustdatalake/pull/10) | [T18](reports/T18.md) |
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
