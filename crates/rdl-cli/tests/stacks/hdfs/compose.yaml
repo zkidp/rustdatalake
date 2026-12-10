@@ -25,7 +25,7 @@ services:
           fi
           sleep 1
         done
-        /opt/hadoop/bin/hdfs haadmin -transitionToActive nn2
+        /opt/hadoop/bin/hdfs haadmin -transitionToActive --forceactive nn2
         wait "$$NN_PID"
     environment:
       HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
