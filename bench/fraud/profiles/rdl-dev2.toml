@@ -23,6 +23,17 @@ redpanda_seastar = "1G"
 kafka_heap = "-Xms1g -Xmx1g"
 redis = "1g"
 engine = "4g"
+# Stack J (T35): splits the 4g engine budget across Spark + HMS + MinIO + Postgres
+# (2688m + 768m + 384m + 256m = 4096m = 4g).
+j_spark = "2688m"
+j_hms = "768m"
+j_minio = "384m"
+j_postgres = "256m"
+j_hms_heap = "512m"
+# Spark driver/executor JVM heap limits (local[*] runs driver + executor in one JVM).
+j_spark_default_driver_memory = "1g"
+j_spark_tuned_driver_memory = "1536m"
+j_spark_rocksdb_max_mb = "512"
 # Flink (T36): JobManager (1g) + TaskManager (3g) = 4g, matching the R stack engine budget.
 # Lakehouse sidecars (MinIO, Postgres, HMS) are also bounded and counted in F stack resources.
 flink_jm = "1g"
@@ -106,6 +117,31 @@ account_id_base = 1000000
 history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
+
+# Spark baseline resource and tuning parameters (T35; applied via group.toml [env] / compose.yaml).
+[spark.default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 60
+
+[spark.tuned]
+deploy_mode = "local[*]"
+driver_memory = "1536m"
+executor_memory = "1536m"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 512
+# 1x stack vCPU (2 vCPU on rdl-dev2 vcpu4 -> 2 partitions) for single-wave micro-batches.
+shuffle_partitions = 2
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 60
 
 # Flink baseline resource and tuning parameters (T36; applied via group.toml [env] / compose.yaml).
 [flink.default]
