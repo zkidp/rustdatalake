@@ -145,6 +145,12 @@ pub struct TierSummary {
     pub flink_ckpt_failed: Option<u64>,
     #[serde(default)]
     pub lakehouse: Option<LakehouseCheck>,
+    #[serde(default)]
+    pub settle_reason: Option<check::SettleReason>,
+    #[serde(default)]
+    pub settle_last_change_secs: Option<f64>,
+    #[serde(default)]
+    pub oom_killed_containers: Vec<String>,
 }
 
 impl TierSummary {
@@ -939,15 +945,8 @@ async fn run_tier(
             }
         }
 
-        // Settle, then check.
+        // Settle against reference state (T37 2026-12-11), then check.
         let store = AnyStore::connect(&store_url, 2).await?;
-        let (settle_secs, _) = check::wait_settled(
-            &store,
-            &broker,
-            c.profile.run.settle_stable_polls,
-            Duration::from_secs(c.profile.run.settle_timeout_secs),
-        )
-        .await?;
         let check_opts = CheckOptions {
             group: group.name.clone(),
             source: o.source.as_str().into(),
@@ -963,7 +962,28 @@ async fn run_tier(
             offline_decisions: c.profile.run.offline_decisions,
         };
         write_json(&c.tier_dir.join("check_options.json"), &check_opts)?;
-        let outcome: CheckOutcome = check::run(&check_opts).await?;
+        let (reference, txns) =
+            check::reference_from_topics(&broker, o.workload, c.profile.w2).await?;
+        let (settle_out, final_export, final_alerts) = check::wait_settled_against_ref(
+            &check_opts,
+            &reference,
+            &store,
+            &broker,
+            Duration::from_secs(check::DEFAULT_STALL_SECS),
+            Duration::from_secs(c.profile.run.settle_timeout_secs),
+        )
+        .await?;
+        write_json(&c.tier_dir.join("settle_trace.json"), &settle_out)?;
+        let settle_secs = settle_out.settle_secs;
+        let outcome: CheckOutcome = check::run_with_snapshot(
+            &check_opts,
+            &reference,
+            &txns,
+            &final_export,
+            &final_alerts,
+            &store,
+        )
+        .await?;
         write_json(&c.tier_dir.join("check.json"), &outcome)?;
 
         stop.store(true, Ordering::SeqCst);
@@ -972,6 +992,9 @@ async fn run_tier(
         if let Ok(mut s) = samples.lock() {
             s.extend(container_samples);
         }
+
+        // Record container exit / OOM status before teardown for diagnostics.
+        let oom_killed_containers = inspect_containers_end(c.tier_dir).await;
 
         // Capture Flink checkpoint restoration counts while metrics are flushed.
         let flink_metrics_dir = c
@@ -993,7 +1016,26 @@ async fn run_tier(
             None
         };
 
-        let sust = evaluate_sustainability(o.workload, c.rate, &load, settle_secs);
+        let (check_status, sust) = match settle_out.reason {
+            check::SettleReason::Backlog => {
+                let mut s = evaluate_sustainability(o.workload, c.rate, &load, settle_secs);
+                s.sustainable = false;
+                s.reasons.push(format!(
+                    "backlog: store still changing at settle timeout ({settle_secs:.1}s)"
+                ));
+                ("BACKLOG".to_owned(), s)
+            }
+            check::SettleReason::Stalled => {
+                // Use last_change_secs so the 60 s stall wait does not mask a genuine sustainable MISMATCH.
+                let s =
+                    evaluate_sustainability(o.workload, c.rate, &load, settle_out.last_change_secs);
+                (outcome.status().to_owned(), s)
+            }
+            check::SettleReason::Matched => {
+                let s = evaluate_sustainability(o.workload, c.rate, &load, settle_secs);
+                (outcome.status().to_owned(), s)
+            }
+        };
 
         // Tables.
         let out = &o.output_dir;
@@ -1019,14 +1061,14 @@ async fn run_tier(
             ref_late: outcome.ref_late,
             engine_late: outcome.engine_late,
             settle_secs,
-            check: outcome.status().into(),
+            check: check_status.clone(),
             offline_decisions: outcome.offline_status(),
         };
         append_csv(&out.join("fraud_throughput.csv"), &[tp])?;
         Ok((
             TierSummary {
                 rate: c.rate,
-                check: outcome.status().into(),
+                check: check_status,
                 offline_decisions: outcome.offline_status(),
                 ref_late: outcome.ref_late,
                 engine_late: outcome.engine_late,
@@ -1039,6 +1081,9 @@ async fn run_tier(
                 flink_ckpt_completed,
                 flink_ckpt_failed,
                 lakehouse,
+                settle_reason: Some(settle_out.reason),
+                settle_last_change_secs: Some(settle_out.last_change_secs),
+                oom_killed_containers,
             },
             load,
         ))
@@ -1106,6 +1151,108 @@ fn parse_iceberg_row_counter(stdout: &str) -> BTreeMap<String, (Option<u64>, Opt
         out.insert(table, (recs, files, rhs.to_owned()));
     }
     out
+}
+
+async fn resolve_lakekeeper_prefix(http: &reqwest::Client) -> String {
+    if let Ok(resp) = http
+        .get("http://127.0.0.1:8181/management/v1/warehouse")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<serde_json::Value>().await
+        && let Some(arr) = v.get("warehouses").and_then(|w| w.as_array())
+        && let Some(id) = arr
+            .iter()
+            .find(|w| w.get("name").and_then(|n| n.as_str()) == Some("lake"))
+            .or_else(|| arr.first())
+            .and_then(|w| w.get("warehouse-id").and_then(|id| id.as_str()))
+    {
+        return id.to_owned();
+    }
+    if let Ok(resp) = http
+        .get("http://127.0.0.1:8181/catalog/v1/config?warehouse=lake")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<serde_json::Value>().await
+        && let Some(p) = v
+            .pointer("/overrides/prefix")
+            .or_else(|| v.pointer("/defaults/prefix"))
+            .and_then(|p| p.as_str())
+    {
+        return p.to_owned();
+    }
+    "lake".into()
+}
+
+async fn inspect_containers_end(tier_dir: &Path) -> Vec<String> {
+    let mut ps = Command::new("docker");
+    ps.args([
+        "ps",
+        "-a",
+        "-q",
+        "--filter",
+        &format!("label=com.docker.compose.project={COMPOSE_PROJECT}"),
+    ]);
+    let Ok(out) = run_checked(ps, "docker ps -a").await else {
+        return Vec::new();
+    };
+    let ids: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut insp = Command::new("docker");
+    insp.arg("inspect").args(&ids);
+    let Ok(json_out) = run_checked(insp, "docker inspect").await else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&json_out) else {
+        return Vec::new();
+    };
+    let mut summary = Vec::new();
+    let mut oom = Vec::new();
+    for item in items {
+        let name = item
+            .pointer("/Config/Labels/com.docker.compose.service")
+            .or_else(|| item.get("Name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .trim_start_matches('/')
+            .to_owned();
+        let status = item
+            .pointer("/State/Status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let exit_code = item
+            .pointer("/State/ExitCode")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let oom_killed = item
+            .pointer("/State/OOMKilled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let restart_count = item
+            .get("RestartCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if oom_killed || (status == "exited" && exit_code == 137) {
+            oom.push(name.clone());
+        }
+        summary.push(serde_json::json!({
+            "service": name,
+            "status": status,
+            "exit_code": exit_code,
+            "oom_killed": oom_killed,
+            "restart_count": restart_count,
+        }));
+    }
+    let _ = write_json(&tier_dir.join("containers_end.json"), &summary);
+    oom
 }
 
 async fn query_lakekeeper_table(
@@ -1242,23 +1389,7 @@ async fn verify_lakehouse(
         .build()
         .unwrap_or_default();
     let lk_prefix = if group.starts_with("r-") {
-        match http
-            .get("http://127.0.0.1:8181/catalog/v1/config?warehouse=lake")
-            .send()
-            .await
-        {
-            Ok(resp) => resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/overrides/prefix")
-                        .and_then(|p| p.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "lake".into()),
-            Err(_) => "lake".into(),
-        }
+        resolve_lakekeeper_prefix(&http).await
     } else {
         "lake".into()
     };
@@ -1779,11 +1910,13 @@ pub async fn run_suite(o: &SuiteOptions) -> Result<SuiteProgress> {
 
                 if tier.is_sustainable_mismatch() {
                     let msg = format!(
-                        "STOP RULE #1: sustainable tier {group}/{}/{} had MISMATCH with ref_late=0 (check={}, offline={})",
+                        "STOP RULE #1: sustainable tier {group}/{}/{} had MISMATCH with ref_late=0 (check={}, offline={}, settle_reason={:?}, oom_killed={:?})",
                         workload.as_str(),
                         rate,
                         tier.check,
-                        tier.offline_decisions
+                        tier.offline_decisions,
+                        tier.settle_reason,
+                        tier.oom_killed_containers,
                     );
                     progress.halted_reason = Some(msg.clone());
                     write_json(&progress_path, &progress)?;

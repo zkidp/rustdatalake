@@ -435,15 +435,19 @@ fn cmd_run(root: &Path, a: RunArgs) -> Result<()> {
     let summary = runtime()?.block_on(run::run(&opts))?;
     for t in &summary.tiers {
         println!(
-            "  rate {:>6}: check {} | offline decisions {} | ref late {} | engine late {} | sustainable {:?}",
+            "  rate {:>6}: check {} | offline decisions {} | ref late {} | engine late {} | settle {:?} | sustainable {:?}",
             t.rate,
             t.check,
             t.offline_decisions,
             t.ref_late,
             t.engine_late
                 .map_or_else(|| "n/a".into(), |v| v.to_string()),
+            t.settle_reason,
             t.sustainable,
         );
+        if !t.oom_killed_containers.is_empty() {
+            println!("    OOM-KILLED containers: {:?}", t.oom_killed_containers);
+        }
         if !t.unsustainable_reasons.is_empty() {
             println!("    unsustainable: {}", t.unsustainable_reasons.join("; "));
         }
