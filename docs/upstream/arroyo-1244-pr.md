@@ -1,4 +1,6 @@
-# Arroyo PR 草稿：修复 Iceberg Sink 的 `s3.path-style-access` 读取与静态凭据 STS Token 冲突（对应 #1244）
+> **已提交：** 2026-12-11 以 [ArroyoSystems/arroyo#1247](https://github.com/ArroyoSystems/arroyo/pull/1247) 提交（开发者批准；从 `zkidp/arroyo:fix/iceberg-path-style-and-sts-token` 推送）。实际使用的 PR 正文由协调者压缩改写，比下文草稿短，内容一致。
+
+# Arroyo PR（已提交）：修复 Iceberg Sink 的 `s3.path-style-access` 读取与静态凭据 STS Token 冲突（对应 #1244）
 
 > **开发者审阅信息（请勿粘贴进上游 PR 正文）**
 > - **上游仓库：** `ArroyoSystems/arroyo`
