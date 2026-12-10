@@ -36,6 +36,11 @@ fraud_kafka = "apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088
 fraud_redis = "redis:8.8.6@sha256:4fb35a1fc33647cd0079c451d700f9207dde8c0fcad590ec40c924ecf22aaf2c" # Redis 8.8.6 (在线特征存储)
 fraud_train_python = "python:3.14.11-slim-bookworm@sha256:b295aff0442bf828c71e01c8e6f4eab2076635fd84acc31099132efda6baffb7" # Python 3.14.11 slim (bench/fraud/model 训练容器；xgboost-cpu 3.4.1, numpy 2.5.5, scipy 1.18.1 见 requirements.txt)
 
+# 实时反欺诈基准 Flink 基线（T36，F 栈）：Apache Flink 2.3.1 (Java 21) + Maven 多阶段构建器。
+# MinIO、Postgres、Hive Metastore 复用上方基线栈 J 的固定 digest（minio / postgres / hive_metastore）。
+fraud_flink = "flink:2.3.1-java21@sha256:f62753478f32e469e09e9347485ebfc0cb6e07d12f7894e5f19d423d6ddb61cc" # Apache Flink 2.3.1 (Java 21, linux/amd64 + linux/arm64)
+fraud_flink_builder = "maven:3.9-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320" # Maven 3.9 + Temurin 21 builder for bench/fraud/flink/Dockerfile
+
 [crates]
 iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)
 iceberg-catalog-rest = "0.11.0" # apache/iceberg-rust v0.11.0
@@ -52,8 +57,16 @@ iceberg-compaction-core = { git = "https://github.com/nimtable/iceberg-compactio
 [maven]
 # 基线栈 J（T13）
 iceberg-spark-runtime = "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0" # Apache Iceberg 1.12.0 for Spark 4.1 / Scala 2.13
-iceberg-aws-bundle = "org.apache.iceberg:iceberg-aws-bundle:1.12.0" # Apache Iceberg 1.12.0 AWS S3FileIO bundle
+iceberg-aws-bundle = "org.apache.iceberg:iceberg-aws-bundle:1.12.0" # Apache Iceberg 1.12.0 AWS S3FileIO bundle (sha256:dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08d6cec029c46cd66d957; J 栈与 F 栈共用)
 postgresql-jdbc = "org.postgresql:postgresql:42.7.15" # PostgreSQL JDBC driver for Hive Metastore 3.1.3 (supports PG 16 scram-sha-256)
+# 实时反欺诈基准 F 栈（T36）：Flink 2.3.1 + Kafka 5.1.0-2.3 + Iceberg 1.12.0 + Lettuce 7.9.0
+flink-sql-connector-kafka = "org.apache.flink:flink-sql-connector-kafka:5.1.0-2.3" # sha256:08630bfc4bf1e82cf8d65fbdb04a97967216fc44acd4215708f9a5256fd2928a (官方兼容 Flink 2.2.x / 2.3.x)
+flink-connector-kafka = "org.apache.flink:flink-connector-kafka:5.1.0-2.3" # sha256:bc47249eee8ab30238fdcf9320789960ecb96f5e35ac0fa607f846ba59b42514 (compile-time DataStream KafkaSource/KafkaSink)
+iceberg-flink-runtime = "org.apache.iceberg:iceberg-flink-runtime-2.3:1.12.0" # sha256:c79bbee8792b1115c321e4be99fab3fb36db0bf8fa2bba24b481e6da14416de3 (官方支持 Flink 2.3)
+lettuce-core = "io.lettuce:lettuce-core:7.9.0.RELEASE" # sha256:d08f925e2f5b1207a6eb3724d07caaf79543b8c8687f4a7413047ccc397b5230 (自定义异步流水线 Redis sink)
+hive-metastore-client = "org.apache.hive:hive-metastore:3.1.3" # Hive 3.1.3 Metastore Thrift 客户端，供 Iceberg HiveCatalog 连接 HMS 3.1.3
+hadoop-client-api = "org.apache.hadoop:hadoop-client-api:3.3.6" # Hadoop Configuration/Client API，供 Iceberg HiveCatalog 使用
+hadoop-client-runtime = "org.apache.hadoop:hadoop-client-runtime:3.3.6" # Hadoop Client Runtime
 
 [fraud_crates]
 # rdl-fraud（T33）新增的纯 Rust 依赖（实际解析版本以 Cargo.lock 为准）
