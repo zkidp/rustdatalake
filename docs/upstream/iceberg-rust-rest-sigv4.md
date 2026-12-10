@@ -1,6 +1,6 @@
 # Follow-up Comment Draft: `apache/iceberg-rust#1236` (REST Catalog AWS SigV4 Support)
 
-> **Status:** Draft only — do NOT post automatically. For developer review before posting to [apache/iceberg-rust#1236](https://github.com/apache/iceberg-rust/issues/1236) (and tracking PRs [#3092](https://github.com/apache/iceberg-rust/pull/3092) and [#2660](https://github.com/apache/iceberg-rust/pull/2660)).
+> **Status:** Posted 2026-12-10 as a [comment on #1236](https://github.com/apache/iceberg-rust/issues/1236#issuecomment-7583701380). At posting time #3092 was `CHANGES_REQUESTED` and #2660 awaited review.
 > **Deduplication check date:** 2026-12-10.
 >
 > **Upstream state:**
