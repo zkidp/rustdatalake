@@ -9,9 +9,8 @@ arrow-array = "~58.4.0"
 arrow-schema = "~58.4.0"
 futures = "0.3"
 iceberg = "=0.11.0"
-iceberg-catalog-rest = "=0.11.0"
-iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
 parquet = { version = "~58.4.0", default-features = false, features = ["arrow", "snap", "zstd"] }
+rdl-catalog = { path = "../rdl-catalog" }
 rdl-common = { path = "../rdl-common" }
 thiserror = "2.0.21"
 tpchgen = "=4.0.0"

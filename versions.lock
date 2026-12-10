@@ -26,6 +26,9 @@ compactor_runtime = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683
 # 预构建 compactor 镜像（多架构 manifest list：linux/amd64 + linux/arm64，由 release.yml 发布到 GHCR）。
 # 每次发布新版本镜像后，按 docs/RELEASE.md 更新为 release.yml 摘要输出的版本号和 manifest list digest。
 rdl_compactor = "ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:7e5e72742813c107cec9909c7581d84bbe5dfd5f85d060af379d742b1e438c12" # rdl-compactor 1.0.0 (linux/amd64 + linux/arm64, release run 47954074845)
+# 通用 REST catalog 测试栈（T39）：Apache Polaris（OAuth2）与可选 GCS 模拟器
+polaris = "apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c" # Apache Polaris 1.9.1 (multi-arch OCI index)
+fake_gcs_server = "fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef" # fake-gcs-server 1.56.1 (multi-arch OCI index)
 
 # 实时反欺诈基准公共部分（T33）：消息队列、在线特征存储、W1 模型训练环境。
 fraud_redpanda = "redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd" # Redpanda v26.3.2 (方案 A 主对比消息队列)

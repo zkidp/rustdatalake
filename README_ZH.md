@@ -288,6 +288,111 @@ rdl migrate status migrate-plan.json
 | `rdl migrate validate` | 所有已迁移的表和查询都一致 | 有任何不一致或读取失败，或出错 | — |
 | `rdl migrate status` | 已输出状态（只读） | 出错 | — |
 
+## 连接外部 Iceberg catalog
+
+默认情况下（`RDL_CATALOG_KIND=local`），`rdl` 沿用本地 RustFS + Lakekeeper 栈。设置 `RDL_CATALOG_KIND=rest` 后，可以用 `rdl sql`（含 `INSERT INTO`）、`rdl seed` 和 `rdl status` 连接任意标准 Iceberg REST catalog。在 `rest` 模式下，本地栈命令（`rdl up`、`rdl down`、`rdl init`、`rdl compact`）会直接报错“该命令只用于本地栈”，不会启动或操作任何本地容器。
+
+### 配置变量
+
+| 变量 | 取值 / 格式 | 说明 |
+| --- | --- | --- |
+| `RDL_CATALOG_KIND` | `local`（默认）或 `rest` | `local` 保持现有 Lakekeeper + RustFS 行为完全不变 |
+| `RDL_CATALOG_URI` | `http(s)://...` | `rest` 模式必填；REST catalog 根地址（不会自动拼接 `/catalog`） |
+| `RDL_WAREHOUSE` | 字符串（默认 `lake`） | 传给 REST catalog 的 warehouse / catalog 名称 |
+| `RDL_NAMESPACE` | 字符串（默认 `demo`） | `rdl sql`、`rdl seed`、`rdl status` 的默认命名空间 |
+| `RDL_CATALOG_AUTH` | `none`（默认）、`token`、`oauth2` | `rest` 模式下的认证方式 |
+| `RDL_CATALOG_TOKEN` | 字符串 | `RDL_CATALOG_AUTH=token` 时使用的固定 Bearer Token |
+| `RDL_CATALOG_CREDENTIAL` | `client_id:client_secret` | `RDL_CATALOG_AUTH=oauth2` 时使用的客户端凭据 |
+| `RDL_CATALOG_OAUTH2_URI` | `http(s)://...` | 可选 OAuth2 token 端点；不设时默认 `<RDL_CATALOG_URI>/v1/oauth/tokens` |
+| `RDL_CATALOG_SCOPE` | 字符串（默认 `catalog`） | 可选 OAuth2 scope（Polaris / Snowflake Open Catalog 通常为 `PRINCIPAL_ROLE:ALL` 等） |
+| `RDL_CATALOG_HEADER_<NAME>` | 字符串 | 作为 `header.<name>` 传给 REST 客户端。转换规则：双下划线 `__` 转义为字面量 `_`，单个 `_` 转为 `-`，ASCII 字母统一小写（如 `RDL_CATALOG_HEADER_POLARIS_REALM=POLARIS` -> `polaris-realm`）。请通过 `RDL_CATALOG_ACCESS_DELEGATION` 控制 `X-Iceberg-Access-Delegation`，不要手动设置该请求头 |
+| `RDL_CATALOG_ACCESS_DELEGATION` | `vended-credentials`（默认）、`none` | `vended-credentials` 发送 `X-Iceberg-Access-Delegation: vended-credentials` 请求凭据下发；`none` 不发送该头，改用本机存储凭据 |
+
+所有凭据（`RDL_CATALOG_TOKEN`、`RDL_CATALOG_CREDENTIAL`、自定义请求头值和存储密钥）均会在 `Debug` 输出、日志、错误信息和 `rdl status` 中脱敏，不会外泄。
+
+### 存储选择与凭据来源
+
+`rest` 模式下不会改写存储地址，也不强制 path-style 或固定 region；直接沿用 catalog 返回的表属性，并按表的 location URI 自动选择 OpenDAL 存储后端：
+
+- **S3（`s3://`、`s3a://`）：** 优先使用 catalog 下发的凭据（`s3.access-key-id`、`s3.secret-access-key`、`s3.session-token`）；未下发时使用 AWS 标准凭据链（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`、`AWS_REGION` / `AWS_DEFAULT_REGION`、`AWS_ENDPOINT_URL`、`AWS_PROFILE` / `~/.aws/credentials`、Web Identity 以及 ECS/EC2 实例元数据）。
+- **ADLS Gen2（`abfss://`、`abfs://`、`wasbs://`、`wasb://`）：** 优先使用 catalog 返回的 `adls.*` 属性（`adls.account-name`、`adls.account-key`、`adls.sas-token` 或服务主体 `adls.tenant-id`/`adls.client-id`/`adls.client-secret`）；未提供时使用 OpenDAL 的 Azure 默认凭据链（`AZURE_STORAGE_ACCOUNT_NAME` + `AZURE_STORAGE_ACCOUNT_KEY`、`AZURE_STORAGE_SAS_TOKEN`、`AZURE_STORAGE_BEARER_TOKEN`、Azure CLI `az login`、服务主体 `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET` 或 `AZURE_CLIENT_CERTIFICATE_PATH`、Azure Pipelines / Workload Identity、Azure VM 托管身份）。
+- **GCS（`gs://`、`gcs://`）：** 优先使用 catalog 返回的 `gcs.*` 属性（`gcs.oauth2.token`、`gcs.credentials-json`）；未提供时使用 OpenDAL 的 Google Cloud 默认凭据链（`GOOGLE_APPLICATION_CREDENTIALS`、`gcloud auth application-default login` 生成的 ADC 文件、GCE VM 元数据服务）。
+
+### 连接示例
+
+#### 本地 Apache Polaris（已通过 `it_catalog_rest` 验证）
+
+使用 `deploy/compose.polaris.yaml` 启动测试栈并建好 catalog 后，以 OAuth2 连接：
+
+```bash
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="http://127.0.0.1:18181/api/catalog"
+export RDL_WAREHOUSE="polaris_wh"
+export RDL_NAMESPACE="demo"
+export RDL_CATALOG_AUTH=oauth2
+export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+export RDL_CATALOG_SCOPE="PRINCIPAL_ROLE:ALL"
+export RDL_CATALOG_HEADER_POLARIS_REALM="POLARIS"
+# 本地 S3 兼容存储无 STS 时，设 none 并通过 AWS_* 提供存储密钥：
+export RDL_CATALOG_ACCESS_DELEGATION=none
+export AWS_ACCESS_KEY_ID="<s3_access_key>"
+export AWS_SECRET_ACCESS_KEY="<s3_secret_key>"
+export AWS_REGION="us-east-1"
+export AWS_ENDPOINT_URL="http://127.0.0.1:19000"
+
+rdl status
+rdl seed tpch-sf0.1
+rdl sql -e "SELECT count(*) FROM demo.lineitem"
+```
+
+#### Databricks Unity Catalog（未在真实账号上验证，T40 验证）
+
+```bash
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="https://<workspace-host>/api/2.1/unity-catalog/iceberg-rest"
+export RDL_WAREHOUSE="<unity_catalog_name>"
+export RDL_NAMESPACE="<schema_name>"
+# 方式一：个人访问令牌（PAT）
+export RDL_CATALOG_AUTH=token
+export RDL_CATALOG_TOKEN="<databricks_pat>"
+# 方式二：OAuth2 服务主体（替换上面的 AUTH/TOKEN）
+# export RDL_CATALOG_AUTH=oauth2
+# export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+# export RDL_CATALOG_OAUTH2_URI="https://<workspace-host>/oidc/v1/token"
+# export RDL_CATALOG_SCOPE="all-apis"
+
+rdl status
+rdl sql -e "SHOW TABLES"
+```
+
+#### Snowflake Open Catalog 与 Horizon（未在真实账号上验证，T40 验证）
+
+```bash
+# Snowflake Open Catalog（基于 Polaris）
+export RDL_CATALOG_KIND=rest
+export RDL_CATALOG_URI="https://<account-identifier>.snowflakecomputing.com/polaris/api/catalog"
+export RDL_WAREHOUSE="<catalog_name>"
+export RDL_NAMESPACE="<namespace>"
+export RDL_CATALOG_AUTH=oauth2
+export RDL_CATALOG_CREDENTIAL="<client_id>:<client_secret>"
+export RDL_CATALOG_SCOPE="PRINCIPAL_ROLE:<role_name>"
+
+# Snowflake Horizon Iceberg REST
+# export RDL_CATALOG_URI="https://<account-identifier>.snowflakecomputing.com/polaris/api/catalog"
+# export RDL_WAREHOUSE="<database_name>"
+# export RDL_CATALOG_AUTH=token
+# export RDL_CATALOG_TOKEN="<programmatic_access_token_or_oauth_token>"
+
+rdl status
+rdl sql -e "SHOW TABLES"
+```
+
+### 已知不支持（外部 catalog）
+
+- **AWS SigV4 签名（`glue`、`s3tables`）：** `iceberg-catalog-rest 0.11.0` 未包含 SigV4 认证，目前无法连接 AWS Glue Data Catalog 和 AWS S3 Tables 的 REST 端点（上游跟踪见 [apache/iceberg-rust#1236](https://github.com/apache/iceberg-rust/issues/1236)、[#3092](https://github.com/apache/iceberg-rust/pull/3092)、[#2660](https://github.com/apache/iceberg-rust/pull/2660)，方案评估见 [docs/reports/T39.md](docs/reports/T39.md)）。
+- **S3 远程签名（`s3.remote-signing-enabled=true`）：** `iceberg-rust 0.11.0` 不支持远程签名，`rdl` 会明确报错“不支持远程签名”，不会静默回退。
+- **ADLS Gen2（`abfss://`）模拟器端到端验证：** 已启用 `opendal-azdls` 并通过路径选择单元测试，但 Azurite 对 ADLS Gen2 DFS 接口支持不完整，真实 Azure 读写留待 T40 验证。
+
 ## 已知限制
 
 - **仅限开发环境（鉴权已关闭）：** 默认不启用服务鉴权，宿主机端口仅绑定 `127.0.0.1`，随机凭据写入 `deploy/.env`。高可用、多租户、Kerberos、Hadoop API 兼容与 Helm/K8s 不在 v1 目标范围内（[docs/DESIGN.md](docs/DESIGN.md)、[docs/reports/T05.md](docs/reports/T05.md)）。
