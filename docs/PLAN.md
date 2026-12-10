@@ -156,7 +156,7 @@ graph LR
 | T27 | 已合并：`rdl migrate plan/run`（S3 源）、`rdl-migrate` crate、HMS 0.4 发现、可达文件复制与注册、续跑与增量同步；`it_migrate` 12 项在 rdl-dev 通过。审查后补：`--verify-checksums` 分段读取、分片上传单元测试、CI 子命令列表 | [#31](https://github.com/zkidp/rustdatalake/pull/31) `320397b` | [T27](reports/T27.md) |
 | T28 | 已合并：`rdl migrate validate`（metadata / count / sample 三级，按映射比较）、`status`（只读，列出未完成分片上传）、`--allow-alternative-schemes`（重传 rdl 凭据，开发者决定）；修复 T27 读不了 gzip metadata.json 的缺陷；`it_migrate_validate` 8 项全过；lakekeeper#843 评论草稿待发 | [#34](https://github.com/zkidp/rustdatalake/pull/34) `d14e56e` | [T28](reports/T28.md) |
 | T31 | 已合并：`plan --map-prefix`（最长前缀、按段匹配），改写 metadata.json / manifest / manifest list / position delete 并逐条读回检查，按 9 步顺序执行、带标记可续跑、`resync` 只改写新文件；读回检查中源 manifest 的 schema id 按 iceberg-rust#3635 语义取值（开发者选做法 1，上游发版后删除）；`it_migrate_rewrite` 11 项通过（含 Iceberg Java 读取），T27/T28 回归通过；原始输出 `/mnt/nas/rustdatalake/T31/` | [#38](https://github.com/zkidp/rustdatalake/pull/38) `a625409` | [T31](reports/T31.md) |
-| T32 | 已写卡（前置 T31） | `task/T32-migrate-hdfs` |  |
+| T32 | 已合并：纯 Rust `hdfs-native` 0.15.1 作为 HDFS 源（HA nameservice、委托 token、只读 `Storage`），`--source-hdfs-conf-dir`，HDFS 表经映射改写迁到 S3；`it_migrate_hdfs` 11 项通过（80 MiB 单文件、HA 切换日志、双 NN 不可达 0.09 s 快速失败、续跑、resync、源 HDFS 只读），T27/T28/T31 回归通过，6 个平台编译通过；Kerberos token 路径未端到端验证（无 KDC，README 给手动步骤）；绕过 `read_range` 越界 panic。原始输出 `/mnt/nas/rustdatalake/T32/4557ac7/` | [#47](https://github.com/zkidp/rustdatalake/pull/47) `4d66716` | [T32](reports/T32.md) |
 
 ## 目标仓库结构
 
