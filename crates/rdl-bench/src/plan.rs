@@ -33,13 +33,15 @@ impl fmt::Display for StackKind {
 }
 
 /// Configuration variant for a stack (`default` for R/M/J, `tuned` for J, and for the bank
-/// workload `spill` for R: a bounded DataFusion memory pool with a spill directory).
+/// workload `spill` for R: a bounded DataFusion memory pool with a spill directory, and `joins`
+/// for R: the `[bank.joins]` session options chosen by T38).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StackConfig {
     Default,
     Tuned,
     Spill,
+    Joins,
 }
 
 impl StackConfig {
@@ -48,6 +50,7 @@ impl StackConfig {
             Self::Default => "default",
             Self::Tuned => "tuned",
             Self::Spill => "spill",
+            Self::Joins => "joins",
         }
     }
 }
@@ -68,11 +71,13 @@ pub enum StackSelection {
 }
 
 impl StackSelection {
-    /// Targets for a workload: the bank workload adds `r/spill` wherever R is selected.
+    /// Targets for a workload: the bank workload adds `r/spill` and `r/joins` wherever R is
+    /// selected.
     pub fn targets_for(self, workload: Workload) -> Vec<StackTarget> {
         let mut targets = self.targets();
         if workload == Workload::Bank && matches!(self, Self::R | Self::All) {
             targets.insert(1, StackTarget::new(StackKind::R, StackConfig::Spill));
+            targets.insert(2, StackTarget::new(StackKind::R, StackConfig::Joins));
         }
         targets
     }
@@ -246,7 +251,7 @@ mod bank_tests {
     use super::*;
 
     #[test]
-    fn bank_plan_has_five_groups_and_fixed_job_order() {
+    fn bank_plan_has_six_groups_and_fixed_job_order() {
         let plan = BenchPlan::generate_for(
             20261206,
             &[Scale::Sf1],
@@ -262,7 +267,14 @@ mod bank_tests {
         groups.sort();
         assert_eq!(
             groups,
-            ["j/default", "j/tuned", "m/default", "r/default", "r/spill"]
+            [
+                "j/default",
+                "j/tuned",
+                "m/default",
+                "r/default",
+                "r/joins",
+                "r/spill"
+            ]
         );
         for run in &plan.runs {
             assert_eq!(run.round_queries.len(), 6);
@@ -277,7 +289,7 @@ mod bank_tests {
             BenchPlan::generate(7, &[Scale::Sf1], StackSelection::All, 2),
             BenchPlan::generate_for(7, &[Scale::Sf1], StackSelection::All, 2, Workload::Tpch)
         );
-        assert_eq!(StackSelection::R.targets_for(Workload::Bank).len(), 2);
+        assert_eq!(StackSelection::R.targets_for(Workload::Bank).len(), 3);
         assert_eq!(StackSelection::M.targets_for(Workload::Bank).len(), 1);
     }
 }

@@ -109,7 +109,9 @@ impl SparkSession {
     ) -> Result<Self, BenchError> {
         let props_file = match config {
             // `spill` is an R-only configuration; Spark never runs with it.
-            StackConfig::Default | StackConfig::Spill => "/etc/rdl-spark/default.conf",
+            StackConfig::Default | StackConfig::Spill | StackConfig::Joins => {
+                "/etc/rdl-spark/default.conf"
+            }
             StackConfig::Tuned => "/etc/rdl-spark/tuned.conf",
         };
 

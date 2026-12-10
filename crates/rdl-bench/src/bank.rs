@@ -12,10 +12,11 @@ use std::{
 use datafusion::{
     arrow::record_batch::RecordBatch,
     execution::{
-        memory_pool::FairSpillPool, runtime_env::RuntimeEnvBuilder,
+        memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool},
+        runtime_env::RuntimeEnvBuilder,
         session_state::SessionStateBuilder,
     },
-    physical_plan::{ExecutionPlan, collect, displayable},
+    physical_plan::{ExecutionPlan, collect, display::DisplayableExecutionPlan, displayable},
     prelude::SessionContext,
 };
 use rdl_loader::{BANK_BASE_DAYS, BANK_INCREMENTAL_DAY, bank::bank_date};
@@ -299,29 +300,96 @@ pub fn retype(mut rs: ResultSet, query: &BankQuery) -> ResultSet {
 // ---------------------------------------------------------------------------------------------
 // DataFusion execution with plan metrics.
 
-/// Memory pool + spill directory for the `r/spill` configuration.
+/// DataFusion memory-pool implementation for a bounded bank session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryPoolKind {
+    /// `FairSpillPool`: spilling operators share the pool evenly.
+    #[default]
+    Fair,
+    /// `GreedyMemoryPool`: first come, first served.
+    Greedy,
+}
+
+impl MemoryPoolKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fair => "fair",
+            Self::Greedy => "greedy",
+        }
+    }
+}
+
+/// Memory pool + spill directory for a bounded DataFusion session (`r/spill`, `r/joins`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpillConfig {
     pub memory_pool_bytes: u64,
     pub spill_dir: String,
+    /// Pool implementation; `fair` when absent (T29 schedules).
+    #[serde(default)]
+    pub pool: MemoryPoolKind,
 }
 
-/// Rebuild a session with a bounded `FairSpillPool` and an explicit spill directory, keeping
+/// Planner options of a bank DataFusion session (`r/joins`). `None` keeps DataFusion's value.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_partitions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_hash_join: Option<bool>,
+}
+
+impl SessionOptions {
+    pub fn is_empty(&self) -> bool {
+        self.target_partitions.is_none() && self.prefer_hash_join.is_none()
+    }
+}
+
+/// Rebuild a session with a bounded memory pool and an explicit spill directory, keeping
 /// the catalogs registered by `rdl_sql::connect`.
 pub fn with_spill(ctx: &SessionContext, spill: &SpillConfig) -> Result<SessionContext, BenchError> {
     fs::create_dir_all(&spill.spill_dir).map_err(|source| BenchError::Io {
         path: spill.spill_dir.clone().into(),
         source,
     })?;
+    let bytes = spill.memory_pool_bytes as usize;
+    let pool: Arc<dyn MemoryPool> = match spill.pool {
+        MemoryPoolKind::Fair => Arc::new(FairSpillPool::new(bytes)),
+        MemoryPoolKind::Greedy => Arc::new(GreedyMemoryPool::new(bytes)),
+    };
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(FairSpillPool::new(
-            spill.memory_pool_bytes as usize,
-        )))
+        .with_memory_pool(pool)
         .with_temp_file_path(&spill.spill_dir)
         .build_arc()
         .map_err(|e| BenchError::Config(format!("build spill runtime: {e}")))?;
     let state = SessionStateBuilder::new_from_existing(ctx.state())
         .with_runtime_env(runtime)
+        .build();
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// Apply planner options to a session, keeping its catalogs and runtime.
+pub fn with_session_options(
+    ctx: &SessionContext,
+    options: &SessionOptions,
+) -> Result<SessionContext, BenchError> {
+    if options.is_empty() {
+        return Ok(ctx.clone());
+    }
+    let mut config = ctx.state().config().clone();
+    if let Some(n) = options.target_partitions {
+        if n == 0 {
+            return Err(BenchError::Config(
+                "target_partitions must be positive".into(),
+            ));
+        }
+        config = config.with_target_partitions(n);
+    }
+    if let Some(prefer) = options.prefer_hash_join {
+        config.options_mut().optimizer.prefer_hash_join = prefer;
+    }
+    let state = SessionStateBuilder::new_from_existing(ctx.state())
+        .with_config(config)
         .build();
     Ok(SessionContext::new_with_state(state))
 }
@@ -334,6 +402,24 @@ pub struct DfExecution {
     pub spill_count: u64,
     pub spilled_bytes: u64,
     pub joins: String,
+    /// Executed plan with statistics and metrics (the `EXPLAIN ANALYZE` view).
+    pub analyzed_plan: String,
+}
+
+/// Physical plan with each operator's statistics (the `EXPLAIN` view before execution).
+pub fn plan_with_statistics(plan: &Arc<dyn ExecutionPlan>) -> String {
+    displayable(plan.as_ref())
+        .set_show_statistics(true)
+        .indent(true)
+        .to_string()
+}
+
+/// Executed plan with statistics and metrics.
+pub fn plan_with_metrics(plan: &Arc<dyn ExecutionPlan>) -> String {
+    DisplayableExecutionPlan::with_metrics(plan.as_ref())
+        .set_show_statistics(true)
+        .indent(true)
+        .to_string()
 }
 
 /// Plan, execute and collect one statement, then walk the executed plan for spill metrics and
@@ -341,6 +427,15 @@ pub struct DfExecution {
 pub async fn execute_with_metrics(
     ctx: &SessionContext,
     sql: &str,
+) -> Result<DfExecution, BenchError> {
+    execute_observed(ctx, sql, |_| {}).await
+}
+
+/// [`execute_with_metrics`], calling `on_plan` with the physical plan before it executes.
+pub async fn execute_observed(
+    ctx: &SessionContext,
+    sql: &str,
+    mut on_plan: impl FnMut(&Arc<dyn ExecutionPlan>),
 ) -> Result<DfExecution, BenchError> {
     let to_err =
         |e: datafusion::error::DataFusionError| BenchError::Sql(rdl_sql::SqlError::Query(e));
@@ -353,6 +448,7 @@ pub async fn execute_with_metrics(
         .await
         .map_err(to_err)?;
     let plan_ms = planning.elapsed().as_secs_f64() * 1_000.0;
+    on_plan(&plan);
     let execution = Instant::now();
     let schema = plan.schema();
     let mut batches = collect(plan.clone(), ctx.task_ctx())
@@ -370,6 +466,7 @@ pub async fn execute_with_metrics(
         spill_count,
         spilled_bytes,
         joins: datafusion_join_summary(&plan),
+        analyzed_plan: plan_with_metrics(&plan),
     })
 }
 
@@ -712,6 +809,10 @@ pub struct BankQueryRecord {
     pub spilled_bytes: Option<u64>,
     pub memory_spilled_bytes: Option<u64>,
     pub joins: String,
+    /// Query start and end (Unix ms); a query killed with its worker ends when the parent
+    /// noticed the worker was gone.
+    pub start_epoch_ms: Option<i64>,
+    pub end_epoch_ms: Option<i64>,
 }
 
 /// One row of `bank_jobs.csv` (one daily job = P1..P12 in one round).
@@ -723,8 +824,15 @@ pub struct BankJobRecord {
     pub day: String,
     pub round: u32,
     pub phase: String,
-    /// Sum of per-query wall times (P1..P12) including P8's write.
+    /// `OK` when every planned query ran and matched, otherwise `FAIL`.
+    pub status: String,
+    /// Queries that did not match, e.g. `p02:FAIL;p09:FAIL` (plus `missing:N`).
+    pub failed_queries: String,
+    /// From the first query's start to the last query's end, failed queries and worker
+    /// restarts included. Falls back to the sum of query wall times without timestamps.
     pub job_wall_ms: Option<f64>,
+    /// Sum of per-query wall times (P1..P12) including P8's write.
+    pub query_wall_sum_ms: Option<f64>,
     pub job_exec_ms: Option<f64>,
     pub match_count: usize,
     pub mismatch_count: usize,
@@ -737,31 +845,69 @@ pub struct BankJobRecord {
     pub register_ms: Option<f64>,
 }
 
+/// Job status labels in `bank_jobs.csv`.
+pub const JOB_OK: &str = "OK";
+pub const JOB_FAIL: &str = "FAIL";
+
 impl BankJobRecord {
-    /// Aggregate the per-query rows of one job.
-    pub fn from_queries(
-        rows: &[BankQueryRecord],
+    /// Aggregate the per-query rows of one job (one round of one day). `rows` may come from
+    /// several worker processes when a worker was killed and restarted mid-round; `planned` is
+    /// the number of queries the round was scheduled to run. The job's wall time spans the first
+    /// query's start to the last query's end, failed queries and restarts included.
+    pub fn from_round(
+        rows: &[&BankQueryRecord],
+        planned: usize,
         phase: &str,
         round_samples: &[ResourceSample],
     ) -> Option<Self> {
-        let first = rows.first()?;
+        let first = *rows.first()?;
         let sum = |f: fn(&BankQueryRecord) -> Option<f64>| {
-            let values: Vec<f64> = rows.iter().filter_map(f).collect();
+            let values: Vec<f64> = rows.iter().filter_map(|r| f(r)).collect();
             (!values.is_empty()).then(|| values.iter().sum())
         };
+        let start = rows.iter().filter_map(|r| r.start_epoch_ms).min();
+        let end = rows.iter().filter_map(|r| r.end_epoch_ms).max();
+        let query_wall_sum_ms = sum(|r| r.wall_ms);
+        let job_wall_ms = match (start, end) {
+            (Some(s), Some(e)) if e >= s => Some((e - s) as f64),
+            _ => query_wall_sum_ms,
+        };
+        let mut failed: Vec<String> = rows
+            .iter()
+            .filter(|r| r.status != "MATCH")
+            .map(|r| format!("{}:{}", r.query, r.status))
+            .collect();
+        if rows.len() < planned {
+            failed.push(format!("missing:{}", planned - rows.len()));
+        }
         let mut by_ts: BTreeMap<&str, f64> = BTreeMap::new();
         for s in round_samples {
             *by_ts.entry(s.ts.as_str()).or_default() += s.mem_bytes as f64;
         }
-        let mut cpu: HashMap<&str, (u64, u64)> = HashMap::new();
+        // CPU per container = sum of increases between consecutive samples. A drop means the
+        // container was recreated (worker restarted after a kill): its counter starts again
+        // from zero, so the new value is all new work.
+        let mut by_container: HashMap<&str, Vec<(&str, u64)>> = HashMap::new();
         for s in round_samples {
-            cpu.entry(s.container.as_str())
-                .and_modify(|(lo, hi)| {
-                    *lo = (*lo).min(s.cpu_usec);
-                    *hi = (*hi).max(s.cpu_usec);
-                })
-                .or_insert((s.cpu_usec, s.cpu_usec));
+            by_container
+                .entry(s.container.as_str())
+                .or_default()
+                .push((s.ts.as_str(), s.cpu_usec));
         }
+        let cpu: HashMap<&str, u64> = by_container
+            .into_iter()
+            .map(|(name, mut points)| {
+                points.sort_by(|a, b| a.0.cmp(b.0));
+                let used = points
+                    .windows(2)
+                    .map(|w| {
+                        let (prev, cur) = (w[0].1, w[1].1);
+                        if cur >= prev { cur - prev } else { cur }
+                    })
+                    .sum();
+                (name, used)
+            })
+            .collect();
         Some(Self {
             stack: first.stack.clone(),
             config: first.config.clone(),
@@ -769,7 +915,10 @@ impl BankJobRecord {
             day: first.day.clone(),
             round: first.round,
             phase: phase.to_owned(),
-            job_wall_ms: sum(|r| r.wall_ms),
+            status: if failed.is_empty() { JOB_OK } else { JOB_FAIL }.to_owned(),
+            failed_queries: failed.join(";"),
+            job_wall_ms,
+            query_wall_sum_ms,
             job_exec_ms: sum(|r| r.exec_ms),
             match_count: rows.iter().filter(|r| r.status == "MATCH").count(),
             mismatch_count: rows.iter().filter(|r| r.status == "MISMATCH").count(),
@@ -778,8 +927,7 @@ impl BankJobRecord {
                 .filter(|r| r.status != "MATCH" && r.status != "MISMATCH")
                 .count(),
             peak_mem_bytes: by_ts.values().copied().reduce(f64::max),
-            cpu_secs: (!cpu.is_empty())
-                .then(|| cpu.values().map(|(lo, hi)| hi - lo).sum::<u64>() as f64 / 1_000_000.0),
+            cpu_secs: (!cpu.is_empty()).then(|| cpu.values().sum::<u64>() as f64 / 1_000_000.0),
             append_ms: None,
             register_ms: None,
         })
@@ -791,6 +939,10 @@ fn opt_f64(v: Option<f64>) -> String {
 }
 
 fn opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(String::new, |v| v.to_string())
+}
+
+fn opt_i64(v: Option<i64>) -> String {
     v.map_or_else(String::new, |v| v.to_string())
 }
 
@@ -816,6 +968,8 @@ pub fn write_bank_queries_csv(path: &Path, rows: &[BankQueryRecord]) -> Result<(
         "spilled_bytes",
         "memory_spilled_bytes",
         "joins",
+        "start_epoch_ms",
+        "end_epoch_ms",
     ])
     .map_err(csv_err)?;
     for r in rows {
@@ -835,6 +989,8 @@ pub fn write_bank_queries_csv(path: &Path, rows: &[BankQueryRecord]) -> Result<(
             &opt_u64(r.spilled_bytes),
             &opt_u64(r.memory_spilled_bytes),
             r.joins.as_str(),
+            &opt_i64(r.start_epoch_ms),
+            &opt_i64(r.end_epoch_ms),
         ])
         .map_err(csv_err)?;
     }
@@ -862,6 +1018,9 @@ pub fn write_bank_jobs_csv(path: &Path, rows: &[BankJobRecord]) -> Result<(), Be
         "cpu_secs",
         "append_ms",
         "register_ms",
+        "status",
+        "failed_queries",
+        "query_wall_sum_ms",
     ])
     .map_err(csv_err)?;
     for r in rows {
@@ -881,6 +1040,9 @@ pub fn write_bank_jobs_csv(path: &Path, rows: &[BankJobRecord]) -> Result<(), Be
             &opt_f64(r.cpu_secs),
             &opt_f64(r.append_ms),
             &opt_f64(r.register_ms),
+            r.status.as_str(),
+            r.failed_queries.as_str(),
+            &opt_f64(r.query_wall_sum_ms),
         ])
         .map_err(csv_err)?;
     }
@@ -1078,6 +1240,9 @@ pub struct BankManifest {
     pub p8_write_path: String,
     pub incremental_day: String,
     pub spill: String,
+    /// `RDL_BENCH_TARGETS` / `RDL_BENCH_BANK_QUERIES` in effect (screening runs only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_filters: Option<String>,
     pub spark_instrumentation: String,
     pub comparison: String,
     /// `"<stack>/<config>/sf<scale>"` -> seeded tables (rows, Parquet bytes).

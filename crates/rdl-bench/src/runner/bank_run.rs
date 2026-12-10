@@ -25,12 +25,14 @@ use crate::{
     BenchError,
     adapter::from_spark_tsv,
     bank::{
-        self, BankJobRecord, BankManifest, BankQueryRecord, QueryWindow, SeededTable, SpillConfig,
-        day_label, load_bank_sql, pnl_daily_count_sql, window_metrics,
+        self, BankJobRecord, BankManifest, BankQueryRecord, MemoryPoolKind, QueryWindow,
+        SeededTable, SessionOptions, SpillConfig, day_label, load_bank_sql, pnl_daily_count_sql,
+        window_metrics,
     },
     compare::{Cell, OrderMode, QueryStatus, ResultSet, compare_results},
     manifest::{DataFusionObservation, DiagnosticEvent, RawOutputRecord},
     plan::{StackConfig, StackKind},
+    profile::{JoinsMemoryPool, fraction_of_mb},
     sampler::{
         ContainerTarget, PhaseSamplingHandle, ResourceSample, ResourceSampler, SamplerKind,
         discover_container_by_name, read_cgroup_limits, sampler_kind_for,
@@ -42,6 +44,192 @@ use crate::{
         remove_worker_container, spawn_worker_container, worker_container_name,
     },
 };
+
+/// Comma-separated `(stack/config)` targets to keep from the plan, e.g. `r/default,r/joins`.
+pub(crate) const TARGETS_ENV: &str = "RDL_BENCH_TARGETS";
+/// Bank only: comma-separated query ids to run in every round (screening runs). When set, the
+/// incremental day is skipped because the job is not complete.
+pub(crate) const BANK_QUERIES_ENV: &str = "RDL_BENCH_BANK_QUERIES";
+/// Bank only: directory of saved comparison baselines (`answers/` of an earlier run).
+pub(crate) const BANK_ANSWERS_ENV: &str = "RDL_BENCH_BANK_ANSWERS_DIR";
+
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Parse `RDL_BENCH_BANK_QUERIES` (ids 1..=12, any order, deduplicated, job order kept).
+pub(crate) fn parse_bank_queries(value: &str) -> Result<Vec<u8>, BenchError> {
+    let mut ids = Vec::new();
+    for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let id = part
+            .trim_start_matches(['p', 'P'])
+            .parse::<u8>()
+            .ok()
+            .filter(|id| (1..=12).contains(id))
+            .ok_or_else(|| {
+                BenchError::Config(format!("{BANK_QUERIES_ENV}: invalid bank query `{part}`"))
+            })?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(BenchError::Config(format!("{BANK_QUERIES_ENV} is empty")));
+    }
+    Ok(ids)
+}
+
+/// Apply `RDL_BENCH_TARGETS` and (bank) `RDL_BENCH_BANK_QUERIES` to a generated plan. The plan
+/// is generated first, so the stack order of the remaining runs is unchanged.
+pub(crate) fn apply_run_filters(
+    plan: &mut crate::plan::BenchPlan,
+    workload: crate::workload::Workload,
+) -> Result<(), BenchError> {
+    if let Some(value) = env_value(TARGETS_ENV) {
+        let wanted: Vec<String> = value
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for name in &wanted {
+            if !plan
+                .runs
+                .iter()
+                .any(|r| &format!("{}/{}", r.stack, r.config) == name)
+            {
+                return Err(BenchError::Config(format!(
+                    "{TARGETS_ENV}: `{name}` is not part of this benchmark selection"
+                )));
+            }
+        }
+        plan.runs
+            .retain(|r| wanted.contains(&format!("{}/{}", r.stack, r.config)));
+    }
+    if let Some(value) = env_value(BANK_QUERIES_ENV) {
+        if workload != crate::workload::Workload::Bank {
+            return Err(BenchError::Config(format!(
+                "{BANK_QUERIES_ENV} applies to the bank workload only"
+            )));
+        }
+        let ids = parse_bank_queries(&value)?;
+        for run in &mut plan.runs {
+            for round in &mut run.round_queries {
+                round.retain(|q| ids.contains(q));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Manifest note for the filters in effect (`None` for a normal run).
+fn run_filters_note() -> Option<String> {
+    let parts: Vec<String> = [TARGETS_ENV, BANK_QUERIES_ENV, BANK_ANSWERS_ENV]
+        .iter()
+        .filter_map(|k| env_value(k).map(|v| format!("{k}={v}")))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// One saved comparison baseline (`answers/sf<scale>-<day>-pNN.json`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedAnswer {
+    scale: String,
+    day: u32,
+    qid: u8,
+    /// The run whose result became the baseline, e.g. `j/tuned/sf10`.
+    source: String,
+    result: ResultSet,
+}
+
+fn answers_file(scale: &str, day: u32, qid: u8) -> String {
+    format!(
+        "sf{}-{}-p{qid:02}.json",
+        scale.replace('.', "_"),
+        day_label(day)
+    )
+}
+
+/// Write every comparison baseline of the run to `<output>/answers/`.
+pub(super) fn save_answers(
+    output_dir: &std::path::Path,
+    baselines: &BTreeMap<(String, u32), BTreeMap<u8, ResultSet>>,
+    state: &BankManifest,
+) -> Result<(), BenchError> {
+    let dir = output_dir.join("answers");
+    for ((scale, day), by_qid) in baselines {
+        for (qid, result) in by_qid {
+            let source = state
+                .baseline_sources
+                .get(&format!("sf{scale}/{}/p{qid:02}", day_label(*day)))
+                .cloned()
+                .unwrap_or_default();
+            let saved = SavedAnswer {
+                scale: scale.clone(),
+                day: *day,
+                qid: *qid,
+                source,
+                result: result.clone(),
+            };
+            let path = dir.join(answers_file(scale, *day, *qid));
+            let json = serde_json::to_vec(&saved).map_err(|e| BenchError::Json(e.to_string()))?;
+            fs::create_dir_all(&dir)
+                .and_then(|()| fs::write(&path, json))
+                .map_err(|source| BenchError::Io { path, source })?;
+        }
+    }
+    Ok(())
+}
+
+/// Load saved baselines so a run without the baseline stack still compares against it.
+pub(super) fn load_answers(
+    dir: &std::path::Path,
+    baselines: &mut BTreeMap<(String, u32), BTreeMap<u8, ResultSet>>,
+    state: &mut BankManifest,
+) -> Result<usize, BenchError> {
+    let entries = fs::read_dir(dir).map_err(|source| BenchError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut loaded = 0usize;
+    for entry in entries {
+        let path = entry
+            .map_err(|source| BenchError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|source| BenchError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let saved: SavedAnswer = serde_json::from_slice(&bytes)
+            .map_err(|e| BenchError::Json(format!("{}: {e}", path.display())))?;
+        state.baseline_sources.insert(
+            format!(
+                "sf{}/{}/p{:02}",
+                saved.scale,
+                day_label(saved.day),
+                saved.qid
+            ),
+            format!("answers-dir:{}", saved.source),
+        );
+        baselines
+            .entry((saved.scale, saved.day))
+            .or_default()
+            .insert(saved.qid, saved.result);
+        loaded += 1;
+    }
+    if loaded == 0 {
+        return Err(BenchError::Config(format!(
+            "{BANK_ANSWERS_ENV}: no answers/*.json in {}",
+            dir.display()
+        )));
+    }
+    Ok(loaded)
+}
 
 /// Directory inside the Spark container holding JSON event logs (bank runs only).
 const SPARK_EVENT_DIR: &str = "/tmp/rdl-spark-events";
@@ -365,23 +553,46 @@ fn sample(sampler: &mut ResourceSampler, run: &PreparedRun, phase: &str) -> Vec<
         .unwrap_or_default()
 }
 
-/// Close a round: attach per-query windows to records and add a job row.
-fn finish_round(
+/// Attach per-query resource windows (peak, CPU, start/end time) to the query records.
+fn attach_windows(
     out: &mut BankRunOutput,
-    first_record: usize,
     windows: &[(usize, QueryWindow)],
     samples: &[ResourceSample],
-    phase: &str,
 ) {
     for (idx, window) in windows {
         let (peak, cpu) = window_metrics(window, samples);
         if let Some(rec) = out.queries.get_mut(*idx) {
             rec.peak_mem_delta_bytes = peak;
             rec.cpu_secs = cpu;
+            rec.start_epoch_ms = Some(window.start_epoch_ms);
+            rec.end_epoch_ms = Some(window.end_epoch_ms);
         }
     }
-    if let Some(job) = BankJobRecord::from_queries(&out.queries[first_record..], phase, samples) {
-        out.jobs.push(job);
+}
+
+/// Add one job row per planned round from the query records added since `first_record`
+/// (all worker processes of the round together) and the round's resource samples.
+fn push_jobs(
+    out: &mut BankRunOutput,
+    first_record: usize,
+    rounds: &[WorkerRoundPlan],
+    samples: &BTreeMap<u32, Vec<ResourceSample>>,
+) {
+    let no_samples = Vec::new();
+    for plan in rounds {
+        let rows: Vec<&BankQueryRecord> = out.queries[first_record.min(out.queries.len())..]
+            .iter()
+            .filter(|r| r.round == plan.round)
+            .collect();
+        let job = BankJobRecord::from_round(
+            &rows,
+            plan.queries.len(),
+            &plan.phase,
+            samples.get(&plan.round).unwrap_or(&no_samples),
+        );
+        if let Some(job) = job {
+            out.jobs.push(job);
+        }
     }
 }
 
@@ -426,7 +637,18 @@ where
         ..BankRunOutput::default()
     };
     let mut j_windows: Vec<(usize, i64, i64)> = Vec::new();
-    for day in [BANK_BASE_DAYS, BANK_INCREMENTAL_DAY] {
+    // A screening run (`RDL_BENCH_BANK_QUERIES`) runs part of the job: no incremental day.
+    let full_job = run
+        .scheduled
+        .round_queries
+        .iter()
+        .all(|q| q.len() == bank::BANK_QUERIES.len());
+    let days: &[u32] = if full_job {
+        &[BANK_BASE_DAYS, BANK_INCREMENTAL_DAY]
+    } else {
+        &[BANK_BASE_DAYS]
+    };
+    for &day in days {
         let expected = baselines.get(&(run.scheduled.scale.clone(), day));
         let mut judge = Judge {
             expected,
@@ -550,6 +772,60 @@ async fn append_day(
 // ---------------------------------------------------------------------------------------------
 // DataFusion (R/M).
 
+/// Memory pool and planner options of a DataFusion bank session: `r/spill` uses `[bank]`'s
+/// spill settings, `r/joins` uses `[bank.joins]`, everything else runs DataFusion's defaults.
+pub(super) fn datafusion_session(
+    prepared: &PreparedBench,
+    config: StackConfig,
+    datafusion_memory_mb: u64,
+) -> Result<(Option<SpillConfig>, SessionOptions), BenchError> {
+    let settings = prepared
+        .profile
+        .bank
+        .clone()
+        .unwrap_or(crate::profile::BankSettings {
+            spill_memory_fraction: 0.6,
+            spill_dir: "/tmp/rdl-spill".into(),
+            joins: None,
+        });
+    match config {
+        StackConfig::Spill => Ok((
+            Some(SpillConfig {
+                memory_pool_bytes: settings.spill_pool_bytes(datafusion_memory_mb),
+                spill_dir: settings.spill_dir,
+                pool: MemoryPoolKind::Fair,
+            }),
+            SessionOptions::default(),
+        )),
+        StackConfig::Joins => {
+            let joins = settings.joins.ok_or_else(|| {
+                BenchError::Config("r/joins needs a [bank.joins] section in the profile".into())
+            })?;
+            let pool = match joins.memory_pool {
+                JoinsMemoryPool::None => None,
+                JoinsMemoryPool::Fair => Some(MemoryPoolKind::Fair),
+                JoinsMemoryPool::Greedy => Some(MemoryPoolKind::Greedy),
+            };
+            let spill = pool.map(|pool| SpillConfig {
+                memory_pool_bytes: fraction_of_mb(
+                    datafusion_memory_mb,
+                    joins.memory_fraction.unwrap_or(0.0),
+                ),
+                spill_dir: settings.spill_dir.clone(),
+                pool,
+            });
+            Ok((
+                spill,
+                SessionOptions {
+                    target_partitions: joins.target_partitions,
+                    prefer_hash_join: joins.prefer_hash_join,
+                },
+            ))
+        }
+        StackConfig::Default | StackConfig::Tuned => Ok((None, SessionOptions::default())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn datafusion_job<F>(
     prepared: &PreparedBench,
@@ -579,22 +855,20 @@ async fn datafusion_job<F>(
             return;
         }
     };
-    let spill = (run.scheduled.config == StackConfig::Spill).then(|| {
-        let settings = prepared
-            .profile
-            .bank
-            .clone()
-            .unwrap_or(crate::profile::BankSettings {
-                spill_memory_fraction: 0.6,
-                spill_dir: "/tmp/rdl-spill".into(),
-            });
-        SpillConfig {
-            memory_pool_bytes: settings.spill_pool_bytes(limit.memory_mb),
-            spill_dir: settings.spill_dir,
+    let (spill, session) = match datafusion_session(prepared, run.scheduled.config, limit.memory_mb)
+    {
+        Ok(s) => s,
+        Err(err) => {
+            main.diagnostics
+                .push(diag(run, 0, "worker_start", "FAIL", err.to_string()));
+            return;
         }
-    });
+    };
 
-    let mut remaining = job_rounds(run, day);
+    let planned_rounds = job_rounds(run, day);
+    let mut remaining = planned_rounds.clone();
+    let day_first_record = out.queries.len();
+    let mut round_samples: BTreeMap<u32, Vec<ResourceSample>> = BTreeMap::new();
     let read_timeout =
         Duration::from_secs(prepared.profile.query_timeout_secs) + Duration::from_secs(60);
     let interval = Duration::from_millis(prepared.profile.sample_interval_ms);
@@ -605,6 +879,7 @@ async fn datafusion_job<F>(
             bank: Some(BankWorkerOptions {
                 as_of_day: day,
                 spill: spill.clone(),
+                session: session.clone(),
             }),
         };
         let _guard = WorkerContainerGuard::new(&container_name);
@@ -622,7 +897,7 @@ async fn datafusion_job<F>(
             Ok(c) => c,
             Err(err) => {
                 fail_remaining(run, day, &remaining, &err.to_string(), out, main, base_day);
-                return;
+                break;
             }
         };
         let Some(stdout) = child.stdout.take() else {
@@ -635,7 +910,7 @@ async fn datafusion_job<F>(
                 main,
                 base_day,
             );
-            return;
+            break;
         };
         let stderr_task = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
@@ -662,8 +937,7 @@ async fn datafusion_job<F>(
         let mut query_pos = 0usize;
         let mut pending: Option<(u32, u8, Vec<ResourceSample>, i64)> = None;
         let mut windows: Vec<(usize, QueryWindow)> = Vec::new();
-        let mut round_first_record = out.queries.len();
-        let mut current_phase = String::new();
+        let mut current_round: Option<u32> = None;
         let mut failure: Option<String> = None;
 
         loop {
@@ -721,13 +995,18 @@ async fn datafusion_job<F>(
                     out.sampler_used = Some(kind);
                     explicit = Some(ResourceSampler::new(kind, targets.clone()));
                     on_progress(&format!(
-                        "    Worker ready ({container_name}, day {day}{}): sampler={} target_partitions={target_partitions}",
+                        "    Worker ready ({container_name}, day {day}{}{}): sampler={} target_partitions={target_partitions}",
                         spill
                             .as_ref()
                             .map(|s| format!(
-                                ", spill pool {} MiB",
+                                ", {} pool {} MiB",
+                                s.pool.as_str(),
                                 s.memory_pool_bytes / 1_048_576
                             ))
+                            .unwrap_or_default(),
+                        session
+                            .prefer_hash_join
+                            .map(|p| format!(", prefer_hash_join={p}"))
                             .unwrap_or_default(),
                         kind.as_str()
                     ));
@@ -755,8 +1034,7 @@ async fn datafusion_job<F>(
                         phase.clone(),
                         interval,
                     ));
-                    current_phase = phase;
-                    round_first_record = out.queries.len();
+                    current_round = Some(round);
                     windows.clear();
                 }
                 WorkerEvent::QueryStart { round, qid } => {
@@ -848,13 +1126,20 @@ async fn datafusion_job<F>(
                     }
                     query_pos += 1;
                 }
+                WorkerEvent::QueryPlan { round, qid, plan } => {
+                    save_plan(prepared, run, day, round, qid, "plan", &plan, main);
+                }
                 WorkerEvent::QueryMetrics {
                     round,
                     qid,
                     spill_count,
                     spilled_bytes,
                     joins,
+                    analyzed_plan,
                 } => {
+                    if let Some(text) = analyzed_plan {
+                        save_plan(prepared, run, day, round, qid, "analyze", &text, main);
+                    }
                     let name = format!("p{qid:02}");
                     if let Some(rec) = out
                         .queries
@@ -867,10 +1152,14 @@ async fn datafusion_job<F>(
                         rec.joins = joins;
                     }
                 }
-                WorkerEvent::RoundEnd { .. } => {
+                WorkerEvent::RoundEnd { round } => {
                     if let Some(h) = handle.take() {
                         let samples = h.stop().await;
-                        finish_round(out, round_first_record, &windows, &samples, &current_phase);
+                        attach_windows(out, &windows, &samples);
+                        round_samples
+                            .entry(round)
+                            .or_default()
+                            .extend(samples.iter().cloned());
                         main.resources.extend(samples.iter().cloned());
                         if base_day {
                             main.round_samples.push(samples);
@@ -883,9 +1172,17 @@ async fn datafusion_job<F>(
             }
         }
 
+        // When the worker died, this is when its in-flight query ended.
+        let failed_at_ms = now_ms();
         if let Some(h) = handle.take() {
             let samples = h.stop().await;
-            finish_round(out, round_first_record, &windows, &samples, &current_phase);
+            attach_windows(out, &windows, &samples);
+            if let Some(round) = current_round {
+                round_samples
+                    .entry(round)
+                    .or_default()
+                    .extend(samples.iter().cloned());
+            }
             main.resources.extend(samples.iter().cloned());
             if base_day {
                 main.round_samples.push(samples);
@@ -952,15 +1249,15 @@ async fn datafusion_job<F>(
             });
         }
         let status = QueryStatus::Fail { error: reason };
-        out.queries.push(record(
-            run,
-            day,
-            failed_round,
-            failed_qid,
-            &status,
-            None,
-            None,
-        ));
+        let mut failed_record = record(run, day, failed_round, failed_qid, &status, None, None);
+        if let Some((r, q, _, start_ms)) = pending.take()
+            && r == failed_round
+            && q == failed_qid
+        {
+            failed_record.start_epoch_ms = Some(start_ms);
+            failed_record.end_epoch_ms = Some(failed_at_ms);
+        }
+        out.queries.push(failed_record);
         let mut next = Vec::new();
         let tail_queries = &remaining[round_pos].queries[query_pos + 1..];
         if !tail_queries.is_empty() {
@@ -972,6 +1269,40 @@ async fn datafusion_job<F>(
         }
         next.extend_from_slice(&remaining[round_pos + 1..]);
         remaining = next;
+    }
+    push_jobs(out, day_first_record, &planned_rounds, &round_samples);
+}
+
+/// Save a DataFusion plan as `plans/<stack>-<config>-sf<scale>-<day>-r<round>-pNN.<kind>.txt`
+/// (`plan` = statistics before execution, `analyze` = executed plan with metrics).
+#[allow(clippy::too_many_arguments)]
+fn save_plan(
+    prepared: &PreparedBench,
+    run: &PreparedRun,
+    day: u32,
+    round: u32,
+    qid: u8,
+    kind: &str,
+    text: &str,
+    main: &mut MainSinks<'_>,
+) {
+    let dir = prepared.output_dir.join("plans");
+    let file = dir.join(format!(
+        "{}-{}-sf{}-{}-r{round}-p{qid:02}.{kind}.txt",
+        run.scheduled.stack,
+        run.scheduled.config,
+        run.scheduled.scale.replace('.', "_"),
+        day_label(day),
+    ));
+    let written = fs::create_dir_all(&dir).and_then(|()| fs::write(&file, text));
+    if let Err(err) = written {
+        main.diagnostics.push(diag(
+            run,
+            round,
+            &format!("p{qid:02}"),
+            "WARN",
+            format!("could not save {kind} plan to {}: {err}", file.display()),
+        ));
     }
 }
 
@@ -1262,7 +1593,13 @@ async fn spark_job<F>(
             }
         }
         let samples = handle.stop().await;
-        finish_round(out, first_record, &windows, &samples, &plan.phase);
+        attach_windows(out, &windows, &samples);
+        push_jobs(
+            out,
+            first_record,
+            std::slice::from_ref(&plan),
+            &BTreeMap::from([(plan.round, samples.clone())]),
+        );
         main.resources.extend(samples.iter().cloned());
         if base_day {
             main.round_samples.push(samples);
@@ -1341,11 +1678,16 @@ impl BankManifest {
             .as_ref()
             .map(|b| {
                 format!(
-                    "r/spill only: FairSpillPool = {} x [limits.stacks.r.datafusion].memory_mb, spill dir {} inside the worker container; r/default, m/default have no memory pool (unbounded, cgroup-limited)",
-                    b.spill_memory_fraction, b.spill_dir
+                    "r/spill: FairSpillPool = {} x [limits.stacks.r.datafusion].memory_mb, spill dir {} inside the worker container; r/joins: {}; r/default, m/default have no memory pool (unbounded, cgroup-limited) and DataFusion's default planner options",
+                    b.spill_memory_fraction,
+                    b.spill_dir,
+                    b.joins
+                        .as_ref()
+                        .map_or_else(|| "no [bank.joins] section".to_owned(), |j| j.describe()),
                 )
             })
             .unwrap_or_else(|| "no [bank] profile section".into());
+        let run_filters = run_filters_note();
         Self {
             generator_seed: DEFAULT_BANK_SEED,
             base_as_of: bank::AsOfDates::for_day(BANK_BASE_DAYS).as_of,
@@ -1354,6 +1696,7 @@ impl BankManifest {
             p8_write_path: "R/M: INSERT INTO through iceberg-datafusion 0.11 IcebergTableProvider::insert_into (append); J: Spark INSERT INTO via Iceberg SparkCatalog. Verified by counting bank.pnl_daily rows for the as-of date before/after (not timed).".into(),
             incremental_day: "day 91 (2026-04-01) appended to gl_entry, account_balance, fx_rate, ftp_rate with rdl_loader::append_bank_day (fast append). J: same writer through the temporary Lakekeeper, then DROP TABLE (no purge) + register_table of the new metadata.json in HMS. The job then runs once in a fresh worker container / spark-sql session with date literals rebased to day 91.".into(),
             spill,
+            run_filters,
             spark_instrumentation: "Stack J bank sessions run with spark.eventLog.enabled=true (uncompressed) to read Disk/Memory Bytes Spilled and final AQE plans; logs kept under spark-events/.".into(),
             comparison: "No reference answers: the first successful result of each query (per scale and day) becomes the baseline; every other stack/config is compared row by row after sorting, DECIMAL columns exactly, variance_ratio (DOUBLE) with the default tolerance. P8 is checked by row count.".into(),
             ..Self::default()
@@ -1390,5 +1733,20 @@ impl BankManifest {
         }
         self.queries.extend(out.queries.iter().cloned());
         self.jobs.extend(out.jobs.iter().cloned());
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn bank_query_subset_parses_and_rejects_bad_ids() -> Result<(), BenchError> {
+        assert_eq!(parse_bank_queries("12, p2,9,P09")?, vec![2, 9, 12]);
+        assert!(parse_bank_queries("0").is_err());
+        assert!(parse_bank_queries("13").is_err());
+        assert!(parse_bank_queries("x").is_err());
+        assert!(parse_bank_queries(" , ").is_err());
+        Ok(())
     }
 }

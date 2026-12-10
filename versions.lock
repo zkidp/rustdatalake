@@ -30,6 +30,12 @@ rdl_compactor = "ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:7e5e72742813c107cec990
 polaris = "apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c" # Apache Polaris 1.9.1 (multi-arch OCI index)
 fake_gcs_server = "fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef" # fake-gcs-server 1.56.1 (multi-arch OCI index)
 
+# 实时反欺诈基准公共部分（T33）：消息队列、在线特征存储、W1 模型训练环境。
+fraud_redpanda = "redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd" # Redpanda v26.3.2 (方案 A 主对比消息队列)
+fraud_kafka = "apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7" # Apache Kafka 4.3.2, KRaft (方案 B 整栈对照，仅 *-tuned-kafka 组)
+fraud_redis = "redis:8.8.6@sha256:4fb35a1fc33647cd0079c451d700f9207dde8c0fcad590ec40c924ecf22aaf2c" # Redis 8.8.6 (在线特征存储)
+fraud_train_python = "python:3.14.11-slim-bookworm@sha256:b295aff0442bf828c71e01c8e6f4eab2076635fd84acc31099132efda6baffb7" # Python 3.14.11 slim (bench/fraud/model 训练容器；xgboost-cpu 3.4.1, numpy 2.5.5, scipy 1.18.1 见 requirements.txt)
+
 [crates]
 iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)
 iceberg-catalog-rest = "0.11.0" # apache/iceberg-rust v0.11.0
@@ -48,3 +54,10 @@ iceberg-compaction-core = { git = "https://github.com/nimtable/iceberg-compactio
 iceberg-spark-runtime = "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0" # Apache Iceberg 1.12.0 for Spark 4.1 / Scala 2.13
 iceberg-aws-bundle = "org.apache.iceberg:iceberg-aws-bundle:1.12.0" # Apache Iceberg 1.12.0 AWS S3FileIO bundle
 postgresql-jdbc = "org.postgresql:postgresql:42.7.15" # PostgreSQL JDBC driver for Hive Metastore 3.1.3 (supports PG 16 scram-sha-256)
+
+[fraud_crates]
+# rdl-fraud（T33）新增的纯 Rust 依赖（实际解析版本以 Cargo.lock 为准）
+axum = "0.8.9" # 判定服务 HTTP（只开 http1/json/tokio/query 特性）
+hdrhistogram = "7.6.0" # 时延直方图与 HdrHistogram 区间日志
+redis = "1.8.4" # Redis 特征存储客户端（tokio-comp）
+rskafka = "0.6.0" # 纯 Rust Kafka 协议客户端（Redpanda / Kafka），无 librdkafka

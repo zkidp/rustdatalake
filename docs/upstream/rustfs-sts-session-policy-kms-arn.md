@@ -1,6 +1,6 @@
 # Upstream Issue Draft: `rustfs/rustfs` — STS `AssumeRole` rejects standard AWS KMS ARNs (`arn:aws:kms:<region>:<account>:key/*`) in session policies
 
-> **Status:** Draft only — do NOT post automatically. For developer review before submitting to `rustfs/rustfs`.
+> **Status:** Submitted 2026-12-10 as [rustfs/rustfs#10245](https://github.com/rustfs/rustfs/issues/10245) (with an added `curl --aws-sigv4` reproduction verified on `rdl-dev3`: the standard KMS ARN returns 400, `arn:aws:kms:::key/*` returns 200).
 > **Deduplication check date:** 2026-12-10 (checked `gh search issues "arn:aws:kms"` and `"session policy"` against `rustfs/rustfs`; latest release is `1.0.7` and the issue still reproduces on `main` at `78dcb21dbffca672bfa504c7b269738db5c0207e`).
 
 ---

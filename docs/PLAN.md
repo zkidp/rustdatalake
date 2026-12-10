@@ -42,7 +42,7 @@
 |  | T34 RisingWave 实现 | T33 | 代理 | `r/direct-default`、`r/direct-tuned`、`r/redis` |
 |  | T35 Spark 基线 | T33 | 代理 | `j/default`、`j/tuned`、`j/tuned-kafka` |
 |  | T36 Flink 基线 | T33 | 代理 | `f/default`、`f/tuned`、`f/tuned-kafka` |
-|  | T37 正式运行与报告 | T34、T35、T36 | 代理在 `rdl-dev2` 上运行 | 卡待写 |
+|  | T37 正式运行与报告 | T34、T35、T36 | 代理在测试机 `rdl-dev3` 上运行（8 vCPU；2026-12-20 前完成并归档） | 卡待写 |
 |  | T38 银行批量 SF10 关联修复 | T29 | 代理在 `rdl-dev` 上运行 | 扫描算子统计信息、`r/joins` 组、`bank_jobs.csv` 修复；SF10 下 R 跑完 12/12 并与 J 对比 |
 | **M10 企业平台对标** | E 企业平台对标设计 | 无 | 协调者写设计 | [`docs/ENTERPRISE.md`](ENTERPRISE.md)：与 Databricks、Snowflake、AWS、Fabric 的 Iceberg 互通（E1）和托管服务成本对比（E2）；拆为 T39–T42 |
 |  | T39 通用 Iceberg REST catalog 连接 | 无 | 代理 | OAuth2/token/请求头、凭据下发不改写地址、ADLS 与 GCS、SigV4 查重与方案 |
@@ -141,11 +141,11 @@ graph LR
 | T26 | 已合并：README 改为英文为主（附基准结论表、已知限制、上游贡献），新增 `README_ZH.md`、`CHANGELOG.md`，版本 1.0.0。发现 `rdl --version` 不可用，已转入 T25 | [#26](https://github.com/zkidp/rustdatalake/pull/26) `9349ae6` | [T26](reports/T26.md) |
 | T29 | 已合并（本机 SF1）：五组 360 次比对全部 MATCH；每日作业热轮中位数 R 22.1 s、M 20.1 s、J tuned 76.6 s、J default 114.4 s，CPU 约为 J tuned 的 20%；P9（大表关联）占作业 41–51%，DataFusion hash join 内存涨约 3 GiB，DataFusion 54 的 hash join 不能落盘（apache/datafusion#24768），SF1 未触及 `r/spill` 上限。本机 SF10 已跑（#33）：J 两组 84/84 MATCH，J tuned 热作业 481.7 s；R default、M 在 P2、P9 被 cgroup OOM 杀掉，`r/spill` 在 P2、P9、P12 报 `ResourcesExhausted`（21 次中 3 次卡到 600 s 超时），根因是 hash join 构建侧不能落盘；能跑完的 10 条 R 为 J tuned 的 0.82 倍（SF1 为 0.26 倍）；datafusion#24768 评论草稿就绪未发 | [#32](https://github.com/zkidp/rustdatalake/pull/32) `a699882`、[#33](https://github.com/zkidp/rustdatalake/pull/33) `31bd648` | [T29](reports/T29.md) |
 | T30 | 设计已写（[FRAUD.md](FRAUD.md)，2026-12-09）。已定：消息队列 Redpanda 为主、Kafka 整栈对照；JVM 基线含 Spark 与 Flink；数据用自带发生器加 Sparkov（反欺诈）、IBM AML（反洗钱）回放。正式结果在新测试机 `rdl-dev2` 上跑（是否临时升到 8 vCPU 待定）。拆为 T33–T37 | — | — |
-| T33 | 进行中：代理会话达到额度上限后暂停，本地有 WIP 提交，未推送；Redis 键改为 String JSON + DEL（开发者决定） | — | — |
+| T33 | 已合并（部分完成）：`rdl-fraud` crate、`bench/fraud/CONTRACT.md`（Redis 改为字符串键 + JSON 值，主题单分区、告警按 offset 首次成立）、判定服务、开环发生器、一致性检查、`ref`/`ref-kafka` 组；XGBoost 纯 Rust 推理与 Python 逐位相同；`it_fraud_ref` W1/W2 全部 MATCH。**未验证：** Sparkov、IBM AML 回放和 Sparkov 正式模型（数据集未下载）。RisingWave Redis sink 上游反馈已提交（#27037 评论、#28364） | [#37](https://github.com/zkidp/rustdatalake/pull/37) `fa1c676` | [T33](reports/T33.md) |
 | T34 | 卡已写（[T34](tasks/T34-fraud-risingwave.md)），等 T33 | — | — |
 | T35 | 卡已写（[T35](tasks/T35-fraud-spark.md)），等 T33 | — | — |
 | T36 | 卡已写（[T36](tasks/T36-fraud-flink.md)），等 T33 | — | — |
-| T38 | 卡已写（[T38](tasks/T38-bank-sf10-joins.md)），待派发。先核实 `ParallelIcebergScanExec` 缺统计信息是否导致构建侧选错 | — | — |
+| T38 | 已合并：根因是 `ParallelIcebergScanExec` 不报统计信息，hash join 构建侧落在事实表；补上行数、字节数和列 min/max/null_count 后，SF10 三组 R/M 全部 84/84 MATCH、无 OOM、无落盘。SF10 热作业 R default 155.1 s（J tuned 的 0.32 倍，CPU 0.23 倍，峰值内存 0.28 倍），M 139.5 s；`r/joins`（Fair 0.6、4 分区）206.9 s，不建议设为 `rdl sql` 默认。DataFusion hash-join 落盘评论草稿撤下；`FairSpillPool` 用满时 RepartitionExec 死锁对应 datafusion#24883（56.0.0 修复），建议另开卡升级 DataFusion 56 | [#36](https://github.com/zkidp/rustdatalake/pull/36) `78ff036` | [T38](reports/T38.md) |
 | E（企业对标） | 设计已写（[ENTERPRISE.md](ENTERPRISE.md)，2026-12-10），待开发者确定云与区域、账号与预算、是否公开等 7 项；T39 不需要账号 | — | — |
 | T39 | 卡已写（[T39](tasks/T39-rest-catalog.md)），待派发。`local` 模式不变；新增 `rest` 模式（OAuth2/token/请求头），本地用 Polaris 测试；启用 ADLS、GCS；SigV4 只调研 | — | — |
 | T19 | 已合并（分帧解析；60 次 Q21 未复现，J 栈双配置 132/132 MATCH） | [#16](https://github.com/zkidp/rustdatalake/pull/16) | [T19](reports/T19.md) |

@@ -12,7 +12,7 @@ use tokio::process::{Child, Command};
 use crate::{
     BenchError,
     adapter::from_arrow_batches,
-    bank::{self, SpillConfig},
+    bank::{self, SessionOptions, SpillConfig},
     compare::ResultSet,
     plan::StackKind,
     profile::ServiceLimit,
@@ -41,9 +41,12 @@ pub struct WorkerSchedule {
 pub struct BankWorkerOptions {
     /// Ledger day the job describes (90 = base day, 91 = incremental day).
     pub as_of_day: u32,
-    /// `r/spill`: bounded memory pool and spill directory.
+    /// `r/spill`, `r/joins`: bounded memory pool and spill directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillConfig>,
+    /// `r/joins`: planner options (`target_partitions`, `prefer_hash_join`).
+    #[serde(default, skip_serializing_if = "SessionOptions::is_empty")]
+    pub session: SessionOptions,
 }
 
 /// NDJSON event streamed by `rdl bench-worker` on stdout.
@@ -75,6 +78,13 @@ pub enum WorkerEvent {
         round: u32,
         qid: u8,
     },
+    /// Bank workload only: physical plan with operator statistics, emitted after planning and
+    /// before execution (so it survives a worker that is killed while executing).
+    QueryPlan {
+        round: u32,
+        qid: u8,
+        plan: String,
+    },
     /// Bank workload only: executed-plan metrics of the query just reported.
     QueryMetrics {
         round: u32,
@@ -82,6 +92,9 @@ pub enum WorkerEvent {
         spill_count: u64,
         spilled_bytes: u64,
         joins: String,
+        /// Executed plan with statistics and metrics (`EXPLAIN ANALYZE` view).
+        #[serde(default)]
+        analyzed_plan: Option<String>,
     },
     RoundEnd {
         round: u32,
@@ -116,6 +129,9 @@ where
     if let Some(spill) = schedule.bank.as_ref().and_then(|b| b.spill.as_ref()) {
         ctx = bank::with_spill(&ctx, spill)?;
     }
+    if let Some(bank_options) = &schedule.bank {
+        ctx = bank::with_session_options(&ctx, &bank_options.session)?;
+    }
     let target_partitions = ctx.state().config().target_partitions();
     let available_parallelism = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -148,6 +164,7 @@ where
                     qid,
                     bank_options.as_of_day,
                     query_timeout,
+                    &mut emit,
                 )
                 .await;
                 emit(&event)?;
@@ -172,14 +189,19 @@ where
 /// Execute one bank step and return its `Query` event plus a `QueryMetrics` event. P8 is the
 /// write-back: its result is the number of rows the insert added to `bank.pnl_daily` for the
 /// as-of date (counted before and after, outside the timed section).
-async fn execute_bank_worker_query(
+#[allow(clippy::too_many_arguments)]
+async fn execute_bank_worker_query<F>(
     ctx: &rdl_sql::SessionContext,
     queries_dir: &Path,
     round: u32,
     qid: u8,
     as_of_day: u32,
     query_timeout: Duration,
-) -> (WorkerEvent, Option<WorkerEvent>) {
+    emit: &mut F,
+) -> (WorkerEvent, Option<WorkerEvent>)
+where
+    F: FnMut(&WorkerEvent) -> Result<(), BenchError>,
+{
     let failed = |wall_ms: f64, error: String| {
         (
             WorkerEvent::Query {
@@ -224,7 +246,16 @@ async fn execute_bank_worker_query(
     };
 
     let wall_t0 = Instant::now();
-    let outcome = tokio::time::timeout(query_timeout, bank::execute_with_metrics(ctx, &sql)).await;
+    let on_plan = |plan: &std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>| {
+        // Best effort: a lost plan line must not fail the query.
+        let _ = emit(&WorkerEvent::QueryPlan {
+            round,
+            qid,
+            plan: bank::plan_with_statistics(plan),
+        });
+    };
+    let outcome =
+        tokio::time::timeout(query_timeout, bank::execute_observed(ctx, &sql, on_plan)).await;
     let wall_ms = wall_t0.elapsed().as_secs_f64() * 1_000.0;
     let exec = match outcome {
         Err(_) => {
@@ -242,6 +273,7 @@ async fn execute_bank_worker_query(
         spill_count: exec.spill_count,
         spilled_bytes: exec.spilled_bytes,
         joins: exec.joins.clone(),
+        analyzed_plan: Some(exec.analyzed_plan.clone()),
     };
     let result_set = match before {
         Some(before) => {

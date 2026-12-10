@@ -1,0 +1,28 @@
+[package]
+name = "rdl-fraud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+csv = "1.4.0"
+hdrhistogram = "7.5.4"
+rand = { version = "0.9.5", default-features = false, features = ["std", "std_rng"] }
+rand_chacha = "0.9.0"
+rdl-bench = { path = "../rdl-bench" }
+redis = { version = "1.8.4", default-features = false, features = ["tokio-comp"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+rskafka = { version = "0.6.0", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = "0.7.19"
+toml = "0.9"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["test-util"] }

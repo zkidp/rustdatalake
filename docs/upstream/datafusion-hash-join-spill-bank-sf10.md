@@ -3,7 +3,9 @@
 > **开发者说明**
 > - **上游仓库：** `apache/datafusion`
 > - **提交入口：** 在史诗 [apache/datafusion#24768](https://github.com/apache/datafusion/issues/24768)（`[EPIC] Spilling Hash Join — run any join in a bounded memory budget`）下评论。
-> - **查重结论：** **草稿就绪（评论）**。上游已有史诗跟踪这个问题，并附设计文档（计划提供默认关闭的 `enable_hash_join_spilling`）。截至 2026-12-09，该史诗仍开放，DataFusion 54.2.0 的 `HashJoinExec` 仍不能落盘，所以不新开 issue，只补充一个真实负载的数据点。
+> - **状态（T38，2026-12-10）：** **不提交。** T38 查明 T29 的失败主要是本项目自己的缺陷：`ParallelIcebergScanExec` 不报告统计信息，DataFusion 把事实表放到了 hash join 的构建侧（P12 在 5,843 万行上建 4–5 GB 的哈希表，探测侧只有 120–450 行）。补上行数、字节数和列 min/max 后，P2、P9、P12 在 SF10 的 8 GiB 容器内全部跑完，最大的构建侧是 407 MB，不需要落盘。下面的评论草稿把我们自己的问题当成了上游数据点，**不能提交**，只保留作记录。详见 `docs/reports/T38.md`。
+> - **T38 顺带确认的上游问题（都已有 issue，不新起草）：** 内存池用满时查询永久卡住、CPU 0%，与 [apache/datafusion#24883](https://github.com/apache/datafusion/issues/24883) 一致，修复 [#24891](https://github.com/apache/datafusion/pull/24891) 在 56.0.0（54.2.0、55.x 没有）；sort-merge join 4 分区下 `Too many open files`，很可能是 [#22848](https://github.com/apache/datafusion/issues/22848)（55.0.0 起可选 `datafusion.runtime.max_spill_merge_fan_in`）。
+> - **原查重结论（T29）：** 草稿就绪（评论）。上游已有史诗跟踪这个问题，并附设计文档（计划提供默认关闭的 `enable_hash_join_spilling`）。截至 2026-12-09，该史诗仍开放，DataFusion 54.2.0 的 `HashJoinExec` 仍不能落盘，所以不新开 issue，只补充一个真实负载的数据点。
 > - **来源任务：** T29 第 2 阶段（本机 SF10），结果见 `docs/reports/T29.md` 的“本机 SF10”一节。
 > - **补充价值：**
 >   1. 史诗正文用的是合成的两表关联。这里补充一个多关联批量作业，在同一份数据、同一个 8 GiB 容器内的三种失败表现：不设内存池时被 cgroup 杀掉；设 `FairSpillPool` 时报 `ResourcesExhausted`；设内存池时偶尔卡到超时。
@@ -12,7 +14,7 @@
 
 ---
 
-## Comment Draft for `apache/datafusion#24768`
+## Comment Draft for `apache/datafusion#24768`（已撤下，不提交）
 
 ```markdown
 Adding a data point from a multi-join batch workload (synthetic bank general ledger, one "daily P&L" job of 12 SQL statements), in case it helps prioritise or validate the design.

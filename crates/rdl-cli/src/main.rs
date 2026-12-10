@@ -6,6 +6,7 @@ use rdl_init::{InitError, S3HealthPath, StepOutcome};
 
 mod bench;
 mod compaction;
+mod fraud;
 mod lifecycle;
 mod migrate;
 mod seed;

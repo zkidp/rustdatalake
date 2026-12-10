@@ -13,6 +13,18 @@
 
 开工前先读 `docs/FRAUD.md` 和 `bench/fraud/CONTRACT.md`。**契约是唯一依据**：分桶、去重和告警的结果必须与契约中的参考实现逐行一致。
 
+> **T33 合并后的契约要点（2026-12-10，协调者补充；与本卡其他文字冲突时以 `bench/fraud/CONTRACT.md` 为准）：**
+> - **Redis 格式已改：** 不是哈希 + TTL，而是每行一个**字符串键**、值为整行 JSON（`w1:{a}:{b}`、`w1d:{a}:{day}`、`w2:{a}:{h}`、`w2d:{a}:{day}`），整行 upsert。能设 TTL 的引擎用 `SET … EX`（4200 / 172800 / 90000 / 172800 秒）；RisingWave 用时间过滤产生撤回，由 sink 发 `DEL`。W2 也要写 Redis（`w2:`、`w2d:`），一致性检查会比较。
+> - **保留期：** 真正的要求是“至少保留最近 1 小时的桶”，检查器只比较这个范围。
+> - **主题都是 1 个分区**，offset 顺序就是全序；告警“首次成立”按 `transfer` 主题的 offset 顺序判定，不按事件时间。引擎不得自行创建主题或改分区数。契约 §6 给了 RisingWave / Spark / Flink 各自的可行实现。
+> - **告警消息**除 `trigger_event_time` 外还要带 `trigger_transfer_id`。
+> - **迟到：** 参考实现迟到数大于 0 时该档记为 `LATE`，不算通过；正常运行时为 0。
+> - **组挂接：** 新组按 `bench/fraud/groups/<组>/group.toml` 的约定接入（broker、特征存储、compose、服务、就绪检查、setup），参考 `ref` 和 `ref-kafka`；方案 B 直接复用公共 compose 里的 `kafka` 服务。
+> - **机器：** 开发在 `rdl-dev2`（开发机，4 vCPU：被测栈 `0,2`、压测 `1,3`）；需要 8 vCPU 的集成测试可在测试机 `rdl-dev3` 上做（被测栈 `0,1,4,5`、压测 `2,3,6,7`，到 2026-12-20 为止）。正式结果在 T37 统一在 `rdl-dev3` 上跑，本卡产出的时延数字只作冒烟，不作结论。
+> - **为 T37 做准备：** 新增 `bench/fraud/profiles/rdl-dev3.toml`（以 `rdl-dev2.toml` 预留的 8 vCPU 划分为准）由第一个用到它的引擎卡加上，其他卡复用。
+> - **集成测试**加进 AGENTS.md 手动测试列表的同时，也要加进 `.github/workflows/ci.yml` 的 `--skip` 列表（两处保持一致）。
+
+
 开发者 2026-12-09 确定加入 Flink 基线。Flink 是逐条处理的流式引擎，新鲜度预计远好于 Spark 微批，可能接近 RisingWave。这是要测的结论之一，照实记录。
 
 ## 第 1 步：选定版本
