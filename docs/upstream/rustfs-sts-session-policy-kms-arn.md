@@ -135,10 +135,10 @@ And in `TryFrom<&str> for Resource`:
 
 ---
 
-## PR 准备（T43，2026-12-11）
+## PR 准备与提交（T43，2026-12-11 / 2026-12-12）
 
-- **上游现状核对：** 截至 2026-12-11，[rustfs/rustfs#10245](https://github.com/rustfs/rustfs/issues/10245) 仍为 `OPEN`（0 条评论、无关联 PR；`loverustfs` 机器人自动贴 `S-reproducing` 并指派），`origin/main`（`9ce140a8`）上 `crates/policy/src/policy/resource.rs` 仍只接受 `arn:aws:kms:::`。
-- **本地分支与提交：** `rdl-dev2:~/work/upstream/rustfs`，分支 `fix/kms-arn-session-policy`，基于 `9ce140a8ba97036654dbcef8c0eeb5dcd5e11e06`，提交 `8055b9eebf86560a3b0adae515652fa53346a715`（`fix(policy): accept standard six-part AWS KMS ARNs`）。未 fork、未推送、未开 PR、未在 GitHub 留言。
+- **上游现状核对：** 截至 2026-12-12 提交 PR 前，[rustfs/rustfs#10245](https://github.com/rustfs/rustfs/issues/10245) 仍为 `OPEN`（0 条评论、无关联 PR；`loverustfs` 机器人自动贴 `S-reproducing` 并指派），`origin/main`（`9ce140a8`）上 `crates/policy/src/policy/resource.rs` 仍只接受 `arn:aws:kms:::`。
+- **分支与上游 PR：** `rdl-dev2:~/work/upstream/rustfs` 本地分支 `fix/kms-arn-session-policy`（基于 `9ce140a8ba97036654dbcef8c0eeb5dcd5e11e06`，提交 `8055b9eebf86560a3b0adae515652fa53346a715` `fix(policy): accept standard six-part AWS KMS ARNs`），已于 2026-12-12 推送至 `zkidp/rustfs:fix/kms-arn-session-policy` 并提交上游 PR [rustfs/rustfs#10309](https://github.com/rustfs/rustfs/pull/10309)（`OPEN`、`MERGEABLE`，待开发者签署 CLA 及维护者评审）。
 - **实现取舍：** 在 `crates/policy/src/policy/resource.rs` 新增 `parse_kms_arn_suffix`（配合 `kms_region_is_valid`、`kms_account_is_valid`），接受 `aws` / `aws-cn` / `aws-us-gov` 三个分区的六段式 KMS ARN（region、account 可为空、`*` 或合法具体/通配值；保留含 `:` 的策略变量如 `key/${aws:username}`），校验通过后丢弃 partition/region/account，归约为 `Resource::Kms(suffix)` 并按规范前缀 `arn:aws:kms:::` 序列化。与请求侧 `RequestedKmsKey::parse` 保持一致，不改动 `pub enum Resource` 与策略匹配语义。同时更新 `docs/operations/kms-per-key-authorization.md`。
 - **验证：**
   - `rustfs-policy`：修复前 17 项新增用例失败（`InvalidResource("unknown", ...)`），修复后 `cargo fmt --all --check`、`cargo clippy -p rustfs-policy --all-targets -- -D warnings` 与全量 `cargo test -p rustfs-policy`（806 单测 + 9 proptest + 53 `policy_is_allowed` + 3 `bucket_iam_authz_matrix` + 7 `quantified_negation`）全部通过；
