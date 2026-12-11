@@ -302,4 +302,43 @@ mod tests {
         assert_eq!(g.store_url(), "pg://root@127.0.0.1:4566/dev");
         Ok(())
     }
+
+    #[test]
+    fn revision_2_and_3_profiles_parse() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let l1 = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-cache-l1"))?;
+        assert_eq!(
+            l1.memory.get("rw_compute").map(String::as_str),
+            Some("2176m")
+        );
+        assert_eq!(
+            l1.memory.get("rw_compute_bytes").map(String::as_str),
+            Some("2147483648")
+        );
+        assert_eq!(
+            l1.memory.get("rw_block_cache_mb").map(String::as_str),
+            Some("640")
+        );
+        let l2 = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-cache-l2"))?;
+        assert_eq!(
+            l2.memory.get("rw_compute").map(String::as_str),
+            Some("3328m")
+        );
+        assert_eq!(
+            l2.memory.get("rw_compute_bytes").map(String::as_str),
+            Some("3355443200")
+        );
+        assert_eq!(
+            l2.memory.get("rw_block_cache_mb").map(String::as_str),
+            Some("1792")
+        );
+        let rfs = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-rustfs"))?;
+        assert_eq!(
+            rfs.memory.get("rw_rustfs").map(String::as_str),
+            Some("1536m")
+        );
+        assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, 250);
+        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, 4);
+        Ok(())
+    }
 }

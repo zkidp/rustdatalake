@@ -833,6 +833,15 @@ async fn run_tier(
 
         // Resource sampling: every container of the compose project plus host processes.
         let (kind, targets) = discover_containers(COMPOSE_PROJECT)?;
+        inspect_risingwave_compute_startup(&targets, c.tier_dir).await?;
+        let rustfs_cgroup = targets
+            .iter()
+            .find(|t| t.service == "rustfs")
+            .and_then(|t| t.cgroup_dir.clone());
+        let rw_compute_id = targets
+            .iter()
+            .find(|t| t.service == "risingwave-compute")
+            .map(|t| t.container_id.clone());
         *sampler_kind = kind.as_str().into();
         let handle = PhaseSamplingHandle::start_labeled(
             ResourceSampler::new(kind, targets),
@@ -885,6 +894,28 @@ async fn run_tier(
             clk_tck: clk_tck(),
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        let extra_started = Instant::now();
+        let rustfs_task = rustfs_cgroup.map(|cg_dir| {
+            let stop_n = stop_notify.clone();
+            let csv_path = c.tier_dir.join("rustfs_cgroup.csv");
+            tokio::spawn(async move {
+                sample_rustfs_cgroup_loop(&cg_dir, &csv_path, extra_started, stop_n).await;
+            })
+        });
+        let rw_prom_url = match rw_compute_id {
+            Some(cid) => inspect_container_ip(&cid)
+                .await
+                .map(|ip| format!("http://{ip}:1222/metrics")),
+            None => None,
+        };
+        let rw_prom_task = rw_prom_url.map(|url| {
+            let stop_n = stop_notify.clone();
+            let prom_dir = c.tier_dir.join("rw_prom");
+            tokio::spawn(async move {
+                scrape_rw_prom_loop(&url, &prom_dir, extra_started, stop_n).await;
+            })
+        });
         let proc_task = {
             let (stop, samples, gname, rate) = (
                 stop.clone(),
@@ -987,7 +1018,14 @@ async fn run_tier(
         write_json(&c.tier_dir.join("check.json"), &outcome)?;
 
         stop.store(true, Ordering::SeqCst);
+        stop_notify.notify_waiters();
         let _ = proc_task.await;
+        if let Some(t) = rustfs_task {
+            let _ = t.await;
+        }
+        if let Some(t) = rw_prom_task {
+            let _ = t.await;
+        }
         let container_samples = handle.stop().await;
         if let Ok(mut s) = samples.lock() {
             s.extend(container_samples);
@@ -1105,6 +1143,230 @@ async fn run_tier(
         stop_child(child, name).await;
     }
     result
+}
+
+/// Capture `risingwave-compute` startup logs into `rw_compute_startup.log` and abort if
+/// RisingWave rejected any configured memory/cache settings (T37 Revision 3).
+async fn inspect_risingwave_compute_startup(
+    targets: &[rdl_bench::sampler::ContainerTarget],
+    tier_dir: &Path,
+) -> Result<()> {
+    let Some(rw) = targets.iter().find(|t| t.service == "risingwave-compute") else {
+        return Ok(());
+    };
+    let out = Command::new("docker")
+        .args(["logs", &rw.container_id])
+        .output()
+        .await
+        .map_err(|e| FraudError::Command {
+            command: "docker logs risingwave-compute".into(),
+            message: e.to_string(),
+        })?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::write(tier_dir.join("rw_compute_startup.log"), &text);
+    if has_ignored_risingwave_configs(&text) {
+        return Err(FraudError::Config(
+            "risingwave-compute logged \"These configs will be ignored\"; voiding run per Revision 3"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn has_ignored_risingwave_configs(logs: &str) -> bool {
+    logs.contains("These configs will be ignored")
+}
+
+async fn inspect_container_ip(container_id: &str) -> Option<String> {
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}",
+            container_id,
+        ])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_cgroup_kv(content: &str) -> BTreeMap<&str, u64> {
+    let mut out = BTreeMap::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(k), Some(v)) = (parts.next(), parts.next())
+            && let Ok(n) = v.parse::<u64>()
+        {
+            out.insert(k, n);
+        }
+    }
+    out
+}
+
+fn format_rustfs_cgroup_row(
+    ts: &str,
+    elapsed_s: u64,
+    mem_current: u64,
+    stat_text: &str,
+    events_text: &str,
+) -> String {
+    let stat = parse_cgroup_kv(stat_text);
+    let events = parse_cgroup_kv(events_text);
+    let get = |m: &BTreeMap<&str, u64>, k: &str| m.get(k).copied().unwrap_or(0);
+    format!(
+        "{ts},{elapsed_s},{mem_current},{},{},{},{},{},{}\n",
+        get(&stat, "anon"),
+        get(&stat, "file"),
+        get(&events, "high"),
+        get(&events, "max"),
+        get(&events, "oom"),
+        get(&events, "oom_kill"),
+    )
+}
+
+fn append_rustfs_cgroup_sample(cg_dir: &Path, csv_path: &Path, elapsed_s: u64) {
+    use std::io::Write;
+    let Ok(cur_s) = std::fs::read_to_string(cg_dir.join("memory.current")) else {
+        return;
+    };
+    let Ok(cur) = cur_s.trim().parse::<u64>() else {
+        return;
+    };
+    let stat_s = std::fs::read_to_string(cg_dir.join("memory.stat")).unwrap_or_default();
+    let events_s = std::fs::read_to_string(cg_dir.join("memory.events")).unwrap_or_default();
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let row = format_rustfs_cgroup_row(&ts, elapsed_s, cur, &stat_s, &events_s);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(csv_path)
+    {
+        let _ = f.write_all(row.as_bytes());
+    }
+}
+
+async fn sample_rustfs_cgroup_loop(
+    cg_dir: &Path,
+    csv_path: &Path,
+    started: Instant,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let _ = std::fs::write(
+        csv_path,
+        "ts,elapsed_s,mem_current,anon,file,high,max,oom,oom_kill\n",
+    );
+    loop {
+        append_rustfs_cgroup_sample(cg_dir, csv_path, started.elapsed().as_secs());
+        tokio::select! {
+            _ = stop.notified() => {
+                append_rustfs_cgroup_sample(cg_dir, csv_path, started.elapsed().as_secs());
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    }
+}
+
+fn filter_risingwave_prom_metrics(body: &str) -> String {
+    const PREFIXES: [&str; 4] = ["state_store_", "object_store_", "storage_", "hummock_"];
+    let matches_prefix = |name: &str| PREFIXES.iter().any(|p| name.starts_with(p));
+    let mut out = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let metric_name = if let Some(rest) = trimmed.strip_prefix("# HELP ") {
+            rest.split_whitespace().next().unwrap_or("")
+        } else if let Some(rest) = trimmed.strip_prefix("# TYPE ") {
+            rest.split_whitespace().next().unwrap_or("")
+        } else if trimmed.starts_with('#') {
+            ""
+        } else {
+            trimmed.split(['{', ' ', '\t']).next().unwrap_or("")
+        };
+        if matches_prefix(metric_name) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn scrape_rw_prom_once(
+    client: &reqwest::Client,
+    url: &str,
+    prom_dir: &Path,
+    elapsed_s: u64,
+    full_name: Option<&str>,
+) {
+    let Ok(resp) = client.get(url).send().await else {
+        return;
+    };
+    let Ok(body) = resp.text().await else {
+        return;
+    };
+    if let Some(fname) = full_name {
+        let _ = std::fs::write(prom_dir.join(fname), &body);
+    }
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let filtered = filter_risingwave_prom_metrics(&body);
+    let content = format!("# ts={ts} elapsed_s={elapsed_s}\n{filtered}");
+    let _ = std::fs::write(prom_dir.join(format!("prom_{elapsed_s:04}.txt")), content);
+}
+
+async fn scrape_rw_prom_loop(
+    url: &str,
+    prom_dir: &Path,
+    started: Instant,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let _ = std::fs::create_dir_all(prom_dir);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    let mut first = true;
+    loop {
+        let elapsed_s = started.elapsed().as_secs();
+        let full = if first {
+            first = false;
+            Some("prom_first_full.txt")
+        } else {
+            None
+        };
+        scrape_rw_prom_once(&client, url, prom_dir, elapsed_s, full).await;
+        tokio::select! {
+            _ = stop.notified() => {
+                scrape_rw_prom_once(
+                    &client,
+                    url,
+                    prom_dir,
+                    started.elapsed().as_secs(),
+                    Some("prom_last_full.txt"),
+                )
+                .await;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+    }
 }
 
 /// Parse `flink_metrics_latest.json` (written by `FlinkMetricsSampler`) for checkpoint counts.
@@ -2110,5 +2372,36 @@ mod tests {
         use crate::config::BrokerKind;
         assert_eq!(BrokerKind::Redpanda.service(), "redpanda");
         assert_eq!(BrokerKind::Kafka.service(), "kafka");
+    }
+
+    #[test]
+    fn parses_rustfs_cgroup_and_risingwave_prom_helpers() {
+        let row = format_rustfs_cgroup_row(
+            "2026-12-12T00:00:00.000Z",
+            10,
+            805_306_368,
+            "anon 12345\nfile 67890\nanon_thp 999\n",
+            "low 0\nhigh 4\nmax 12\noom 1\noom_kill 0\n",
+        );
+        assert_eq!(
+            row,
+            "2026-12-12T00:00:00.000Z,10,805306368,12345,67890,4,12,1,0\n"
+        );
+        assert!(has_ignored_risingwave_configs(
+            "WARN rw: These configs will be ignored because ..."
+        ));
+        assert!(!has_ignored_risingwave_configs("INFO rw: compute ready"));
+
+        let prom = concat!(
+            "# HELP state_store_block_cache_usage_ratio Block cache usage\n",
+            "# TYPE state_store_block_cache_usage_ratio gauge\n",
+            "state_store_block_cache_usage_ratio{node=\"1\"} 0.87\n",
+            "object_store_read_bytes{type=\"s3\"} 1048576\n",
+            "unrelated_metric{a=\"b\"} 42\n",
+        );
+        let filtered = filter_risingwave_prom_metrics(prom);
+        assert!(filtered.contains("state_store_block_cache_usage_ratio{node=\"1\"} 0.87"));
+        assert!(filtered.contains("object_store_read_bytes{type=\"s3\"} 1048576"));
+        assert!(!filtered.contains("unrelated_metric"));
     }
 }
