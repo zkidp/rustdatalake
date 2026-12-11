@@ -66,6 +66,29 @@ T33–T36 已经实现并冒烟了 9 个组：
 
 **时间：** 本次停止加修改约占半天，12 月 17 日的检查点不变。
 
+## 修订 2（2026-12-11，协调者，开发者批准）：`r-redis` 的 RustFS 内存对照
+
+**更正上一份修订的诊断。** 重新标定（`step0_calibration_v2`）中，候选 B 的两次运行都是 **RustFS 容器 OOM 被杀**（`exit_code 137`、`oom_killed: true`，上限 768 MiB），RisingWave 失去状态存储后停住，不是单纯处理落后。正式档位（参数 A）中 RustFS 没有被杀，但 `memory.current` 一直在 767–768 MiB，也就是顶在上限；这个值包含页缓存，所以还不能断定它拖慢了 RisingWave。第一次标定的 B、C 没有留下 OOM 证据，原因记为未知。
+
+**目的：** 查明 RustFS 的 768 MiB 上限是否压低了 `r-redis` 的结果。这是**敏感性对照**，不替换主结果。
+
+**什么时候跑：** 优先级 1 的四个组全部跑完之后、优先级 2 之前。不要中断正在跑的档位。总时间上限 4 小时，到时停下，照实记录。
+
+**怎么跑：**
+1. 新增 `bench/fraud/profiles/rdl-dev3-rustfs.toml`：复制 `rdl-dev3.toml`，只把 `rw_rustfs` 改成 `1536m`。不改 `rdl-dev3.toml`，也不改组的 compose。
+2. **选参数：** 用新 profile 跑候选 A（250 ms / 4）和 B（250 ms / 1），每个跑 W1 1000 和 W2 500，正式窗口（预热 300 秒、测量 600 秒）。选定规则同修订 1。
+3. **逐档推进：** 用选中的参数，按第 1 步的规则跑 W1 和 W2。第 2 点已跑过的档位不重跑。
+4. **同预算复核（只在第 3 点比主结果更好时跑）：** “更好”指最高可持续档位提高，或 W1 1000 的新鲜度 p99 下降 20% 以上。这时再建 `rdl-dev3-rustfs-neutral.toml`，保持 R 栈总上限 6144 MiB 不变：`rw_rustfs = "1152m"`、`rw_rdl_compactor = "256m"`、`rw_lakekeeper = "256m"`。只跑 W1 和 W2 各两档：主结果的最高可持续档，以及它的上一档。
+5. 输出放 `~/results/T37/sensitivity_rustfs/`，同样归档到 NAS。
+
+**额外采样：** 每 10 秒记录 RustFS 容器 cgroup 的 `memory.stat`（`anon`、`file`）和 `memory.events`（`max`、`oom`、`oom_kill`），用来区分页缓存和真正的内存压力。每档结束记录各容器的 `oom_killed`。
+
+**报告要求：**
+- 主结果（768 MiB）和对照分开列表，图表只用主结果，对照在图下注明。
+- 写明三个栈配置的内存上限总和：R 6144 MiB（对照 6912 MiB），Flink、Spark 各 5888 MiB（都不含消息队列和 Redis）；同时列出实测峰值。
+- 对照没有改善时，直接写“RustFS 内存不是瓶颈”。
+- 任何档位出现 OOM，都要写明是哪个容器；不得写成“处理落后”。
+
 ## 第 0 步：RisingWave 调优参数在 `rdl-dev3` 上重新标定（最多 1.5 小时）
 
 T34 的 `barrier_interval_ms = 250`、`checkpoint_frequency = 4` 是在 `rdl-dev2` 单物理核上选的：当时 100 ms barrier 会排队。而 Spark 和 Flink 的调优参数是在 `rdl-dev3` 上验证的。为了让三个引擎的调优组都在同一台机器上标定，只对 RisingWave 的这两项做一次预先约定的小范围标定：
