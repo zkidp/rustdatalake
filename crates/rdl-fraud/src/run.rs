@@ -1558,7 +1558,20 @@ async fn query_lakekeeper_table(
     Ok((Some(0), Some(0), format!("snapshot_id={cur_id} missing")))
 }
 
-async fn discover_hms_network() -> Option<String> {
+fn parse_docker_network_ip(inspect_out: &str) -> Option<(String, String)> {
+    inspect_out.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let net = parts.next()?.trim();
+        let ip = parts.next()?.trim();
+        if net.is_empty() || ip.is_empty() {
+            None
+        } else {
+            Some((net.to_owned(), ip.to_owned()))
+        }
+    })
+}
+
+async fn discover_hms_endpoint() -> Option<(String, String)> {
     let mut ps = Command::new("docker");
     ps.args([
         "ps",
@@ -1577,13 +1590,13 @@ async fn discover_hms_network() -> Option<String> {
     insp.args([
         "inspect",
         "-f",
-        "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+        "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}\n{{end}}",
         &cid,
     ]);
     let nets = run_checked(insp, "docker inspect hive-metastore")
         .await
         .ok()?;
-    nets.split_whitespace().next().map(str::to_owned)
+    parse_docker_network_ip(&nets)
 }
 
 async fn verify_lakehouse(
@@ -1655,8 +1668,8 @@ async fn verify_lakehouse(
     } else {
         "lake".into()
     };
-    let j_net = if group.starts_with("j-") {
-        discover_hms_network().await
+    let j_hms = if group.starts_with("j-") {
+        discover_hms_endpoint().await
     } else {
         None
     };
@@ -1744,15 +1757,17 @@ async fn verify_lakehouse(
                 }
             }
         } else if group.starts_with("j-") {
-            if let Some(net) = &j_net {
+            if let Some((net, hms_ip)) = &j_hms {
                 let mut c = Command::new("docker");
                 c.args([
                     "run",
                     "--rm",
                     "--network",
                     net,
+                    "--add-host",
+                    &format!("hms.local:{hms_ip}"),
                     "-e",
-                    "RDL_FLINK_HMS_URI=thrift://hive-metastore:9083",
+                    "RDL_FLINK_HMS_URI=thrift://hms.local:9083",
                     "-e",
                     "RDL_FLINK_S3_ENDPOINT=http://minio:9000",
                     "-e",
@@ -2403,5 +2418,11 @@ mod tests {
         assert!(filtered.contains("state_store_block_cache_usage_ratio{node=\"1\"} 0.87"));
         assert!(filtered.contains("object_store_read_bytes{type=\"s3\"} 1048576"));
         assert!(!filtered.contains("unrelated_metric"));
+
+        assert_eq!(
+            parse_docker_network_ip("rdl-fraud_default 172.22.0.5\n"),
+            Some(("rdl-fraud_default".into(), "172.22.0.5".into()))
+        );
+        assert_eq!(parse_docker_network_ip("empty_net \n"), None);
     }
 }
