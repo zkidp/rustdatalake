@@ -337,8 +337,8 @@ mod tests {
             rfs.memory.get("rw_rustfs").map(String::as_str),
             Some("1536m")
         );
-        assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, 250);
-        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, 4);
+        assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, Some(250));
+        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, Some(4));
         Ok(())
     }
 }
