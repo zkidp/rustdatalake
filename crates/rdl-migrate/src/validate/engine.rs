@@ -6,7 +6,7 @@
 //! - target: the `rdl sql` Lakekeeper catalog (`rdl_sql::connect_catalog` /
 //!   `rdl_sql::connect`).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider},
@@ -25,44 +25,54 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 use rdl_common::Config;
 
 use crate::{
+    hdfs::{HdfsSource, HdfsStorageFactory},
     location::SchemeClass,
     store::{SourceCredentials, SourceS3Settings},
 };
 
 /// How to reach the source storage.
 pub struct SourceAccess<'a> {
-    pub s3: &'a SourceS3Settings,
-    pub credentials: &'a SourceCredentials,
+    pub s3: Option<&'a SourceS3Settings>,
+    pub credentials: Option<&'a SourceCredentials>,
+    pub hdfs_conf_dir: Option<&'a Path>,
+    pub hdfs_source: Option<Arc<HdfsSource>>,
 }
 
 /// FileIO for reading a source table, chosen by the scheme of its metadata location.
 ///
 /// This is the single place where source storages are wired in: S3 and its
-/// `s3a://` / `s3n://` aliases use OpenDAL S3 (T28); T32 adds `hdfs://` here as an
-/// `iceberg::io::Storage` implementation.
+/// `s3a://` / `s3n://` aliases use OpenDAL S3 (T28); `hdfs://` uses the read-only
+/// `HdfsStorage` / `HdfsStorageFactory` backed by `hdfs-native` (T32).
 pub fn source_file_io(location: &str, access: &SourceAccess<'_>) -> Result<FileIO, String> {
     match SchemeClass::of(location) {
         SchemeClass::S3 | SchemeClass::Alternative => {
+            let s3 = access.s3.ok_or_else(|| {
+                format!("{location}: plan has no S3 source settings (--source-s3-endpoint)")
+            })?;
+            let credentials = access.credentials.ok_or_else(|| {
+                format!("{location}: S3 source credentials are missing from environment")
+            })?;
             let mut builder = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
                 customized_credential_load: None,
             }))
-            .with_prop(S3_ENDPOINT, &access.s3.endpoint)
-            .with_prop(S3_REGION, &access.s3.region)
-            .with_prop(CLIENT_REGION, &access.s3.region)
-            .with_prop(
-                S3_PATH_STYLE_ACCESS,
-                (!access.s3.virtual_host_style).to_string(),
-            )
+            .with_prop(S3_ENDPOINT, &s3.endpoint)
+            .with_prop(S3_REGION, &s3.region)
+            .with_prop(CLIENT_REGION, &s3.region)
+            .with_prop(S3_PATH_STYLE_ACCESS, (!s3.virtual_host_style).to_string())
             .with_prop(S3_DISABLE_CONFIG_LOAD, "true")
             .with_prop(S3_DISABLE_EC2_METADATA, "true");
-            for (key, value) in access.credentials.file_io_props() {
+            for (key, value) in credentials.file_io_props() {
                 builder = builder.with_prop(key, value);
             }
             Ok(builder.build())
         }
-        SchemeClass::Hdfs => Err(format!(
-            "{location}: reading hdfs:// sources is not supported yet (T32)"
-        )),
+        SchemeClass::Hdfs => {
+            let factory = match &access.hdfs_source {
+                Some(source) => HdfsStorageFactory::from_source(Arc::clone(source)),
+                None => HdfsStorageFactory::new(access.hdfs_conf_dir.map(Path::to_path_buf)),
+            };
+            Ok(FileIOBuilder::new(Arc::new(factory)).build())
+        }
         SchemeClass::Unsupported(scheme) => {
             Err(format!("{location}: unsupported source scheme {scheme}"))
         }

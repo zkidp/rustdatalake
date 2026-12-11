@@ -603,7 +603,8 @@ impl World {
                 source: SourceSpec::TablesFile {
                     path: PathBuf::from("tables.txt"),
                 },
-                source_s3: settings(),
+                source_s3: Some(settings()),
+                source_hdfs: None,
                 filters,
                 namespace_map,
                 allow_alternative_schemes: false,
@@ -769,7 +770,12 @@ async fn every_t27_blocked_reason() {
         (
             "rewrite-required",
             iceberg("d", "b", "hdfs://ns1/w/b/m.json"),
-            Box::new(|_| {}),
+            Box::new(|w| {
+                w.source.put(
+                    "hdfs://ns1/w/b/m.json",
+                    metadata_json(UUID, "hdfs://ns1/w/b", &[], &[], &[]),
+                )
+            }),
         ),
         (
             "unsupported-scheme:file",
@@ -909,8 +915,9 @@ async fn every_t27_blocked_reason() {
 }
 
 #[tokio::test]
-async fn hdfs_tables_file_entry_is_classified_without_network() {
+async fn hdfs_tables_file_entry_reads_metadata_before_rewrite_required() {
     let path = PathBuf::from("tables.txt");
+    let hdfs_meta = "hdfs://ns1/warehouse/mig.db/h/metadata/00003.metadata.json";
     let tables = crate::source::parse_tables_file(
         &path,
         "mig.h hdfs://ns1/warehouse/mig.db/h/metadata/00003.metadata.json\n\
@@ -918,13 +925,18 @@ async fn hdfs_tables_file_entry_is_classified_without_network() {
     )
     .unwrap();
     let world = World::new(tables);
+    world.source.put(
+        hdfs_meta,
+        metadata_json(UUID, "hdfs://ns1/warehouse/mig.db/h", &[], &[], &[]),
+    );
     let plan = world.plan().await;
     assert_eq!(
         table(&plan, "mig.h").reason.as_deref(),
         Some("rewrite-required")
     );
+    assert_eq!(table(&plan, "mig.h").table_uuid.as_deref(), Some(UUID));
     assert_eq!(table(&plan, "mig.a").reason.as_deref(), Some("alt-scheme"));
-    assert_eq!(world.source.calls.load(Ordering::SeqCst), 0);
+    assert!(world.source.calls.load(Ordering::SeqCst) > 0);
     assert_eq!(world.target.calls.load(Ordering::SeqCst), 0);
     assert_eq!(world.catalog.calls.load(Ordering::SeqCst), 0);
 }
@@ -1436,7 +1448,8 @@ impl World {
                 source: SourceSpec::TablesFile {
                     path: PathBuf::from("tables.txt"),
                 },
-                source_s3: settings(),
+                source_s3: Some(settings()),
+                source_hdfs: None,
                 filters: Filters::default(),
                 namespace_map: BTreeMap::new(),
                 allow_alternative_schemes: allow,
@@ -1775,7 +1788,8 @@ mod rewrite_runs {
                 source: SourceSpec::TablesFile {
                     path: PathBuf::from("tables.txt"),
                 },
-                source_s3: settings(),
+                source_s3: Some(settings()),
+                source_hdfs: None,
                 filters: Filters::default(),
                 namespace_map: BTreeMap::new(),
                 allow_alternative_schemes: false,
@@ -2085,25 +2099,70 @@ mod rewrite_runs {
             "rewrite-unsupported:format-v3"
         );
 
-        // hdfs:// sources: unmapped without a rule; covered, they wait for T32.
+        // hdfs:// sources (T32): metadata is really read and enumerated before
+        // deciding `rewrite-required` (no mapping), `ready`/`rewrite` (covered),
+        // or `unmapped-path` (partial or uncovered paths).
         let hdfs = "hdfs://ns1/warehouse/mig.db/h/metadata/00000-a.metadata.json";
         let world = World::new(vec![iceberg("mig", "t", hdfs)]);
+        world.source.put(
+            hdfs,
+            metadata_json(UUID, "hdfs://ns1/warehouse/mig.db/h", &[], &[], &[]),
+        );
         assert_eq!(
             reason(&plan_with(&world, Vec::new()).await),
             "rewrite-required"
         );
+        assert!(world.source.calls.load(Ordering::SeqCst) > 0);
         assert_eq!(reason(&plan_with(&world, mapped()).await), "unmapped-path");
-        assert!(
+        let covered = plan_with(
+            &world,
+            vec![rule("hdfs://ns1/warehouse", "s3://lake/warehouse")],
+        )
+        .await;
+        let entry = table(&covered, "mig.t");
+        assert_eq!(entry.status, TableStatus::Ready);
+        assert_eq!(entry.action, Some(Action::Rewrite));
+        assert_eq!(
+            entry.mapped_metadata_location.as_deref(),
+            Some("s3://lake/warehouse/mig.db/h/metadata/00000-a.metadata.json")
+        );
+
+        // Two different authorities (`ns1` vs `nn1:8020`) each need a mapping.
+        let world_mixed = World::new(vec![iceberg("mig", "t", hdfs)]);
+        world_mixed.source.put(
+            hdfs,
+            metadata_json(
+                UUID,
+                "hdfs://ns1/warehouse/mig.db/h",
+                &[],
+                &[],
+                &[("hdfs://nn1:8020/warehouse/mig.db/h/stats.puffin", 5)],
+            ),
+        );
+        world_mixed.source.put(
+            "hdfs://nn1:8020/warehouse/mig.db/h/stats.puffin",
+            b"12345".to_vec(),
+        );
+        assert_eq!(
             reason(
                 &plan_with(
-                    &world,
-                    vec![rule("hdfs://ns1/warehouse", "s3://lake/warehouse")]
+                    &world_mixed,
+                    vec![rule("hdfs://ns1/warehouse", "s3://lake/warehouse")],
                 )
                 .await
-            )
-            .starts_with("source-unreadable:hdfs")
+            ),
+            "unmapped-path"
         );
-        assert_eq!(world.source.calls.load(Ordering::SeqCst), 0);
+        let both_mapped = plan_with(
+            &world_mixed,
+            vec![
+                rule("hdfs://ns1/warehouse", "s3://lake/warehouse"),
+                rule("hdfs://nn1:8020/warehouse", "s3://lake/warehouse"),
+            ],
+        )
+        .await;
+        assert_eq!(table(&both_mapped, "mig.t").status, TableStatus::Ready);
+        assert_eq!(table(&both_mapped, "mig.t").action, Some(Action::Rewrite));
     }
 
     #[tokio::test]

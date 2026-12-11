@@ -4,7 +4,7 @@
 //! S3 implementation; T32 adds HDFS behind the same trait. [`TargetStore`] is the
 //! RustFS side and only writes with `If-None-Match: *`, so it never overwrites.
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws_sdk_s3::{
@@ -17,7 +17,11 @@ use aws_sdk_s3::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{MigrateError, Result, StoreError};
+use crate::{
+    error::{MigrateError, Result, StoreError},
+    hdfs::HdfsSource,
+    location::ObjectUri,
+};
 
 pub const ENV_ACCESS_KEY_ID: &str = "RDL_MIGRATE_SOURCE_ACCESS_KEY_ID";
 pub const ENV_SECRET_ACCESS_KEY: &str = "RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY";
@@ -43,6 +47,26 @@ pub trait SourceStore: Send + Sync {
     async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes>;
     /// `(key, size)` of every object under `prefix`.
     async fn list(&self, bucket: &str, prefix: &str) -> StoreResult<Vec<(String, u64)>>;
+
+    /// Scheme-aware `head`; defaults to delegating to [`Self::head`].
+    async fn head_uri(&self, uri: &ObjectUri) -> StoreResult<Option<ObjectMeta>> {
+        self.head(&uri.authority, &uri.key).await
+    }
+
+    /// Scheme-aware `get`; defaults to delegating to [`Self::get`].
+    async fn get_uri(&self, uri: &ObjectUri) -> StoreResult<Bytes> {
+        self.get(&uri.authority, &uri.key).await
+    }
+
+    /// Scheme-aware `get_range`; defaults to delegating to [`Self::get_range`].
+    async fn get_range_uri(&self, uri: &ObjectUri, start: u64, len: u64) -> StoreResult<Bytes> {
+        self.get_range(&uri.authority, &uri.key, start, len).await
+    }
+
+    /// Scheme-aware `list`; defaults to delegating to [`Self::list`].
+    async fn list_uri(&self, uri: &ObjectUri) -> StoreResult<Vec<(String, u64)>> {
+        self.list(&uri.authority, &uri.key).await
+    }
 }
 
 /// Result of a conditional write.
@@ -405,6 +429,94 @@ impl SourceStore for S3Source {
             if token.is_none() {
                 return Ok(objects);
             }
+        }
+    }
+}
+
+/// Multi-scheme source storage routing `s3://`/`s3a://`/`s3n://` to [`S3Source`]
+/// and `hdfs://` to [`HdfsSource`].
+pub struct RoutingSource {
+    s3: Option<S3Source>,
+    hdfs: Arc<HdfsSource>,
+}
+
+impl RoutingSource {
+    pub fn new(s3: Option<S3Source>, hdfs: Arc<HdfsSource>) -> Self {
+        Self { s3, hdfs }
+    }
+
+    fn require_s3(&self) -> StoreResult<&S3Source> {
+        self.s3.as_ref().ok_or_else(|| {
+            StoreError::Other(
+                "S3 source path encountered, but --source-s3-endpoint was not provided".into(),
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl SourceStore for RoutingSource {
+    async fn head(&self, bucket: &str, key: &str) -> StoreResult<Option<ObjectMeta>> {
+        self.require_s3()?.head(bucket, key).await
+    }
+
+    async fn get(&self, bucket: &str, key: &str) -> StoreResult<Bytes> {
+        self.require_s3()?.get(bucket, key).await
+    }
+
+    async fn get_range(&self, bucket: &str, key: &str, start: u64, len: u64) -> StoreResult<Bytes> {
+        self.require_s3()?.get_range(bucket, key, start, len).await
+    }
+
+    async fn list(&self, bucket: &str, prefix: &str) -> StoreResult<Vec<(String, u64)>> {
+        self.require_s3()?.list(bucket, prefix).await
+    }
+
+    async fn head_uri(&self, uri: &ObjectUri) -> StoreResult<Option<ObjectMeta>> {
+        match uri.scheme.as_str() {
+            "s3" | "s3a" | "s3n" => self.require_s3()?.head(&uri.authority, &uri.key).await,
+            "hdfs" => self.hdfs.head(&uri.authority, &uri.key).await,
+            other => Err(StoreError::Other(format!(
+                "unsupported source scheme: {other}"
+            ))),
+        }
+    }
+
+    async fn get_uri(&self, uri: &ObjectUri) -> StoreResult<Bytes> {
+        match uri.scheme.as_str() {
+            "s3" | "s3a" | "s3n" => self.require_s3()?.get(&uri.authority, &uri.key).await,
+            "hdfs" => self.hdfs.get(&uri.authority, &uri.key).await,
+            other => Err(StoreError::Other(format!(
+                "unsupported source scheme: {other}"
+            ))),
+        }
+    }
+
+    async fn get_range_uri(&self, uri: &ObjectUri, start: u64, len: u64) -> StoreResult<Bytes> {
+        match uri.scheme.as_str() {
+            "s3" | "s3a" | "s3n" => {
+                self.require_s3()?
+                    .get_range(&uri.authority, &uri.key, start, len)
+                    .await
+            }
+            "hdfs" => {
+                self.hdfs
+                    .get_range(&uri.authority, &uri.key, start, len)
+                    .await
+            }
+            other => Err(StoreError::Other(format!(
+                "unsupported source scheme: {other}"
+            ))),
+        }
+    }
+
+    async fn list_uri(&self, uri: &ObjectUri) -> StoreResult<Vec<(String, u64)>> {
+        match uri.scheme.as_str() {
+            "s3" | "s3a" | "s3n" => self.require_s3()?.list(&uri.authority, &uri.key).await,
+            "hdfs" => self.hdfs.list(&uri.authority, &uri.key).await,
+            other => Err(StoreError::Other(format!(
+                "unsupported source scheme: {other}"
+            ))),
         }
     }
 }

@@ -19,11 +19,15 @@ datafusion = "=54.2.0"
 # Gzip-compressed metadata.json (`*.gz.metadata.json`, as `rdl seed` writes); already in the tree via iceberg.
 flate2 = "1.1"
 futures = "0.3"
+# Pure-Rust HDFS client (docs/research.md M11, T32); no kms or generate-protobuf features.
+hdfs-native = "0.15.1"
 # Pure-Rust Hive Metastore client (docs/research.md M12); Kerberos companion crate deliberately not used (D10).
 hive_metastore = "0.4.0"
 iceberg = "=0.11.0"
 iceberg-datafusion = "=0.11.0"
 iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
+# Already in Cargo.lock via hdfs-native; used for stderr failover logging in `rdl migrate`.
+log = "0.4"
 # T31 position delete rewriting (Parquet); same version as iceberg 0.11 uses.
 parquet = "58.4.2"
 # T08 result comparator (`rdl_bench::compare`) for `validate --level sample`.
@@ -33,12 +37,17 @@ rdl-init = { path = "../rdl-init" }
 # Target side of `validate`: the `rdl sql` Lakekeeper catalog and session.
 rdl-sql = { path = "../rdl-sql" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
+# Already in Cargo.lock via hadoop-native; used to inspect core-site.xml / hdfs-site.xml HA config.
+roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
+# Already in Cargo.lock via iceberg 0.11; required by `iceberg::io::Storage` / `StorageFactory`.
+typetag = "0.2"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread"] }

@@ -55,6 +55,10 @@ pub enum StoreError {
     NotFound,
     #[error("precondition failed")]
     PreconditionFailed,
+    #[error("hdfs-auth: {0}")]
+    HdfsAuth(String),
+    #[error("{0}")]
+    Unavailable(String),
     #[error("{0}")]
     Other(String),
 }

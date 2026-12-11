@@ -19,7 +19,7 @@ use parquet::{
 };
 
 use super::RewriteError;
-use crate::{mapping::PathMapping, store::SourceStore};
+use crate::{error::StoreError, location::ObjectUri, mapping::PathMapping, store::SourceStore};
 
 /// Reserved field id of the `file_path` column.
 pub const FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
@@ -154,33 +154,36 @@ pub struct RowCheck {
 /// the file itself, to find out whether `row` holds data (D8 point 4).
 pub async fn check_row_data(
     store: &dyn SourceStore,
-    bucket: &str,
-    key: &str,
+    path: &str,
     size: u64,
-) -> Result<RowCheck, String> {
+) -> Result<RowCheck, StoreError> {
+    let uri = ObjectUri::parse(path)
+        .ok_or_else(|| StoreError::Other(format!("position delete file {path}: invalid URI")))?;
     if size < FOOTER_TAIL + MAGIC.len() as u64 {
-        return Err(format!(
-            "position delete file s3://{bucket}/{key} is too small"
-        ));
+        return Err(StoreError::Other(format!(
+            "position delete file {path} is too small"
+        )));
     }
     let tail = store
-        .get_range(bucket, key, size - FOOTER_TAIL, FOOTER_TAIL)
-        .await
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+        .get_range_uri(&uri, size - FOOTER_TAIL, FOOTER_TAIL)
+        .await?;
     if tail.len() != FOOTER_TAIL as usize || &tail[4..8] != MAGIC {
-        return Err(format!("position delete file {key}: not a Parquet file"));
+        return Err(StoreError::Other(format!(
+            "position delete file {path}: not a Parquet file"
+        )));
     }
     let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
     if footer_len + FOOTER_TAIL > size {
-        return Err(format!("position delete file {key}: invalid footer length"));
+        return Err(StoreError::Other(format!(
+            "position delete file {path}: invalid footer length"
+        )));
     }
     let footer = store
-        .get_range(bucket, key, size - FOOTER_TAIL - footer_len, footer_len)
-        .await
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+        .get_range_uri(&uri, size - FOOTER_TAIL - footer_len, footer_len)
+        .await?;
     let mut bytes_read = FOOTER_TAIL + footer.len() as u64;
     let metadata = ParquetMetaDataReader::decode_metadata(&footer)
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+        .map_err(|error| StoreError::Other(format!("position delete file {path}: {error}")))?;
     let descriptor = metadata.file_metadata().schema_descr();
     let row_root = descriptor
         .root_schema()
@@ -196,20 +199,18 @@ pub async fn check_row_data(
             bytes_read,
         });
     };
-    let body = store
-        .get(bucket, key)
-        .await
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+    let body = store.get_uri(&uri).await?;
     bytes_read += body.len() as u64;
     let builder = ParquetRecordBatchReaderBuilder::try_new(body)
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+        .map_err(|error| StoreError::Other(format!("position delete file {path}: {error}")))?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), [root]);
     let reader = builder
         .with_projection(mask)
         .build()
-        .map_err(|error| format!("position delete file {key}: {error}"))?;
+        .map_err(|error| StoreError::Other(format!("position delete file {path}: {error}")))?;
     for batch in reader {
-        let batch = batch.map_err(|error| format!("position delete file {key}: {error}"))?;
+        let batch = batch
+            .map_err(|error| StoreError::Other(format!("position delete file {path}: {error}")))?;
         if batch.num_columns() > 0 && has_row_data(&batch, 0) {
             return Ok(RowCheck {
                 has_row_data: true,
