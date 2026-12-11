@@ -1438,7 +1438,7 @@ async fn verify_lakehouse(
                 "jobmanager",
                 "java",
                 "-cp",
-                "/opt/flink/usrlib/fraud-flink.jar",
+                "/opt/flink/lib/*:/opt/flink/usrlib/fraud-flink.jar",
                 "com.rustdatalake.fraud.IcebergRowCounter",
             ]);
             for (tbl, _) in &expected {
@@ -1505,7 +1505,7 @@ async fn verify_lakehouse(
                     "java",
                     "rdl-fraud-flink:2.3.1-iceberg-1.12.0",
                     "-cp",
-                    "/opt/flink/usrlib/fraud-flink.jar",
+                    "/opt/flink/lib/*:/opt/flink/usrlib/fraud-flink.jar",
                     "com.rustdatalake.fraud.IcebergRowCounter",
                 ]);
                 for (tbl, _) in &expected {
