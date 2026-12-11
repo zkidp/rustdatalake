@@ -1,5 +1,7 @@
 # RustFS PR 草稿：STS 会话策略接受标准六段式 AWS KMS ARN（对应 #10245）
 
+> **已提交：** 2026-12-12 以 [rustfs/rustfs#10309](https://github.com/rustfs/rustfs/pull/10309) 提交（提交 `8055b9ee`）。下文“未推送、待审阅”等为起草时的状态。
+
 - **本地分支：** `rdl-dev2:~/work/upstream/rustfs` 上的 `fix/kms-arn-session-policy`（未 fork、未推送、未开 PR）。
 - **基线提交：** `origin/main` `9ce140a8ba97036654dbcef8c0eeb5dcd5e11e06`（`fix(replication): stop retrying rejected expired retention (#10271)`）。
 - **本地提交：** `8055b9eebf86560a3b0adae515652fa53346a715`（作者 `zkidp`，`108588327+zkidp@users.noreply.github.com`）。
