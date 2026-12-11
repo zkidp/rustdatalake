@@ -7,10 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-11
+
 ### Added
 
-- `rdl migrate` (T27, T28): move Iceberg tables from Hive Metastore + S3 to rustdatalake with `plan`, `run`, `validate` (metadata, count and sample levels) and `status`, including `--allow-alternative-schemes` for `s3a://` / `s3n://` tables ([docs/MIGRATION.md](docs/MIGRATION.md)).
-- `rdl migrate plan --map-prefix SRC=DST` (T31): move tables to another bucket or prefix. Metadata, manifest lists, manifests and position delete files are rewritten through iceberg-rust's public writers and read back against the source before registration; rewritten objects carry resume markers, and `resync` rewrites only new files.
+- `rdl migrate`: move Iceberg tables from Hive Metastore to rustdatalake without a JVM. `plan` discovers tables and classifies them, `run` copies every referenced file to RustFS and registers the table in Lakekeeper with its snapshot history unchanged, `validate` compares metadata, row counts and column fingerprints (plus your own queries) between source and target, and `status` reports progress read-only. Runs are resumable and `resync` copies only new files ([docs/MIGRATION.md](docs/MIGRATION.md); T27 [#31](https://github.com/zkidp/rustdatalake/pull/31), T28 [#34](https://github.com/zkidp/rustdatalake/pull/34)).
+  - S3-compatible sources, including `s3a://` / `s3n://` tables via `--allow-alternative-schemes` (T27, T28).
+  - `--map-prefix SRC=DST` to move tables to another bucket or prefix: metadata, manifest lists, manifests and position delete files are rewritten with iceberg-rust's public writers and read back against the source before registration (T31 [#38](https://github.com/zkidp/rustdatalake/pull/38)).
+  - HDFS sources through the pure-Rust `hdfs-native` client: HA nameservices with failover, `--source-hdfs-conf-dir`, streaming multipart copies, and Hadoop delegation tokens via `HADOOP_TOKEN_FILE_LOCATION` (T32 [#47](https://github.com/zkidp/rustdatalake/pull/47)).
+- External Iceberg REST catalogs: `RDL_CATALOG_KIND=rest` connects `rdl sql` and `rdl seed` to any Iceberg REST catalog with OAuth2 client credentials, a bearer token or custom headers, uses vended credentials without rewriting storage endpoints, and reads `s3://`, `abfss://` and `gs://` locations. Verified locally against Apache Polaris; the default `local` mode is unchanged (T39 [#35](https://github.com/zkidp/rustdatalake/pull/35)).
+
+### Changed
+
+- `ParallelIcebergScanExec` now reports table and per-partition statistics (row counts, byte sizes, and column min/max/null counts from Parquet footers). DataFusion uses them to put the smaller side of a hash join on the build side and to answer unfiltered `COUNT(*)` from metadata. TPC-H SF1 stays 22/22 correct and its warm run improved from 15.8 s to 14.8 s (T38 [#36](https://github.com/zkidp/rustdatalake/pull/36)).
+
+### Fixed
+
+- `rdl migrate` reads gzip-compressed `*.gz.metadata.json` files, as written by iceberg-rust (T28).
+- Join-heavy queries no longer run out of memory at scale because of a wrong hash-join build side (see Changed; T38).
+
+### Benchmarks
+
+- Bank daily P&L batch workload (`--workload bank`, simulated general ledger, 12 statements including join-heavy, outer, semi and anti joins). At SF10 on the 4-core dev server, Stack R completes all 84/84 checks in a 155.1 s warm job versus 481.7 s for `j/tuned` (0.32× the time, 0.23× the CPU, 0.28× the peak memory) (T29 [#32](https://github.com/zkidp/rustdatalake/pull/32), [#33](https://github.com/zkidp/rustdatalake/pull/33), T38 [#36](https://github.com/zkidp/rustdatalake/pull/36)).
+- Real-time fraud (synchronous decision) and AML (asynchronous alerts) benchmark: open-loop load generator, decision service with pure-Rust XGBoost inference, feature contract, consistency checks, Sparkov and IBM AML dataset replay, and RisingWave, Spark Structured Streaming and Flink groups. Formal cross-engine results are still running (T33 [#37](https://github.com/zkidp/rustdatalake/pull/37), [#43](https://github.com/zkidp/rustdatalake/pull/43), T34 [#44](https://github.com/zkidp/rustdatalake/pull/44), T35 [#42](https://github.com/zkidp/rustdatalake/pull/42), T36 [#40](https://github.com/zkidp/rustdatalake/pull/40)).
+
+### Known Limitations
+
+- `rdl migrate` with Kerberos: the delegation-token path is covered by unit tests but has not been verified end to end against a real KDC; the README gives manual verification steps (T32).
+- External catalogs that require AWS SigV4 (AWS Glue, S3 Tables) are not supported yet, pending upstream iceberg-rust support; Azure (`abfss://`) has not been verified against a real account (T39).
+- The Arroyo streaming profile remains deferred until an Arroyo release includes the Iceberg sink credential fixes (upstream [ArroyoSystems/arroyo#1247](https://github.com/ArroyoSystems/arroyo/pull/1247)).
 
 ## [1.0.0] - 2026-12-08
 

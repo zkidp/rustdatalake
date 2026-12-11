@@ -25,7 +25,7 @@ compactor_builder = "rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf
 compactor_runtime = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e" # Debian bookworm-slim runtime
 # 预构建 compactor 镜像（多架构 manifest list：linux/amd64 + linux/arm64，由 release.yml 发布到 GHCR）。
 # 每次发布新版本镜像后，按 docs/RELEASE.md 更新为 release.yml 摘要输出的版本号和 manifest list digest。
-rdl_compactor = "ghcr.io/zkidp/rdl-compactor:1.0.0@sha256:7e5e72742813c107cec9909c7581d84bbe5dfd5f85d060af379d742b1e438c12" # rdl-compactor 1.0.0 (linux/amd64 + linux/arm64, release run 47954074845)
+rdl_compactor = "ghcr.io/zkidp/rdl-compactor:1.1.0@sha256:8da2febdb774405a1a34a347b4f1d743003f090982a3638b5fdb95361da3c96d" # rdl-compactor 1.1.0 (linux/amd64 + linux/arm64, release run 48638675151)
 # 通用 REST catalog 测试栈（T39）：Apache Polaris（OAuth2）与可选 GCS 模拟器
 polaris = "apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c" # Apache Polaris 1.9.1 (multi-arch OCI index)
 fake_gcs_server = "fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef" # fake-gcs-server 1.56.1 (multi-arch OCI index)
@@ -41,6 +41,8 @@ fraud_maven_builder = "maven:3.9.9-eclipse-temurin-21@sha256:3a4ab3276a087bf276f
 # MinIO、Postgres、Hive Metastore 复用上方基线栈 J 的固定 digest（minio / postgres / hive_metastore）。
 fraud_flink = "flink:2.3.1-java21@sha256:f62753478f32e469e09e9347485ebfc0cb6e07d12f7894e5f19d423d6ddb61cc" # Apache Flink 2.3.1 (Java 21, linux/amd64 + linux/arm64)
 fraud_flink_builder = "maven:3.9-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320" # Maven 3.9 + Temurin 21 builder for bench/fraud/flink/Dockerfile
+# HDFS 迁移测试栈（T32，仅测试源）：不进入 rdl up
+hadoop_test = "apache/hadoop:3.5.0@sha256:46980ea1653eb3453d9cf43c4b7cb69c4729e19612d4902da0372d11e11a7a12" # Apache Hadoop 3.5.0 (仅测试源，linux/amd64)
 
 [crates]
 iceberg = "0.11.0" # apache/iceberg-rust v0.11.0 (arrow ^58.4, parquet ^58.4)
@@ -50,6 +52,7 @@ iceberg-storage-opendal = "0.11.0" # apache/iceberg-rust v0.11.0 (S3 FileIO 实�
 datafusion = "54.2.0" # apache/datafusion 54.2.0（与 iceberg-datafusion 0.11.0 兼容的 54.x 最新版）
 tpchgen = "4.0.0" # datafusion-contrib/tpcgen-rs v4.0.0（零依赖核心生成器；不直接引入 tpchgen-arrow 4.0.0 以避开 arrow 59/60 与 arrow 58.4 冲突）
 hive_metastore = "0.4.0" # Xuanwo/hive_metastore_rs v0.4.0 (pure-Rust HMS Thrift client for `rdl migrate` discovery, T27; Kerberos companion crate not used, D10)
+hdfs-native = "0.15.1" # Kimahriman/hdfs-native v0.15.1 (pure-Rust HDFS client for `rdl migrate` HDFS sources, T32; no kms or generate-protobuf features)
 
 [git_crates]
 # nimtable/iceberg-compaction 尚未发布到 crates.io，仅支持 git 依赖；且其依赖 risingwavelabs/iceberg-rust fork 与 nightly 工具链（见 docs/research.md Q8）。

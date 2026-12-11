@@ -77,7 +77,7 @@ impl Mismatch {
 async fn read(store: &dyn SourceStore, path: &str, what: &str) -> Result<bytes::Bytes, String> {
     let uri = ObjectUri::parse(path).ok_or_else(|| format!("{what} {path}: invalid path"))?;
     store
-        .get(&uri.authority, &uri.key)
+        .get_uri(&uri)
         .await
         .map_err(|error| format!("cannot read {what} {path}: {error}"))
 }

@@ -81,6 +81,11 @@ impl SchemeClass {
         matches!(self, Self::S3 | Self::Alternative)
     }
 
+    /// Readable by a configured source store (S3 family or HDFS).
+    pub fn is_readable(&self) -> bool {
+        matches!(self, Self::S3 | Self::Alternative | Self::Hdfs)
+    }
+
     fn rank(&self) -> u8 {
         match self {
             Self::S3 => 0,

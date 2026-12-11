@@ -4,6 +4,7 @@ use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 use anyhow::{Context as _, Result};
@@ -12,12 +13,13 @@ use rdl_common::Config;
 use rdl_migrate::{
     Plan, PlanOptions, RunOptions, RunReport, RunStatus, TableStatus,
     filter::{Filters, parse_namespace_map},
+    hdfs::{HdfsSource, SourceHdfsSettings, init_logging, validate_conf_dir},
     mapping::parse_map_prefixes,
     plan::{Action, Context, TablePlan, build_plan},
     run::{MULTIPART_THRESHOLD, PART_SIZE, journal_path, run_plan},
     source::{SourceSpec, TableSource},
     status::{StatusContext, StatusReport, plan_status},
-    store::{S3Source, S3Target, SourceCredentials, SourceS3Settings},
+    store::{RoutingSource, S3Source, S3Target, SourceCredentials, SourceS3Settings},
     target::Lakekeeper,
     validate::{
         CheckStatus, Level, UserQuery, ValidateContext, ValidateOptions, ValidationReport,
@@ -53,16 +55,21 @@ struct PlanArgs {
     /// instead of --hms-uri (e.g. for a Kerberos-only metastore).
     #[arg(long, value_name = "FILE")]
     tables_file: Option<PathBuf>,
-    /// Source S3 endpoint. Credentials are read only from RDL_MIGRATE_SOURCE_ACCESS_KEY_ID,
-    /// RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY and the optional RDL_MIGRATE_SOURCE_SESSION_TOKEN.
+    /// Source S3 endpoint (required for s3:// / s3a:// / s3n:// sources). Credentials are
+    /// read only from RDL_MIGRATE_SOURCE_ACCESS_KEY_ID, RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY
+    /// and the optional RDL_MIGRATE_SOURCE_SESSION_TOKEN.
     #[arg(long, value_name = "URL")]
-    source_s3_endpoint: String,
+    source_s3_endpoint: Option<String>,
     /// Source S3 region.
     #[arg(long, value_name = "REGION", default_value = "us-east-1")]
     source_region: String,
     /// Use virtual-hosted-style requests for the source (default: path-style).
     #[arg(long)]
     source_virtual_host_style: bool,
+    /// Directory containing Hadoop core-site.xml and hdfs-site.xml for hdfs:// sources
+    /// (overrides HADOOP_CONF_DIR and HADOOP_HOME/etc/hadoop).
+    #[arg(long, value_name = "DIR")]
+    source_hdfs_conf_dir: Option<PathBuf>,
     /// Only plan tables matching this `db.table` wildcard (`*`, `?`); repeatable.
     #[arg(long, value_name = "PATTERN")]
     include: Vec<String>,
@@ -161,6 +168,7 @@ struct StatusArgs {
 }
 
 pub(crate) fn run(root: &Path, args: MigrateArgs) -> ExitCode {
+    init_logging();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -204,14 +212,27 @@ async fn plan(root: &Path, args: PlanArgs) -> Result<u8> {
         },
         _ => anyhow::bail!("give exactly one of --hms-uri and --tables-file"),
     };
-    let settings = SourceS3Settings::new(
-        &args.source_s3_endpoint,
-        &args.source_region,
-        args.source_virtual_host_style,
-    )?;
+    let source_s3 = match args.source_s3_endpoint.as_deref() {
+        Some(endpoint) => Some(SourceS3Settings::new(
+            endpoint,
+            &args.source_region,
+            args.source_virtual_host_style,
+        )?),
+        None => None,
+    };
+    let source_hdfs_conf_dir = match args.source_hdfs_conf_dir.as_deref() {
+        Some(dir) => Some(validate_conf_dir(dir)?),
+        None => None,
+    };
+    let source_hdfs = source_hdfs_conf_dir
+        .clone()
+        .map(|conf_dir| SourceHdfsSettings {
+            conf_dir: Some(conf_dir),
+        });
     let options = PlanOptions {
         source,
-        source_s3: settings,
+        source_s3: source_s3.clone(),
+        source_hdfs,
         filters: Filters {
             include: args.include,
             exclude: args.exclude,
@@ -220,10 +241,17 @@ async fn plan(root: &Path, args: PlanArgs) -> Result<u8> {
         allow_alternative_schemes: args.allow_alternative_schemes,
         mappings: parse_map_prefixes(&args.map_prefix).map_err(anyhow::Error::msg)?,
     };
-    let credentials = SourceCredentials::from_env()?;
+    let s3_source = match &source_s3 {
+        Some(settings) => {
+            let credentials = SourceCredentials::from_env()?;
+            Some(S3Source::new(settings, &credentials))
+        }
+        None => None,
+    };
+    let hdfs_source = Arc::new(HdfsSource::new(source_hdfs_conf_dir.as_deref())?);
     let config = Config::from_project(root).context("read lakehouse configuration")?;
     let tables = TableSource::open(&options.source).await?;
-    let store = S3Source::new(&options.source_s3, &credentials);
+    let store = RoutingSource::new(s3_source, hdfs_source);
     let target_store = S3Target::new(&config);
     let catalog = Lakekeeper::new(config);
     let ctx = Context {
@@ -270,10 +298,21 @@ async fn execute(root: &Path, args: RunArgs) -> Result<u8> {
         part_size: PART_SIZE,
         allow_alternative_schemes: args.allow_alternative_schemes,
     };
-    let credentials = SourceCredentials::from_env()?;
+    let s3_source = match &plan.source_s3 {
+        Some(settings) => {
+            let credentials = SourceCredentials::from_env()?;
+            Some(S3Source::new(settings, &credentials))
+        }
+        None => None,
+    };
+    let hdfs_conf_dir = plan
+        .source_hdfs
+        .as_ref()
+        .and_then(|hdfs| hdfs.conf_dir.as_deref());
+    let hdfs_source = Arc::new(HdfsSource::new(hdfs_conf_dir)?);
     let config = Config::from_project(root).context("read lakehouse configuration")?;
     let tables = TableSource::open(&plan.source).await?;
-    let store = S3Source::new(&plan.source_s3, &credentials);
+    let store = RoutingSource::new(s3_source, hdfs_source);
     let target_store = S3Target::new(&config);
     let catalog = Lakekeeper::new(config);
     let ctx = Context {
@@ -313,11 +352,23 @@ async fn validate(root: &Path, args: ValidateArgs) -> Result<u8> {
         snapshots: args.snapshots,
         queries,
     };
-    let credentials = SourceCredentials::from_env()?;
+    let credentials = match &plan.source_s3 {
+        Some(_) => Some(SourceCredentials::from_env()?),
+        None => None,
+    };
+    let s3_source = match (&plan.source_s3, &credentials) {
+        (Some(settings), Some(creds)) => Some(S3Source::new(settings, creds)),
+        _ => None,
+    };
+    let hdfs_conf_dir = plan
+        .source_hdfs
+        .as_ref()
+        .and_then(|hdfs| hdfs.conf_dir.as_deref());
+    let hdfs_source = Arc::new(HdfsSource::new(hdfs_conf_dir)?);
     let config = Config::from_project(root).context("read lakehouse configuration")?;
     let (default_warehouse, default_namespace) =
         (config.warehouse.clone(), config.namespace.clone());
-    let store = S3Source::new(&plan.source_s3, &credentials);
+    let store = RoutingSource::new(s3_source, Arc::clone(&hdfs_source));
     let target_store = S3Target::new(&config);
     let catalog = Lakekeeper::new(Config::from_project(root)?);
     let config_for = |warehouse: &str| -> std::result::Result<Config, String> {
@@ -328,8 +379,10 @@ async fn validate(root: &Path, args: ValidateArgs) -> Result<u8> {
     let ctx = ValidateContext {
         source_store: &store,
         source_access: SourceAccess {
-            s3: &plan.source_s3,
-            credentials: &credentials,
+            s3: plan.source_s3.as_ref(),
+            credentials: credentials.as_ref(),
+            hdfs_conf_dir,
+            hdfs_source: Some(hdfs_source),
         },
         target_store: &target_store,
         catalog: &catalog,
@@ -997,12 +1050,24 @@ mod tests {
             "--source-s3-endpoint",
             "http://h",
         ]));
-        assert!(!ok(&[
+        // --source-s3-endpoint is optional (HDFS sources use --source-hdfs-conf-dir or env).
+        assert!(ok(&[
             "rdl",
             "migrate",
             "plan",
             "--hms-uri",
             "thrift://a:9083"
+        ]));
+        assert!(ok(&[
+            "rdl",
+            "migrate",
+            "plan",
+            "--hms-uri",
+            "thrift://a:9083",
+            "--source-hdfs-conf-dir",
+            "/etc/hadoop/conf",
+            "--map-prefix",
+            "hdfs://ns1/warehouse=s3://lake/migrated",
         ]));
         assert!(ok(&["rdl", "migrate", "run", "plan.json"]));
         assert!(ok(&[

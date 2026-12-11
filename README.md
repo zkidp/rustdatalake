@@ -67,19 +67,19 @@ Verify the SHA-256 checksum, extract the archive, and enter `rustdatalake-<versi
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf rustdatalake-1.0.0-x86_64-unknown-linux-gnu.tar.gz
-cd rustdatalake-1.0.0
+tar -xzf rustdatalake-1.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd rustdatalake-1.1.0
 ```
 
 **PowerShell**
 
 ```powershell
-$archive = "rustdatalake-1.0.0-x86_64-pc-windows-msvc.zip"
+$archive = "rustdatalake-1.1.0-x86_64-pc-windows-msvc.zip"
 $expected = (Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($archive))).Line.Split()[0]
 $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
 if ($actual -ne $expected.ToLowerInvariant()) { throw "Checksum mismatch: $actual != $expected" }
 Expand-Archive -Path $archive -DestinationPath .
-Set-Location rustdatalake-1.0.0
+Set-Location rustdatalake-1.1.0
 ```
 
 Run commands below as `./rdl ...` (or `.\rdl.exe ...` on Windows), or add the extracted directory to your `PATH`.
@@ -210,21 +210,23 @@ rdl down --volumes --yes
 
 ## Migrating from Hive Metastore + Spark
 
-`rdl migrate` moves Iceberg tables registered in a Hive Metastore (HMS) and stored on S3-compatible storage (MinIO or any S3 endpoint) into rustdatalake: it copies every file a table references to RustFS under the same bucket and key, registers the table in Lakekeeper with its snapshot history unchanged, and validates the result. It never writes to the source metastore or storage. The design is [docs/MIGRATION.md](docs/MIGRATION.md).
+`rdl migrate` moves Iceberg tables registered in a Hive Metastore (HMS) and stored on S3-compatible storage (MinIO or any S3 endpoint) or HDFS (including HA nameservices, without JVM or libhdfs) into rustdatalake: it copies every file a table references to RustFS (rewriting metadata, manifests, and position delete files when paths change), registers the table in Lakekeeper with its snapshot history unchanged, and validates the result. It never writes to the source metastore or storage. The design is [docs/MIGRATION.md](docs/MIGRATION.md).
 
-**Not migrated:** non-Iceberg Hive tables (Parquet/ORC/text), Hive views and Iceberg views. `rdl migrate plan` lists each of them with the reason, and convert-to-Iceberg hints for tables; see [docs/MIGRATION.md](docs/MIGRATION.md) for the full list of blocked reasons. HDFS sources are coming in a later release.
+**Not migrated:** non-Iceberg Hive tables (Parquet/ORC/text), Hive views and Iceberg views. `rdl migrate plan` lists each of them with the reason, and convert-to-Iceberg hints for tables; see [docs/MIGRATION.md](docs/MIGRATION.md) for the full list of blocked reasons.
 
 **Source credentials** are read only from environment variables, never from the command line, and are never written to the plan or journal:
 
 | Variable | Meaning |
 | --- | --- |
-| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | Source S3 access key (required) |
-| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | Source S3 secret key (required) |
+| `RDL_MIGRATE_SOURCE_ACCESS_KEY_ID` | Source S3 access key (required for S3 sources) |
+| `RDL_MIGRATE_SOURCE_SECRET_ACCESS_KEY` | Source S3 secret key (required for S3 sources) |
 | `RDL_MIGRATE_SOURCE_SESSION_TOKEN` | Source S3 session token (optional) |
+| `HADOOP_USER_NAME` | Effective user name for simple-auth HDFS clusters (optional) |
+| `HADOOP_TOKEN_FILE_LOCATION` | Path to a Hadoop delegation token file for Kerberos-enabled HDFS clusters (read by `hdfs-native`, never logged or copied by `rdl`) |
 
 Tables whose paths use `s3a://` or `s3n://` need `--allow-alternative-schemes` on both `plan` and `run`; `run` then sets `allow-alternative-protocols: true` on the target warehouse. Lakekeeper only accepts that change together with the storage credential, so `rdl` re-sends its own RustFS credential from `deploy/.env`, and only for a warehouse on the configured RustFS endpoint.
 
-**Changing the bucket or prefix.** By default every file keeps its bucket and key. To move tables, give `--map-prefix SRC=DST` to `plan` (repeatable; the longest matching `SRC` wins, matched by whole path segment, so `s3://lake/wh` does not cover `s3://lake/wh2`). `SRC` may be `s3://`, `s3a://` or `s3n://` (`hdfs://` is accepted but not readable yet); `DST` must be an `s3://` prefix. The mappings are stored in the plan, so `run`, `validate` and `status` need no extra option.
+**Changing the bucket or prefix.** By default every file keeps its bucket and key. To move tables, give `--map-prefix SRC=DST` to `plan` (repeatable; the longest matching `SRC` wins, matched by whole path segment, so `s3://lake/wh` does not cover `s3://lake/wh2`). `SRC` may be `s3://`, `s3a://`, `s3n://`, or `hdfs://`; `DST` must be an `s3://` prefix. The mappings are stored in the plan, so `run`, `validate` and `status` need no extra option.
 
 ```bash
 rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://minio-host:9000 \
@@ -238,14 +240,89 @@ rdl migrate plan --hms-uri thrift://hms-host:9083 --source-s3-endpoint http://mi
 
 Tables whose paths change get `action: rewrite`: metadata.json files, manifest lists, manifests and position delete files are rewritten with the new paths (and read back and compared with the source before anything is registered), while data files, equality delete files and statistics files are copied byte-for-byte to the new keys. A target bucket other than `lake` is created together with a Lakekeeper warehouse of the same name (query it with `RDL_WAREHOUSE=lake2 rdl sql ...`). With any mapping, every path a table references must be under some `SRC`, or the table is `blocked: unmapped-path`; add an identity rule such as `--map-prefix s3://lake/other=s3://lake/other` to copy such a table unchanged. Rewriting format-version 3 tables and position delete files that store deleted rows (`row` column) is not supported (`blocked: rewrite-unsupported:...`). An interrupted run resumes: rewritten objects carry `x-amz-meta-rdl-migrate-source` and `x-amz-meta-rdl-migrate-table-uuid`, and only an object with this table's markers is reused; anything else at that key blocks the table as `target-object-conflict` and is never overwritten. A `resync` rewrites only the new metadata files, manifest lists and manifests.
 
+**HDFS sources.** HDFS tables must be mapped to an `s3://` destination with `--map-prefix` (without a mapping, `plan` still reads HDFS metadata and classifies each table as `blocked: rewrite-required`). `--source-s3-endpoint` and S3 source credentials are not required when migrating only from HDFS. Hadoop configuration (`core-site.xml` and `hdfs-site.xml`) is loaded in precedence order: `--source-hdfs-conf-dir`, `HADOOP_CONF_DIR`, then `HADOOP_HOME/etc/hadoop`, and `--source-hdfs-conf-dir` is stored in the plan for `run` and `validate`.
+
+**bash**
+
+```bash
+export HADOOP_USER_NAME=hadoop
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-hdfs-conf-dir /etc/hadoop/conf \
+  --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+rdl migrate run migrate-plan.json
+rdl migrate validate migrate-plan.json
+```
+
+**PowerShell**
+
+```powershell
+$env:HADOOP_USER_NAME = 'hadoop'
+rdl migrate plan --hms-uri thrift://hms-host:9083 --source-hdfs-conf-dir C:\hadoop\conf `
+  --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+rdl migrate run migrate-plan.json
+rdl migrate validate migrate-plan.json
+```
+
+- **HA configuration:** place your cluster's `core-site.xml` and `hdfs-site.xml` (containing `dfs.nameservices`, `dfs.ha.namenodes.<ns>`, `dfs.namenode.rpc-address.<ns>.*`, and `dfs.client.failover.proxy.provider.<ns>`) in `--source-hdfs-conf-dir` (or `HADOOP_CONF_DIR`). `hdfs-native` fails over automatically across configured NameNodes. Each URI authority is matched literally: if a table mixes `hdfs://ns1/warehouse/...` and `hdfs://nn1:8020/warehouse/...`, pass a `--map-prefix` for each authority.
+- **Network requirements:** the host running `rdl migrate` must be able to open TCP connections directly to the NameNode RPC port(s) and to every DataNode's data-transfer port. If DataNodes advertise internal container/private hostnames instead of reachable IPs, set `dfs.client.use.datanode.hostname=true` in `hdfs-site.xml` and ensure those hostnames resolve from the migration host.
+- **Kerberos-enabled clusters (delegation token + `--tables-file`):** `rdl` does not link GSSAPI or handle keytabs (see [docs/MIGRATION.md](docs/MIGRATION.md), D10). Instead, fetch an HDFS delegation token on a cluster gateway where `kinit` is already available, point `HADOOP_TOKEN_FILE_LOCATION` to that file, and use `--tables-file` instead of `--hms-uri` when HMS requires SASL GSSAPI. Delegation tokens have a limited lifetime (typically 24 hours, max 7 days); if a long migration expires, re-run `hdfs fetchdt` and resume `rdl migrate run` (`rdl` reports `source-unreadable:hdfs-auth` without retrying).
+
+  **bash**
+
+  ```bash
+  # On a cluster gateway with an active Kerberos ticket:
+  hdfs fetchdt --renewer "$USER" /tmp/hdfs.token
+  export HADOOP_TOKEN_FILE_LOCATION=/tmp/hdfs.token
+
+  rdl migrate plan --tables-file tables.txt --source-hdfs-conf-dir /etc/hadoop/conf \
+    --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+  rdl migrate run migrate-plan.json
+  rdl migrate validate migrate-plan.json
+  ```
+
+  **PowerShell**
+
+  ```powershell
+  # Copy /tmp/hdfs.token generated on the cluster gateway with `hdfs fetchdt`:
+  $env:HADOOP_TOKEN_FILE_LOCATION = 'C:\path\to\hdfs.token'
+
+  rdl migrate plan --tables-file tables.txt --source-hdfs-conf-dir C:\hadoop\conf `
+    --map-prefix hdfs://ns1/warehouse=s3://lake/hdfs-migrated --out migrate-plan.json
+  rdl migrate run migrate-plan.json
+  rdl migrate validate migrate-plan.json
+  ```
+
+  Two ways to generate `tables.txt` (one `db.table <metadata-location>` per line):
+
+  1. **Spark SQL** (run on the gateway against your HiveCatalog `hms`):
+
+     ```bash
+     spark-sql -S -e "SHOW TABLES IN mydb" | awk '{print "mydb."$2}' | while read -r tbl; do
+       loc=$(spark-sql -S -e "SELECT file FROM hms.${tbl}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1" | tail -n1)
+       [ -n "$loc" ] && echo "${tbl} ${loc}"
+     done > tables.txt
+     ```
+
+  2. **HMS backend database SQL** (PostgreSQL / MySQL query on `DBS`, `TBLS`, `TABLE_PARAMS`):
+
+     ```sql
+     SELECT d."NAME" || '.' || t."TBL_NAME" || ' ' || p."PARAM_VALUE"
+     FROM "TBLS" t
+     JOIN "DBS" d ON t."DB_ID" = d."DB_ID"
+     JOIN "TABLE_PARAMS" tp ON t."TBL_ID" = tp."TBL_ID"
+       AND LOWER(tp."PARAM_KEY") = 'table_type' AND UPPER(tp."PARAM_VALUE") = 'ICEBERG'
+     JOIN "TABLE_PARAMS" p ON t."TBL_ID" = p."TBL_ID"
+       AND p."PARAM_KEY" = 'metadata_location'
+     ORDER BY d."NAME", t."TBL_NAME";
+     ```
+
 **Cutover** (the source keeps serving until step 8; replace the host names with yours):
 
 1. Start rustdatalake (no `--seed` needed).
-2. Provide the source credentials.
-3. Plan: review the non-Iceberg list and every `blocked` reason. `plan` is read-only on both sides.
+2. Provide source access: for S3 set the source credential env vars; for HDFS prepare `core-site.xml` / `hdfs-site.xml` (and for Kerberos clusters run `hdfs fetchdt` + prepare `--tables-file`).
+3. Plan: review the non-Iceberg list, every `blocked` reason, and path mappings (HDFS sources require `--map-prefix`). `plan` is read-only on both sides.
 4. Copy and register. The source can keep running; most data is copied now.
 5. Stop every writer on the source (Spark jobs, streaming jobs, maintenance).
-6. Plan and run again: only new files are copied and tables move forward (`resync`).
+6. Plan and run again: only new files are copied and tables move forward (`resync`). Re-fetch the HDFS delegation token first if it has expired.
 7. Validate (`--level metadata|count|sample`, default `sample`; `--queries FILE.sql` is repeatable) and check the status of every table.
 8. Switch reads and writes to rustdatalake. Keep the source until you decide to delete it; `rdl migrate` never deletes source data.
 

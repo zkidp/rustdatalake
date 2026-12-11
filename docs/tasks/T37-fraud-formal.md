@@ -8,6 +8,7 @@
   - `crates/rdl-bench/` 中 fraud 报告与图表部分；
   - `crates/rdl-fraud/` 中的运行编排（逐档推进、可持续判定、断点续跑），不改契约、发生器、检查器的语义；
   - `bench/fraud/profiles/rdl-dev3.toml` 中 RisingWave 调优组的 barrier / checkpoint 两项（只在第 0 步按规则改）；
+  - `bench/fraud/profiles/rdl-dev3-rustfs*.toml`、`rdl-dev3-cache-l1.toml`、`rdl-dev3-cache-l2.toml`（新增，只用于修订 2、3 的对照）；
   - `docs/reports/T37.md`；
   - `results/fraud/` 下的汇总 CSV 和 SVG 图表（不提交原始结果）。
 - **不能改动：** `bench/fraud/CONTRACT.md`、各引擎的作业代码和 SQL、除上面两项以外的任何组配置。发现引擎实现的缺陷时停下汇报，不要在本卡里修。
@@ -65,6 +66,100 @@ T33–T36 已经实现并冒烟了 9 个组：
 - 原目录保留并归档（标注“作废：排空判定缺陷”），报告里写明。
 
 **时间：** 本次停止加修改约占半天，12 月 17 日的检查点不变。
+
+## 修订 2（2026-12-11，协调者，开发者批准）：`r-redis` 的 RustFS 内存对照
+
+**更正上一份修订的诊断。** 重新标定（`step0_calibration_v2`）中，候选 B 的两次运行都是 **RustFS 容器 OOM 被杀**（`exit_code 137`、`oom_killed: true`，上限 768 MiB），RisingWave 失去状态存储后停住，不是单纯处理落后。正式档位（参数 A）中 RustFS 没有被杀，但 `memory.current` 一直在 767–768 MiB，也就是顶在上限；这个值包含页缓存，所以还不能断定它拖慢了 RisingWave。第一次标定的 B、C 没有留下 OOM 证据，原因记为未知。
+
+**目的：** 查明 RustFS 的 768 MiB 上限是否压低了 `r-redis` 的结果。这是**敏感性对照**，不替换主结果。
+
+**什么时候跑：** 优先级 1 的四个组全部跑完之后、优先级 2 之前。不要中断正在跑的档位。总时间上限 4 小时，到时停下，照实记录。
+
+**怎么跑：**
+1. 新增 `bench/fraud/profiles/rdl-dev3-rustfs.toml`：复制 `rdl-dev3.toml`，只把 `rw_rustfs` 改成 `1536m`。不改 `rdl-dev3.toml`，也不改组的 compose。
+2. **选参数：** 用新 profile 跑候选 A（250 ms / 4）和 B（250 ms / 1），每个跑 W1 1000 和 W2 500，正式窗口（预热 300 秒、测量 600 秒）。选定规则同修订 1。
+3. **逐档推进：** 用选中的参数，按第 1 步的规则跑 W1 和 W2。第 2 点已跑过的档位不重跑。
+4. **同预算复核（只在第 3 点比主结果更好时跑）：** “更好”指最高可持续档位提高，或 W1 1000 的新鲜度 p99 下降 20% 以上。这时再建 `rdl-dev3-rustfs-neutral.toml`，保持 R 栈总上限 6144 MiB 不变：`rw_rustfs = "1152m"`、`rw_rdl_compactor = "256m"`、`rw_lakekeeper = "256m"`。只跑 W1 和 W2 各两档：主结果的最高可持续档，以及它的上一档。
+5. 输出放 `~/results/T37/sensitivity_rustfs/`，同样归档到 NAS。
+
+**额外采样：** 每 10 秒记录 RustFS 容器 cgroup 的 `memory.stat`（`anon`、`file`）和 `memory.events`（`max`、`oom`、`oom_kill`），用来区分页缓存和真正的内存压力。每档结束记录各容器的 `oom_killed`。
+
+**报告要求：**
+- 主结果（768 MiB）和对照分开列表，图表只用主结果，对照在图下注明。
+- 写明三个栈配置的内存上限总和：R 6144 MiB（对照 6912 MiB），Flink、Spark 各 5888 MiB（都不含消息队列和 Redis）；同时列出实测峰值。
+- 对照没有改善时，直接写“RustFS 内存不是瓶颈”。
+- 任何档位出现 OOM，都要写明是哪个容器；不得写成“处理落后”。
+
+## 修订 3（2026-12-12，协调者，开发者批准）：`r-redis` 的状态缓存对照
+
+**目的：** 查明 RisingWave 过载时是不是卡在“状态缓存装不下，反复从 RustFS 读”。与修订 2 一样是**敏感性对照**，不替换主结果。
+
+**依据（正式结果，`r-redis` W2，测量窗口平均值）：**
+
+| 档位 | 结果 | `risingwave-compute` CPU | `rustfs` CPU | `risingwave-compute` 内存峰值（上限 2176 MiB） |
+| ---: | --- | ---: | ---: | ---: |
+| 1000 | 可持续 | 2.10 核 | 0.49 核 | 1119 MiB |
+| 2000 | BACKLOG | 1.43 核 | 1.18 核 | 1247 MiB |
+
+负载翻倍后计算 CPU 反而下降，RustFS CPU 升到 2.4 倍，计算节点还有约 900 MiB 没用上。这符合“等状态读取”的推测，但**还没有缓存命中率的直接证据**，本次要补上。
+
+**什么时候跑：** 优先级 3 的 Kafka 组跑完之后，**先跑本修订，再跑修订 2**（修订 2 原定在优先级 2 之前，已经错过）。不要中断正在跑的档位。总时间上限 3 小时，到时停下，照实记录。
+
+**配置：** 从 `rdl-dev3.toml` 复制，只改下表的项。RustFS 保持 768 MiB。
+
+| 组 | profile | `rw_compute` | `rw_compute_bytes` | `rw_block_cache_mb` | 说明 |
+| --- | --- | --- | --- | ---: | --- |
+| L0 | `rdl-dev3.toml` | 2176m | 1879048192 | 384 | 现状，补测缓存指标 |
+| L1 | `rdl-dev3-cache-l1.toml`（新增） | 2176m | 2147483648 | 640 | **容器上限不变**，预算公平 |
+| L2 | `rdl-dev3-cache-l2.toml`（新增） | 3328m | 3355443200 | 1792 | 超出 4 GiB 引擎预算，只用来判断“加内存有没有用” |
+
+`rw_reserved_bytes`（512 MiB）、`rw_meta_cache_mb`、`rw_shared_buffer_mb` 都不动，所以三组留给算子的内存相同，只有块缓存不同。
+
+不要改成别的值，v3.1.2 的 `src/compute/src/memory/config.rs` 有两个限制：
+
+- 预留内存最少 512 MiB，设得更低无效；
+- 三项缓存之和超过“总内存减预留”的 90% 时，**三项配置会被一起忽略**，只打一条警告。
+
+每次启动后检查 `risingwave-compute` 日志，出现 `These configs will be ignored` 就作废该次运行。
+
+**档位（正式窗口：预热 300 秒、测量 600 秒）：**
+
+| 顺序 | 组 | 档位 |
+| ---: | --- | --- |
+| 1 | L0 | W2 1000、W2 2000 |
+| 2 | L1 | W2 1000、W2 2000、W1 1000 |
+| 3 | L2 | W2 2000 |
+| 4 | 修订 2 跑完后，仅当 L1 和 RustFS 1536 MiB 各自都有改善 | 两者合用，W2 2000 |
+
+**额外采样：** 测量窗口内每 60 秒抓一次 `risingwave-compute` 的 Prometheus 指标（容器内 1222 端口），存进该档目录：
+
+- `state_store_sst_store_block_request_counts`：算出块缓存未命中率；
+- `state_store_block_cache_usage_ratio`、`state_store_meta_cache_usage_ratio`；
+- `object_store_read_bytes`、`object_store_operation_latency`：从 RustFS 读了多少、多慢。
+
+指标名以实际为准，缺了就写明。抓取不要占用被测栈的 CPU（用压测侧 `2,3,6,7`）。同时按修订 2 的方法记录 RustFS 的 `memory.stat` 和 `memory.events`。
+
+**判定（事先约定，不能事后改）：**
+
+| 结论 | 条件 |
+| --- | --- |
+| 缓存有效 | W2 2000 由 BACKLOG 变为可持续；或停发后 10 秒左右的缺行数降到 L0 的一半以下 |
+| W1 有改善 | W1 1000 的新鲜度 p99 比主结果下降 20% 以上 |
+| 缓存不是主因 | L2 的 W2 2000 仍是 BACKLOG，且缺行数没降到 L0 的一半以下 |
+
+L0 的 W2 2000 如果这次变成可持续，说明结果不稳定，再跑一次并写明。
+
+**输出：** `~/results/T37/sensitivity_cache/`，同样归档到 NAS。
+
+**报告要求：**
+
+- 单独成节，与主结果、修订 2 分开列表；图表不用这些数据。
+- 给出每组的未命中率、RustFS 读取量、各容器 CPU 和内存峰值。
+- 写明 Flink 和 Spark 没有做同样的额外调优，所以**不能用 L1、L2 的数字与它们比较**。
+- L2 有效而 L1 无效时，写明“要超出预算才能解决”。
+- 缓存不是主因时，只列下一步怀疑对象（RustFS 的 CPU、`w2_alerts` 的并行度 1、单分区主题），不继续试参数。
+
+**停止规则：** 沿用本卡原有规则。任何组出现 OOM，记录是哪个容器，跳过该组继续下一组。
 
 ## 第 0 步：RisingWave 调优参数在 `rdl-dev3` 上重新标定（最多 1.5 小时）
 
