@@ -339,6 +339,19 @@ mod tests {
         );
         assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, Some(250));
         assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, Some(4));
+        let neu = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-rustfs-neutral"))?;
+        assert_eq!(
+            neu.memory.get("rw_rustfs").map(String::as_str),
+            Some("1152m")
+        );
+        assert_eq!(
+            neu.memory.get("rw_rdl_compactor").map(String::as_str),
+            Some("256m")
+        );
+        assert_eq!(
+            neu.memory.get("rw_lakekeeper").map(String::as_str),
+            Some("256m")
+        );
         Ok(())
     }
 }
