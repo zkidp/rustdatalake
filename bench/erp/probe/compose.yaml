@@ -22,6 +22,13 @@ services:
         soft: 65536
         hard: 65536
 
+  # T46: with the default 2 GiB the 10 M-row run was CPU-bound on RustFS re-serving
+  # RisingWave state blocks (RustFS GET queue at 64/64 permits, RisingWave reads timing out,
+  # a few hundred rows/s). 5 GiB gives the block and meta caches room; the host has 16 GB.
+  risingwave-compute:
+    environment:
+      RW_TOTAL_MEMORY_BYTES: "5368709120"
+
   redpanda:
     image: redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     command:
