@@ -29,6 +29,17 @@ services:
     environment:
       RW_TOTAL_MEMORY_BYTES: "5368709120"
 
+  # T46: at 10 M rows RustFS answered Hummock GC's DeleteObjects too slowly; the meta node
+  # gave up after the 5 s per-attempt default ("Retry attempts exhausted for delete_objects"),
+  # garbage was never removed, and stream-state grew to 45 GB (6 GB live) until the disk
+  # filled. Give GC deletes more time per attempt and more attempts.
+  risingwave-meta:
+    configs:
+      - source: rw-erp-probe-config
+        target: /etc/risingwave/erp-probe.toml
+    environment:
+      RW_CONFIG_PATH: /etc/risingwave/erp-probe.toml
+
   redpanda:
     image: redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     command:
@@ -86,3 +97,10 @@ services:
       timeout: 3s
       retries: 30
       start_period: 10s
+
+configs:
+  rw-erp-probe-config:
+    content: |
+      [storage.object_store.retry]
+      delete_objects_attempt_timeout_ms = 60000
+      delete_objects_retry_attempts = 8
