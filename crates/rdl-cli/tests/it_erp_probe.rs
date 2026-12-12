@@ -1100,6 +1100,34 @@ impl Harness {
     }
 
     /// Card stop rule: free disk below the limit (default 25 GB).
+    /// Card stop rule while waiting: RisingWave state can grow by tens of GB between steps.
+    fn disk_guard(&self) -> Result<()> {
+        for path in [self.out.as_path(), Path::new("/var/lib/docker")] {
+            let Ok(output) = Command::new("df")
+                .args(["-B1", "--output=avail"])
+                .arg(path)
+                .output()
+            else {
+                continue;
+            };
+            let avail = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .nth(1)
+                .and_then(|l| l.trim().parse::<u64>().ok());
+            if let Some(avail) = avail
+                && avail < self.min_free_bytes
+            {
+                bail!(
+                    "STOP (card rule): free disk {:.1} GB < {:.0} GB on {} while waiting",
+                    avail as f64 / 1e9,
+                    self.min_free_bytes as f64 / 1e9,
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the results disk and the disk holding Docker volumes (they may differ).
     fn check_disk(&mut self, step: &str) -> Result<()> {
         let mut disk = self
@@ -1663,6 +1691,7 @@ impl Harness {
                 expected.rows,
                 expected.seq_sum
             );
+            self.disk_guard()?;
             thread::sleep(Duration::from_secs(5));
         }
     }
@@ -1693,6 +1722,7 @@ impl Harness {
                     json!({"correct_after_secs": null, "timeout_secs": timeout.as_secs(), "polls": polls}),
                 );
             }
+            self.disk_guard()?;
             thread::sleep(Duration::from_secs(10));
         }
     }
