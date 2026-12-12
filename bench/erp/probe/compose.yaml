@@ -1,0 +1,69 @@
+# T46 ERP probe: test-only services on top of deploy/compose.yaml + deploy/compose.risingwave.yaml.
+# it_erp_probe copies this file next to them (deploy/compose.erp-probe.yaml in its temp project)
+# and starts it in the same compose project, so every service shares the `rdl` network:
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.risingwave.yaml \
+#     -f deploy/compose.erp-probe.yaml --profile risingwave up -d --wait
+#
+# Addresses: Redpanda redpanda:29092 inside the network, 127.0.0.1:19092 from the host.
+# Images are the digests pinned in versions.lock (`fraud_redpanda`, `risingwave`).
+# 仅限开发环境，鉴权已关闭。
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:29092,external://127.0.0.1:19092
+    ports:
+      - "127.0.0.1:19092:19092"
+    mem_limit: 1536m
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # Copy-on-write sinks only reach the main branch through RisingWave's own Iceberg
+  # compaction, which meta dispatches to compactor nodes started in `dedicated_iceberg`
+  # mode (v3.1.2 src/storage/compactor/src/lib.rs, CompactorMode::DedicatedIceberg).
+  # The regular risingwave-compactor keeps compacting Hummock state only.
+  risingwave-iceberg-compactor:
+    profiles: [risingwave]
+    image: ${RISINGWAVE_IMAGE:-risingwavelabs/risingwave:v3.1.2@sha256:7efe24b9006baf4b40cd9623557ebc1c344d3740b81f0b16dac7605aed082d38}
+    command: ["compactor-node"]
+    environment:
+      ENABLE_TELEMETRY: "false"
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?required}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?required}
+      AWS_REGION: us-east-1
+      RW_S3_ENDPOINT: http://rustfs:9000
+      RW_IS_FORCE_PATH_STYLE: "true"
+      RW_DO_NOT_CONFIG_BUCKET_LIFECYCLE: "true"
+      RW_META_ADDR: http://risingwave-meta:5690
+      RW_LISTEN_ADDR: "0.0.0.0:6661"
+      RW_ADVERTISE_ADDR: "risingwave-iceberg-compactor:6661"
+      RW_PROMETHEUS_LISTENER_ADDR: "0.0.0.0:1261"
+      RW_COMPACTOR_MODE: dedicated_iceberg
+      RW_COMPACTOR_TOTAL_MEMORY_BYTES: "1073741824"
+    depends_on:
+      risingwave-meta:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    networks: [rdl]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6661'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s

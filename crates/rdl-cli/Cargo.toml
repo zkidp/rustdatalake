@@ -27,6 +27,8 @@ tracing = "0.1"
 [dev-dependencies]
 # it_migrate_validate injects faults straight into RustFS (T28); same version as rdl-migrate.
 aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# it_erp_probe (T46) produces change events to Redpanda; same crate as rdl-fraud, zstd batches.
+rskafka = { version = "0.6.0", default-features = false, features = ["compression-zstd"] }
 bytes = "1"
 hive_metastore = "0.4.0"
 datafusion = "=54.2.0"
