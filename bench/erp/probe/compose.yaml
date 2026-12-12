@@ -10,11 +10,17 @@
 # 仅限开发环境，鉴权已关闭。
 
 services:
-  # Diagnostics only: the first 10 M-row run lost the compute node after RustFS answered
-  # reads of RisingWave state with HTTP 500 InternalError, and RustFS logged nothing about it.
+  # T46: at 10 M rows RustFS ran out of file descriptors. Docker gives containers a soft
+  # RLIMIT_NOFILE of 1024 (hard 524288) and RustFS 1.0.7 does not raise the soft limit, so
+  # client connections (RisingWave, Spark, rdl) used all 1024; accept() and object reads then
+  # failed ("os error 24"), surfacing as HTTP 500 InternalError / 503 SlowDownRead and a
+  # RisingWave compute panic. deploy/compose.yaml sets no ulimits (outside T46's scope).
+  # RustFS writes its logs to /logs inside the container (RUSTFS_OBS_LOG_DIRECTORY).
   rustfs:
-    environment:
-      RUSTFS_OBS_LOGGER_LEVEL: warn
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
 
   redpanda:
     image: redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd

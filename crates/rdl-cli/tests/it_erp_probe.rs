@@ -2183,6 +2183,10 @@ fn erp_probe_assets_match_requirements() -> Result<()> {
         "probe compose must pin the Redpanda digest"
     );
     ensure!(PROBE_COMPOSE.contains("RW_COMPACTOR_MODE: dedicated_iceberg"));
+    ensure!(
+        PROBE_COMPOSE.contains("soft: 65536"),
+        "RustFS needs a raised RLIMIT_NOFILE at 10 M rows (T46)"
+    );
     for line in PROBE_COMPOSE.lines() {
         let t = line.trim();
         if let Some(port) = t.strip_prefix("- \"")
