@@ -52,6 +52,8 @@
 | **上游贡献** | T43 RustFS：STS 会话策略接受标准 KMS ARN | 无 | 代理准备，**开发者审阅后推送并开 PR** | 修 [rustfs#10245](https://github.com/rustfs/rustfs/issues/10245)，本地分支 + PR 描述草稿 |
 |  | T44 Arroyo：Iceberg sink 的 path-style 与 STS token | 无 | 同上 | 修 [arroyo#1244](https://github.com/ArroyoSystems/arroyo/issues/1244) 第 1、2 点 |
 |  | T45 Iceberg：Flink 2.x 文档的 Hive 连接器 404 | 无 | 同上 | 直接提文档 PR（替代跟踪表第 14 行的 issue 草稿） |
+| **M11 零售 ERP 实时数仓** | T46 可行性验证（1 GB） | 无 | 代理在 `rdl-dev2` 上运行 | [设计](ERP.md)、[卡](tasks/T46-erp-probe.md)：RisingWave 写更新和删除是否正确、`rdl sql` 读取、删除文件由谁合并、`run_id` 重跑、分区裁剪基线；只验证不修复 |
+|  | T47 补缺口 | T46 | 代理 | 并行读取的分区裁剪、compactor 合并带删除的文件；卡在 T46 之后写。T48–T51（20 GB 正式运行、实时大屏、对照组）开发者 2026-12-12 决定搁置 |
 
 ## 依赖与并行
 
@@ -158,6 +160,7 @@ graph LR
 | T28 | 已合并：`rdl migrate validate`（metadata / count / sample 三级，按映射比较）、`status`（只读，列出未完成分片上传）、`--allow-alternative-schemes`（重传 rdl 凭据，开发者决定）；修复 T27 读不了 gzip metadata.json 的缺陷；`it_migrate_validate` 8 项全过；lakekeeper#843 评论草稿待发 | [#34](https://github.com/zkidp/rustdatalake/pull/34) `d14e56e` | [T28](reports/T28.md) |
 | T31 | 已合并：`plan --map-prefix`（最长前缀、按段匹配），改写 metadata.json / manifest / manifest list / position delete 并逐条读回检查，按 9 步顺序执行、带标记可续跑、`resync` 只改写新文件；读回检查中源 manifest 的 schema id 按 iceberg-rust#3635 语义取值（开发者选做法 1，上游发版后删除）；`it_migrate_rewrite` 11 项通过（含 Iceberg Java 读取），T27/T28 回归通过；原始输出 `/mnt/nas/rustdatalake/T31/` | [#38](https://github.com/zkidp/rustdatalake/pull/38) `a625409` | [T31](reports/T31.md) |
 | T32 | 已合并：纯 Rust `hdfs-native` 0.15.1 作为 HDFS 源（HA nameservice、委托 token、只读 `Storage`），`--source-hdfs-conf-dir`，HDFS 表经映射改写迁到 S3；`it_migrate_hdfs` 11 项通过（80 MiB 单文件、HA 切换日志、双 NN 不可达 0.09 s 快速失败、续跑、resync、源 HDFS 只读），T27/T28/T31 回归通过，6 个平台编译通过；Kerberos token 路径未端到端验证（无 KDC，README 给手动步骤）；绕过 `read_range` 越界 panic。原始输出 `/mnt/nas/rustdatalake/T32/4557ac7/` | [#47](https://github.com/zkidp/rustdatalake/pull/47) `4d66716` | [T32](reports/T32.md) |
+| T46 | 已写卡，待派发（2026-12-12） | `task/T46-erp-probe` |  |
 
 ## 目标仓库结构
 
