@@ -1,0 +1,170 @@
+# Fraud benchmark profile for rdl-dev3 (Revision 2: budget-neutral RustFS memory sensitivity).
+# Copied from rdl-dev3.toml; reallocates within the 6144 MiB total R-stack ceiling and sets
+# Revision 2 winning checkpoint_frequency=1 (`--rw-checkpoint-freq 1`; calib_a on rdl-dev3-rustfs
+# used `--rw-checkpoint-freq 4`):
+#   rw_rustfs: 768m -> 1152m (+384m)
+#   rw_rdl_compactor: 512m -> 256m (-256m)
+#   rw_lakekeeper: 384m -> 256m (-128m)
+name = "rdl-dev3-rustfs-neutral"
+description = "rdl-dev3 budget-neutral RustFS sensitivity (rw_rustfs=1152m, total R stack=6144m)"
+default_layout = "vcpu8"
+
+[layouts.vcpu8]
+stack = "0,1,4,5"
+load = "2,3,6,7"
+
+# Exported to compose as RDL_FRAUD_MEM_<KEY>. Engine groups (T34–T36) split `engine` among
+# their own containers and document the split in their group.toml / compose.yaml.
+[memory]
+broker = "1536m"
+redpanda_seastar = "1G"
+kafka_heap = "-Xms1g -Xmx1g"
+redis = "1g"
+engine = "4g"
+# Stack J (T35): Spark engine gets the full 4g engine budget (matching R and F engine budgets);
+# lakehouse sidecars (MinIO, Postgres, HMS) match Flink's bounded sidecar limits and are counted
+# in J stack resources.
+j_spark = "4g"
+j_hms = "1g"
+j_minio = "512m"
+j_postgres = "256m"
+j_hms_heap = "768m"
+# Spark driver/executor JVM heap limits (local[*] runs driver + executor in one JVM).
+j_spark_default_driver_memory = "1g"
+j_spark_tuned_driver_memory = "2560m"
+j_spark_rocksdb_max_mb = "768"
+# Flink (T36): JobManager (1g) + TaskManager (3g) = 4g, matching the R stack engine budget.
+# Lakehouse sidecars (MinIO, Postgres, HMS) are also bounded and counted in F stack resources.
+flink_jm = "1g"
+flink_tm = "3g"
+flink_minio = "512m"
+flink_postgres = "256m"
+flink_hms = "1g"
+
+rw_meta = "320m"
+rw_compute = "2176m"
+rw_compute_bytes = "1879048192"
+rw_frontend = "448m"
+rw_frontend_bytes = "335544320"
+rw_compactor = "1152m"
+rw_compactor_bytes = "1073741824"
+# Budget-neutral R stack lakehouse & state-store services = 384m + 1152m + 256m + 256m = 2048m (2g)
+rw_postgres = "384m"
+rw_rustfs = "1152m"
+rw_lakekeeper = "256m"
+rw_rdl_compactor = "256m"
+rw_parallelism = "4"
+rw_reserved_bytes = "536870912"
+rw_block_cache_mb = "384"
+rw_meta_cache_mb = "192"
+rw_shared_buffer_mb = "192"
+
+[run]
+rates = [500, 1000, 2000, 5000, 10000]
+warmup_secs = 300
+measure_secs = 600
+settle_timeout_secs = 300
+settle_stable_polls = 3
+alert_drain_secs = 30
+offline_decisions = 10000
+request_timeout_ms = 10000
+serve_port = 18080
+store_pool = 4
+
+[probe]
+accounts = 1000
+interval_ms = 1000
+poll_ms = 5
+timeout_ms = 30000
+
+# W1 rules (CONTRACT.md §10). Only the decision service uses these.
+[w1]
+velocity_1m_min = 5
+big_amount_multiple = 10
+card_testing_min_small = 3
+geo_jump_window_ms = 1800000
+score_review_threshold = 0.8
+
+# W2 alert thresholds (CONTRACT.md §6.3). Engines receive them as RDL_FRAUD_* environment
+# variables; tests and formal runs use the same values.
+[w2]
+fan_in_min_senders = 10
+fan_out_min_receivers = 10
+structuring_min_cents = 900000
+structuring_max_cents = 1000000
+structuring_min_count = 3
+
+[synthetic]
+seed = 20261209
+accounts = 1000000
+merchants = 50000
+cities = 2000
+banks = 200
+account_zipf_s = 1.0
+account_group_size = 1000
+merchant_zipf_s = 0.9
+scenario_every = 2000
+account_id_base = 1000000
+history_events = 3000000
+# 3 000 000 events over 30 days (the long-term profile window).
+history_rate = 1.1574074074074074
+
+# Revision 2 budget-neutral runs used checkpoint_frequency=1 (passed via `--rw-checkpoint-freq 1`;
+# calib_a on rdl-dev3-rustfs used `--rw-checkpoint-freq 4`).
+[risingwave.tuned]
+barrier_interval_ms = 250
+checkpoint_frequency = 1
+
+[spark.default]
+deploy_mode = "local[*]"
+driver_memory = "1g"
+executor_memory = "1g"
+state_store = "HDFSBackedStateStoreProvider"
+shuffle_partitions = 200
+trigger = "default"
+max_offsets_per_trigger = "unbounded"
+lake_trigger_secs = 60
+
+[spark.tuned]
+deploy_mode = "local[*]"
+driver_memory = "2560m"
+executor_memory = "2560m"
+state_store = "RocksDBStateStoreProvider"
+rocksdb_changelog_checkpointing = true
+rocksdb_max_memory_mb = 768
+shuffle_partitions = 4
+trigger_ms = 0
+max_offsets_per_trigger = 10000
+min_batches_to_retain = 5
+lake_trigger_secs = 60
+
+[flink.default]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+state_backend = "hashmap"
+incremental_checkpoints = false
+checkpoint_interval_ms = 60000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 100
+parallelism = 1
+task_slots = 1
+state_ttl_hours = 0
+redis_batch_size = 200
+redis_flush_interval_ms = 100
+
+[flink.tuned]
+mode = "session"
+jobmanager_process_size = "768m"
+taskmanager_process_size = "2560m"
+managed_memory_fraction = 0.4
+state_backend = "rocksdb"
+incremental_checkpoints = true
+checkpoint_interval_ms = 15000
+checkpoint_dir = "s3a://checkpoints/flink"
+buffer_timeout_ms = 5
+parallelism = "auto"
+task_slots = 4
+state_ttl_hours = 48
+redis_batch_size = 50
+redis_flush_interval_ms = 10

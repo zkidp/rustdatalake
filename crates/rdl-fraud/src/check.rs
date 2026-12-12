@@ -274,6 +274,45 @@ pub fn compare(
     }
 }
 
+/// Continuous unchanged duration after which the engine is judged to have stopped (T37 2026-12-11).
+pub const DEFAULT_STALL_SECS: u64 = 60;
+/// Sampling cadence for the settle missing-row trace (T37 2026-12-11).
+pub const SETTLE_TRACE_INTERVAL_SECS: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum SettleReason {
+    /// (a) Exported store + alerts matched the reference state.
+    Matched,
+    /// (b) Store + alerts did not change for `stall_secs` (60 s) while still differing from ref.
+    Stalled,
+    /// (c) Reached `settle_timeout_secs` (300 s) while still changing (backlog).
+    Backlog,
+}
+
+/// One point of the settle drain trace (recorded every ~10 s plus start and end).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettlePoint {
+    pub elapsed_secs: f64,
+    pub expected_rows: u64,
+    pub actual_rows: u64,
+    pub missing_rows: u64,
+    pub mismatches: u64,
+    pub alerts_hw: i64,
+    pub changed: bool,
+}
+
+/// Outcome of reference-guided settling (T37 2026-12-11 revision).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettleOutcome {
+    pub reason: SettleReason,
+    /// Total elapsed seconds from end of load flush to settle termination.
+    pub settle_secs: f64,
+    /// Elapsed seconds of the last observed store/alerts change (distinguishes quick stall from slow drain).
+    pub last_change_secs: f64,
+    pub trace: Vec<SettlePoint>,
+}
+
 /// Poll the store until `stable_polls` consecutive exports (2 s apart) are identical.
 /// Returns the seconds waited and the last export.
 pub async fn wait_settled(
@@ -305,6 +344,208 @@ pub async fn wait_settled(
         last = Some((e, hw));
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Reference-guided settling (T37 2026-12-11): repeatedly export and compare against `reference`
+/// until (a) exact match, (b) unchanged for `stall_duration` (60 s), or (c) `timeout` (300 s)
+/// while still changing (`Backlog`). Records missing rows every ~10 s in `SettleOutcome::trace`.
+pub async fn wait_settled_against_ref(
+    o: &CheckOptions,
+    reference: &RefState,
+    store: &AnyStore,
+    broker: &Broker,
+    stall_duration: Duration,
+    timeout: Duration,
+) -> Result<(SettleOutcome, StoreExport, Vec<Alert>)> {
+    type AlertCache = Arc<std::sync::Mutex<Option<(i64, Vec<Alert>)>>>;
+    let alerts_part = Arc::new(broker.partition(TOPIC_ALERTS).await?);
+    let cached_alerts: AlertCache = Arc::new(std::sync::Mutex::new(None));
+    let workload = o.workload;
+    wait_settled_loop(
+        o,
+        reference,
+        stall_duration,
+        timeout,
+        Duration::from_secs(2),
+        SETTLE_TRACE_INTERVAL_SECS,
+        || {
+            let alerts_part = Arc::clone(&alerts_part);
+            let cached_alerts = Arc::clone(&cached_alerts);
+            async move {
+                let mut export = store.export().await?;
+                export.sort();
+                let hw = kafka::high_watermark(&alerts_part).await?;
+                let engine_alerts = match workload {
+                    WorkloadKind::W2 => {
+                        let cached = cached_alerts.lock().ok().and_then(|g| {
+                            g.as_ref()
+                                .filter(|(prev_hw, _)| *prev_hw == hw)
+                                .map(|(_, a)| a.clone())
+                        });
+                        if let Some(prev) = cached {
+                            prev
+                        } else {
+                            let parsed = kafka::read_all(&alerts_part)
+                                .await?
+                                .into_iter()
+                                .map(|f| {
+                                    serde_json::from_slice::<Alert>(&f.value).map_err(|e| {
+                                        FraudError::Data(format!("alert offset {}: {e}", f.offset))
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            if let Ok(mut g) = cached_alerts.lock() {
+                                *g = Some((hw, parsed.clone()));
+                            }
+                            parsed
+                        }
+                    }
+                    WorkloadKind::W1 => Vec::new(),
+                };
+                Ok((export, hw, engine_alerts))
+            }
+        },
+    )
+    .await
+}
+
+async fn wait_settled_loop<F, Fut>(
+    o: &CheckOptions,
+    reference: &RefState,
+    stall_duration: Duration,
+    timeout: Duration,
+    poll_interval: Duration,
+    trace_interval_secs: f64,
+    mut poll_fn: F,
+) -> Result<(SettleOutcome, StoreExport, Vec<Alert>)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(StoreExport, i64, Vec<Alert>)>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut last_change_at = start;
+    let mut last_snapshot: Option<(StoreExport, i64)> = None;
+    let mut last_trace_secs: Option<f64> = None;
+    let mut trace: Vec<SettlePoint> = Vec::new();
+
+    loop {
+        let (export, hw, engine_alerts) = poll_fn().await?;
+        let now = tokio::time::Instant::now();
+        let elapsed_secs = now.duration_since(start).as_secs_f64();
+
+        let mut tmp = CheckOutcome::default();
+        compare(o, reference, &export, &engine_alerts, &mut tmp);
+        let matches = tmp.tables_match();
+        let expected_rows: u64 = tmp.rows.iter().map(|r| r.expected_rows).sum();
+        let actual_rows: u64 = tmp.rows.iter().map(|r| r.actual_rows).sum();
+        let missing_rows: u64 = tmp
+            .rows
+            .iter()
+            .map(|r| r.expected_rows.saturating_sub(r.actual_rows))
+            .sum();
+        let mismatches: u64 = tmp.rows.iter().map(|r| r.mismatches).sum();
+
+        let changed = match &last_snapshot {
+            None => {
+                last_change_at = now;
+                true
+            }
+            Some((prev_exp, prev_hw)) => {
+                let c = *prev_exp != export || *prev_hw != hw;
+                if c {
+                    last_change_at = now;
+                }
+                c
+            }
+        };
+
+        let make_point = || SettlePoint {
+            elapsed_secs,
+            expected_rows,
+            actual_rows,
+            missing_rows,
+            mismatches,
+            alerts_hw: hw,
+            changed,
+        };
+
+        let should_trace =
+            last_trace_secs.is_none_or(|prev| elapsed_secs - prev >= trace_interval_secs - 1e-6);
+        if should_trace {
+            trace.push(make_point());
+            last_trace_secs = Some(elapsed_secs);
+        }
+
+        let stalled = now.duration_since(last_change_at) >= stall_duration;
+        let timed_out = now.duration_since(start) >= timeout;
+        let done_reason = if matches {
+            Some(SettleReason::Matched)
+        } else if stalled {
+            Some(SettleReason::Stalled)
+        } else if timed_out {
+            Some(SettleReason::Backlog)
+        } else {
+            None
+        };
+
+        if let Some(reason) = done_reason {
+            if !should_trace {
+                trace.push(make_point());
+            }
+            let last_change_secs = last_change_at.duration_since(start).as_secs_f64();
+            if reason == SettleReason::Backlog {
+                tracing::warn!(
+                    elapsed_secs,
+                    missing_rows,
+                    mismatches,
+                    "store still changing at settle timeout ({timeout:?}); recording BACKLOG"
+                );
+            }
+            return Ok((
+                SettleOutcome {
+                    reason,
+                    settle_secs: elapsed_secs,
+                    last_change_secs,
+                    trace,
+                },
+                export,
+                engine_alerts,
+            ));
+        }
+
+        last_snapshot = Some((export, hw));
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Run comparison + optional offline decision check against a pre-fetched reference and export.
+pub async fn run_with_snapshot(
+    o: &CheckOptions,
+    reference: &RefState,
+    txns: &[Txn],
+    export: &StoreExport,
+    engine_alerts: &[Alert],
+    store: &AnyStore,
+) -> Result<CheckOutcome> {
+    let mut out = CheckOutcome {
+        ref_events: match o.workload {
+            WorkloadKind::W1 => reference.w1_applied() + reference.w1_late(),
+            WorkloadKind::W2 => reference.w2_applied() + reference.w2_late(),
+        },
+        ref_late: match o.workload {
+            WorkloadKind::W1 => reference.w1_late(),
+            WorkloadKind::W2 => reference.w2_late(),
+        },
+        engine_late: store.late_dropped(o.workload.as_str()).await?,
+        ..CheckOutcome::default()
+    };
+    compare(o, reference, export, engine_alerts, &mut out);
+    if o.workload == WorkloadKind::W1
+        && let Some(url) = &o.serve_url
+    {
+        offline_decisions(o, url, reference, txns, &mut out).await?;
+    }
+    Ok(out)
 }
 
 /// `min(n, len)` evenly spaced transactions (index `i * len / n`, offset order), probe
@@ -659,5 +900,145 @@ mod sample_tests {
         ];
         let s = offline_sample(&txns, 10);
         assert_eq!(s.iter().map(|t| t.txn_id).collect::<Vec<_>>(), [1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use crate::event::Txn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const T0: i64 = 1_765_238_400_000;
+
+    fn make_ref_and_opts(n: i64) -> (RefState, CheckOptions) {
+        let mut s = RefState::new(AlertThresholds::default());
+        for i in 0..n {
+            s.apply_txn(&Txn {
+                txn_id: i + 1,
+                event_time: T0 + i * 100,
+                account_id: i,
+                merchant_id: 1,
+                category: String::new(),
+                amount_cents: 500,
+                city_id: 1,
+                device_id: 1,
+                channel: String::new(),
+            });
+        }
+        let o = CheckOptions {
+            group: "r-redis".into(),
+            source: "synthetic".into(),
+            rate: 1000,
+            workload: WorkloadKind::W1,
+            broker: String::new(),
+            feature_store: "memory:".into(),
+            thresholds: AlertThresholds::default(),
+            rules: RuleConfig::default(),
+            profiles_file: None,
+            model_file: None,
+            serve_url: None,
+            offline_decisions: 0,
+        };
+        (s, o)
+    }
+
+    fn partial_export(reference: &RefState, take: usize) -> StoreExport {
+        let mut e = StoreExport {
+            w1_buckets: reference.w1_bucket_rows().into_iter().take(take).collect(),
+            w1_days: reference.w1_day_rows().into_iter().take(take).collect(),
+            ..StoreExport::default()
+        };
+        e.sort();
+        e
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_case_a_matches_reference_promptly() -> Result<()> {
+        let (reference, o) = make_ref_and_opts(10);
+        let calls = AtomicUsize::new(0);
+        let (out, _, _) = wait_settled_loop(
+            &o,
+            &reference,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+            10.0,
+            || {
+                let c = calls.fetch_add(1, Ordering::SeqCst);
+                let take = match c {
+                    0 => 4,
+                    1 => 7,
+                    _ => 10,
+                };
+                let exp = partial_export(&reference, take);
+                async move { Ok((exp, 0, Vec::new())) }
+            },
+        )
+        .await?;
+        assert_eq!(out.reason, SettleReason::Matched);
+        assert!((out.settle_secs - 4.0).abs() < 0.01);
+        assert_eq!(out.trace.last().map(|p| p.missing_rows), Some(0));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_case_b_stalled_for_60s_reports_stalled() -> Result<()> {
+        let (reference, o) = make_ref_and_opts(10);
+        let calls = AtomicUsize::new(0);
+        let (out, _, _) = wait_settled_loop(
+            &o,
+            &reference,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+            10.0,
+            || {
+                let c = calls.fetch_add(1, Ordering::SeqCst);
+                // Progresses at t=0 (4 rows) and t=2s (6 rows), then stalls forever at 6 rows.
+                let take = if c == 0 { 4 } else { 6 };
+                let exp = partial_export(&reference, take);
+                async move { Ok((exp, 0, Vec::new())) }
+            },
+        )
+        .await?;
+        assert_eq!(out.reason, SettleReason::Stalled);
+        assert!((out.last_change_secs - 2.0).abs() < 0.01);
+        assert!((out.settle_secs - 62.0).abs() < 0.01);
+        assert!(out.trace.len() >= 7);
+        assert_eq!(out.trace.last().map(|p| p.missing_rows), Some(8));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_case_c_changing_at_timeout_reports_backlog() -> Result<()> {
+        let (reference, o) = make_ref_and_opts(500);
+        let calls = AtomicUsize::new(0);
+        let (out, _, _) = wait_settled_loop(
+            &o,
+            &reference,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+            10.0,
+            || {
+                let c = calls.fetch_add(1, Ordering::SeqCst);
+                // Steadily adds 2 rows per poll (never stalls, never catches up within 300 s).
+                let take = (10 + c * 2).min(450);
+                let exp = partial_export(&reference, take);
+                async move { Ok((exp, 0, Vec::new())) }
+            },
+        )
+        .await?;
+        assert_eq!(out.reason, SettleReason::Backlog);
+        assert!((out.settle_secs - 300.0).abs() < 0.01);
+        assert!(out.trace.len() >= 30);
+        let first_missing = out.trace.first().map(|p| p.missing_rows).unwrap_or(0);
+        let last_missing = out.trace.last().map(|p| p.missing_rows).unwrap_or(0);
+        assert!(
+            last_missing < first_missing && last_missing > 0,
+            "expected backlog draining slowly: first={first_missing}, last={last_missing}"
+        );
+        Ok(())
     }
 }

@@ -1,0 +1,19 @@
+group,workload,source,max_sustainable_rate,highest_tested_rate,limiting_reason
+r-redis,w1,synthetic,500,1000,@1000: fresh p99 2114ms>2000ms
+r-direct-tuned,w1,synthetic,0,500,"@500: lat p99 2170.9ms>100ms, fresh p99 3527ms>2000ms, check=LATE"
+r-direct-default,w1,synthetic,0,500,"@500: rate 133.5<495.0, settle 64.4s>30s, lat p99 9306.1ms>100ms, fresh p99 30015ms>2000ms, check=MISMATCH"
+f-tuned,w1,synthetic,2000,5000,"@5000: rate 4929.2<4950.0, lat p99 250.6ms>100ms, check=LATE"
+f-default,w1,synthetic,1000,2000,"@2000: settle 74.6s>30s, fresh p99 30015ms>2000ms, check=MISMATCH, offline=MISMATCH (8061/10000)"
+f-tuned-kafka,w1,synthetic,2000,5000,@5000: check=ERROR (Redis error: Connection refused (os error 111))
+j-tuned,w1,synthetic,1000,2000,@2000: fresh p99 2124ms>2000ms
+j-default,w1,synthetic,0,500,@500: fresh p99 30015ms>2000ms
+j-tuned-kafka,w1,synthetic,500,1000,@1000: fresh p99 2111ms>2000ms
+r-redis,w2,synthetic,1000,2000,"@2000: settle 304.6s>30s, fan_in p99 301728ms>10000ms, fan_out p99 302252ms>10000ms, structuring p99 289407ms>10000ms, check=BACKLOG"
+r-direct-tuned,w2,synthetic,1000,2000,"@2000: settle 305.2s>30s, fan_in p99 267649ms>10000ms, fan_out p99 266994ms>10000ms, structuring p99 259260ms>10000ms, check=BACKLOG"
+r-direct-default,w2,synthetic,500,1000,"@1000: settle 305.3s>30s, fan_in p99 197657ms>10000ms, fan_out p99 195690ms>10000ms, structuring p99 198836ms>10000ms, check=BACKLOG"
+f-tuned,w2,synthetic,5000,10000,"@10000: settle 301.5s>30s, fan_in p99 258736ms>10000ms, fan_out p99 258736ms>10000ms, structuring p99 258474ms>10000ms, check=BACKLOG"
+f-default,w2,synthetic,500,1000,"@1000: settle 67.4s>30s, fan_in p99 138936ms>10000ms, fan_out p99 138281ms>10000ms, structuring p99 138281ms>10000ms, check=MISMATCH"
+f-tuned-kafka,w2,synthetic,5000,10000,"@10000: settle 303.1s>30s, fan_in p99 356254ms>10000ms, fan_out p99 356254ms>10000ms, structuring p99 356254ms>10000ms, check=BACKLOG"
+j-tuned,w2,synthetic,5000,10000,"@10000: settle 305.3s>30s, fan_in p99 382206ms>10000ms, fan_out p99 382206ms>10000ms, structuring p99 383255ms>10000ms, check=BACKLOG"
+j-default,w2,synthetic,0,500,"@500: fan_in p99 31998ms>10000ms, fan_out p99 32227ms>10000ms, structuring p99 31359ms>10000ms"
+j-tuned-kafka,w2,synthetic,5000,10000,"@10000: settle 316.7s>30s, fan_in p99 456655ms>10000ms, fan_out p99 456655ms>10000ms, structuring p99 455344ms>10000ms, check=BACKLOG"

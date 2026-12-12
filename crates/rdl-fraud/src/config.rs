@@ -78,6 +78,19 @@ impl Default for ProbeSettings {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RisingWaveTunedSettings {
+    pub barrier_interval_ms: Option<u64>,
+    pub checkpoint_frequency: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RisingWaveSettings {
+    pub tuned: RisingWaveTunedSettings,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FraudProfile {
     pub name: String,
@@ -100,6 +113,8 @@ pub struct FraudProfile {
     pub w2: AlertThresholds,
     #[serde(default)]
     pub synthetic: SyntheticConfig,
+    #[serde(default)]
+    pub risingwave: RisingWaveSettings,
 }
 
 impl FraudProfile {
@@ -285,6 +300,60 @@ mod tests {
         .map_err(|e| FraudError::Config(e.to_string()))?;
         assert_eq!(g.ready.len(), 2);
         assert_eq!(g.store_url(), "pg://root@127.0.0.1:4566/dev");
+        Ok(())
+    }
+
+    #[test]
+    fn revision_2_and_3_profiles_parse() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let l1 = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-cache-l1"))?;
+        assert_eq!(
+            l1.memory.get("rw_compute").map(String::as_str),
+            Some("2176m")
+        );
+        assert_eq!(
+            l1.memory.get("rw_compute_bytes").map(String::as_str),
+            Some("2147483648")
+        );
+        assert_eq!(
+            l1.memory.get("rw_block_cache_mb").map(String::as_str),
+            Some("640")
+        );
+        let l2 = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-cache-l2"))?;
+        assert_eq!(
+            l2.memory.get("rw_compute").map(String::as_str),
+            Some("3328m")
+        );
+        assert_eq!(
+            l2.memory.get("rw_compute_bytes").map(String::as_str),
+            Some("3355443200")
+        );
+        assert_eq!(
+            l2.memory.get("rw_block_cache_mb").map(String::as_str),
+            Some("1792")
+        );
+        let rfs = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-rustfs"))?;
+        assert_eq!(
+            rfs.memory.get("rw_rustfs").map(String::as_str),
+            Some("1536m")
+        );
+        assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, Some(250));
+        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, Some(1));
+        let neu = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-rustfs-neutral"))?;
+        assert_eq!(
+            neu.memory.get("rw_rustfs").map(String::as_str),
+            Some("1152m")
+        );
+        assert_eq!(
+            neu.memory.get("rw_rdl_compactor").map(String::as_str),
+            Some("256m")
+        );
+        assert_eq!(
+            neu.memory.get("rw_lakekeeper").map(String::as_str),
+            Some("256m")
+        );
+        assert_eq!(neu.risingwave.tuned.barrier_interval_ms, Some(250));
+        assert_eq!(neu.risingwave.tuned.checkpoint_frequency, Some(1));
         Ok(())
     }
 }
