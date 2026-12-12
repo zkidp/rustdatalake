@@ -1,5 +1,7 @@
 # Fraud benchmark profile for rdl-dev3 (Revision 2: budget-neutral RustFS memory sensitivity).
-# Copied from rdl-dev3.toml; reallocates within the 6144 MiB total R-stack ceiling:
+# Copied from rdl-dev3.toml; reallocates within the 6144 MiB total R-stack ceiling and sets
+# Revision 2 winning checkpoint_frequency=1 (`--rw-checkpoint-freq 1`; calib_a on rdl-dev3-rustfs
+# used `--rw-checkpoint-freq 4`):
 #   rw_rustfs: 768m -> 1152m (+384m)
 #   rw_rdl_compactor: 512m -> 256m (-256m)
 #   rw_lakekeeper: 384m -> 256m (-128m)
@@ -107,9 +109,11 @@ history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
 
+# Revision 2 budget-neutral runs used checkpoint_frequency=1 (passed via `--rw-checkpoint-freq 1`;
+# calib_a on rdl-dev3-rustfs used `--rw-checkpoint-freq 4`).
 [risingwave.tuned]
 barrier_interval_ms = 250
-checkpoint_frequency = 4
+checkpoint_frequency = 1
 
 [spark.default]
 deploy_mode = "local[*]"

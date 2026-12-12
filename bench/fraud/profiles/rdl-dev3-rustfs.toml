@@ -1,5 +1,7 @@
 # Fraud benchmark profile for rdl-dev3 (Revision 2: RustFS memory sensitivity).
-# Copied from rdl-dev3.toml; only rw_rustfs is changed from 768m to 1536m.
+# Copied from rdl-dev3.toml with rw_rustfs=1536m and Revision 2 winning checkpoint_frequency=1
+# (calib_a was run with `--rw-checkpoint-freq 4` overriding this profile; calib_b and selected_b
+# used checkpoint_frequency=1).
 name = "rdl-dev3-rustfs"
 description = "rdl-dev3 RustFS memory sensitivity (rw_rustfs=1536m)"
 default_layout = "vcpu8"
@@ -104,9 +106,11 @@ history_events = 3000000
 # 3 000 000 events over 30 days (the long-term profile window).
 history_rate = 1.1574074074074074
 
+# Revision 2 selected B (250 ms barrier, checkpoint_frequency=1) for calib_b and selected_b;
+# calib_a was run with `--rw-checkpoint-freq 4` overriding this profile.
 [risingwave.tuned]
 barrier_interval_ms = 250
-checkpoint_frequency = 4
+checkpoint_frequency = 1
 
 [spark.default]
 deploy_mode = "local[*]"

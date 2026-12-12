@@ -43,8 +43,8 @@
 | r-direct-tuned | w1 | synthetic | 0 | 500 | @500: lat p99 2170.9ms>100ms, fresh p99 3527ms>2000ms, check=LATE |
 | r-direct-default | w1 | synthetic | 0 | 500 | @500: rate 133.5<495.0, settle 64.4s>30s, lat p99 9306.1ms>100ms, fresh p99 30015ms>2000ms, check=MISMATCH |
 | f-tuned | w1 | synthetic | 2000 | 5000 | @5000: rate 4929.2<4950.0, lat p99 250.6ms>100ms, check=LATE |
-| f-default | w1 | synthetic | 1000 | 2000 | @2000: settle 74.6s>30s, fresh p99 30015ms>2000ms, check=MISMATCH |
-| f-tuned-kafka | w1 | synthetic | 2000 | 2000 | passed all tested tiers |
+| f-default | w1 | synthetic | 1000 | 2000 | @2000: settle 74.6s>30s, fresh p99 30015ms>2000ms, check=MISMATCH, offline=MISMATCH (8061/10000) |
+| f-tuned-kafka | w1 | synthetic | 2000 | 5000 | @5000: check=ERROR (Redis error: Connection refused (os error 111)) |
 | j-tuned | w1 | synthetic | 1000 | 2000 | @2000: fresh p99 2124ms>2000ms |
 | j-default | w1 | synthetic | 0 | 500 | @500: fresh p99 30015ms>2000ms |
 | j-tuned-kafka | w1 | synthetic | 500 | 1000 | @1000: fresh p99 2111ms>2000ms |

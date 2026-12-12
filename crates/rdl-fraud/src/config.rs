@@ -338,7 +338,7 @@ mod tests {
             Some("1536m")
         );
         assert_eq!(rfs.risingwave.tuned.barrier_interval_ms, Some(250));
-        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, Some(4));
+        assert_eq!(rfs.risingwave.tuned.checkpoint_frequency, Some(1));
         let neu = FraudProfile::load(&FraudProfile::path_for(&root, "rdl-dev3-rustfs-neutral"))?;
         assert_eq!(
             neu.memory.get("rw_rustfs").map(String::as_str),
@@ -352,6 +352,8 @@ mod tests {
             neu.memory.get("rw_lakekeeper").map(String::as_str),
             Some("256m")
         );
+        assert_eq!(neu.risingwave.tuned.barrier_interval_ms, Some(250));
+        assert_eq!(neu.risingwave.tuned.checkpoint_frequency, Some(1));
         Ok(())
     }
 }

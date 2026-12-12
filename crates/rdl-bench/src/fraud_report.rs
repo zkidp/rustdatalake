@@ -259,9 +259,21 @@ pub struct FraudSustainableRow {
     pub limiting_reason: String,
 }
 
+#[derive(Clone, Debug)]
+struct ManifestTierRow {
+    group: String,
+    workload: String,
+    source: String,
+    rate: u32,
+    check: String,
+    error: Option<String>,
+    unsustainable_reasons: Vec<String>,
+}
+
 #[derive(Default)]
 struct FraudDataset {
     manifests: Vec<serde_json::Value>,
+    manifest_tiers: Vec<ManifestTierRow>,
     throughput: Vec<ThroughputCsvRow>,
     latency: Vec<LatencyCsvRow>,
     freshness: Vec<FreshnessCsvRow>,
@@ -270,6 +282,57 @@ struct FraudDataset {
     check: Vec<CheckCsvRow>,
     resources: Vec<FraudResourceSummaryRow>,
     cold_idle: Vec<ColdIdleCsvRow>,
+}
+
+fn extract_manifest_tiers(v: &serde_json::Value) -> Vec<ManifestTierRow> {
+    let Some(group) = v.pointer("/group/name").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(workload) = v.get("workload").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(source) = v.get("source").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(tiers) = v.get("tiers").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    tiers
+        .iter()
+        .filter_map(|t| {
+            let rate = t
+                .get("rate")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|r| u32::try_from(r).ok())?;
+            let check = t
+                .get("check")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let error = t
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let unsustainable_reasons = t
+                .get("unsustainable_reasons")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ManifestTierRow {
+                group: group.to_owned(),
+                workload: workload.to_owned(),
+                source: source.to_owned(),
+                rate,
+                check,
+                error,
+                unsustainable_reasons,
+            })
+        })
+        .collect()
 }
 
 fn read_csv_vec<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
@@ -459,6 +522,7 @@ fn load_dataset(root: &Path) -> FraudDataset {
         if let Ok(t) = fs::read_to_string(root.join("manifest.json"))
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
         {
+            ds.manifest_tiers.extend(extract_manifest_tiers(&v));
             ds.manifests.push(v);
         }
     } else {
@@ -466,6 +530,7 @@ fn load_dataset(root: &Path) -> FraudDataset {
             if let Ok(t) = fs::read_to_string(dir.join("manifest.json"))
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
             {
+                ds.manifest_tiers.extend(extract_manifest_tiers(&v));
                 ds.manifests.push(v);
             }
             let tps: Vec<ThroughputCsvRow> = read_csv_vec(&dir.join("fraud_throughput.csv"));
@@ -560,6 +625,14 @@ fn load_dataset(root: &Path) -> FraudDataset {
             b.rate,
         ))
     });
+    ds.manifest_tiers.sort_by(|a, b| {
+        (group_rank(&a.group), &a.workload, &a.source, a.rate).cmp(&(
+            group_rank(&b.group),
+            &b.workload,
+            &b.source,
+            b.rate,
+        ))
+    });
     ds
 }
 
@@ -625,29 +698,70 @@ fn compute_max_sustainable(ds: &FraudDataset, source: &str) -> Vec<FraudSustaina
             keys.insert((tp.group.clone(), tp.workload.clone()));
         }
     }
+    for mt in &ds.manifest_tiers {
+        if mt.source == source {
+            keys.insert((mt.group.clone(), mt.workload.clone()));
+        }
+    }
     let mut ordered: Vec<(String, String)> = keys.into_iter().collect();
     ordered.sort_by(|a, b| (a.1.as_str(), group_rank(&a.0)).cmp(&(b.1.as_str(), group_rank(&b.0))));
 
     let mut out = Vec::new();
     for (group, workload) in ordered {
-        let mut max_ok = 0u32;
-        let mut highest = 0u32;
-        let mut limiting = String::from("passed all tested tiers");
+        let mut rates: BTreeSet<u32> = BTreeSet::new();
         for tp in ds
             .throughput
             .iter()
             .filter(|t| t.group == group && t.workload == workload && t.source == source)
         {
-            highest = highest.max(tp.rate);
-            let (ok, reasons) = evaluate_tier_sustainable(tp, ds);
-            if ok && tp.check == "MATCH" {
-                max_ok = max_ok.max(tp.rate);
-            } else if limiting == "passed all tested tiers" {
-                let mut r = reasons;
-                if tp.check != "MATCH" {
-                    r.push(format!("check={}", tp.check));
+            rates.insert(tp.rate);
+        }
+        for mt in ds
+            .manifest_tiers
+            .iter()
+            .filter(|m| m.group == group && m.workload == workload && m.source == source)
+        {
+            rates.insert(mt.rate);
+        }
+
+        let mut max_ok = 0u32;
+        let mut highest = 0u32;
+        let mut limiting = String::from("passed all tested tiers");
+        for rate in rates {
+            highest = highest.max(rate);
+            if let Some(tp) = ds.throughput.iter().find(|t| {
+                t.group == group && t.workload == workload && t.source == source && t.rate == rate
+            }) {
+                let (ok, mut reasons) = evaluate_tier_sustainable(tp, ds);
+                let check_ok = tp.check == "MATCH";
+                if !check_ok {
+                    reasons.push(format!("check={}", tp.check));
                 }
-                limiting = format!("@{}: {}", tp.rate, r.join(", "));
+                let offline_ok = tp.workload != "w1" || tp.offline_decisions.starts_with("MATCH");
+                if !offline_ok {
+                    let label = if tp.offline_decisions.is_empty() {
+                        "missing"
+                    } else {
+                        tp.offline_decisions.as_str()
+                    };
+                    reasons.push(format!("offline={label}"));
+                }
+                if ok && check_ok && offline_ok {
+                    max_ok = max_ok.max(tp.rate);
+                } else if limiting == "passed all tested tiers" {
+                    limiting = format!("@{}: {}", tp.rate, reasons.join(", "));
+                }
+            } else if let Some(mt) = ds.manifest_tiers.iter().find(|m| {
+                m.group == group && m.workload == workload && m.source == source && m.rate == rate
+            }) && limiting == "passed all tested tiers"
+            {
+                if let Some(err) = mt.error.as_deref().filter(|s| !s.is_empty()) {
+                    limiting = format!("@{rate}: check={} ({err})", mt.check);
+                } else if !mt.unsustainable_reasons.is_empty() {
+                    limiting = format!("@{rate}: {}", mt.unsustainable_reasons.join(", "));
+                } else {
+                    limiting = format!("@{rate}: check={}", mt.check);
+                }
             }
         }
         out.push(FraudSustainableRow {
@@ -1975,6 +2089,128 @@ mod tests {
         }
         assert!(out_dir.join("fraud_resources_summary.csv").is_file());
         assert!(out_dir.join("fraud_sustainable_max.csv").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn error_tier_without_throughput_row_sets_highest_rate_and_limiting_reason()
+    -> Result<(), BenchError> {
+        let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+            path: "tmp".into(),
+            source,
+        })?;
+        let root = dir.path();
+        let io = |path: &Path, e| BenchError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        };
+
+        let r500 = root.join("f-tuned-kafka").join("w1").join("rate_500");
+        fs::create_dir_all(&r500).map_err(|e| io(&r500, e))?;
+        fs::write(
+            r500.join("manifest.json"),
+            r#"{"kind":"fraud","group":{"name":"f-tuned-kafka"},"workload":"w1","source":"synthetic","tiers":[{"rate":500,"check":"MATCH","offline_decisions":"MATCH (10000)","sustainable":true}]}"#,
+        )
+        .map_err(|e| io(&r500, e))?;
+        fs::write(
+            r500.join("fraud_throughput.csv"),
+            "group,workload,source,rate,measure_secs,sent,completed,errors,achieved_rate,ref_late,engine_late,settle_secs,check,offline_decisions\n\
+             f-tuned-kafka,w1,synthetic,500,600.0,300000,300000,0,500.0,0,0,3.0,MATCH,MATCH (10000)\n",
+        )
+        .map_err(|e| io(&r500, e))?;
+        fs::write(
+            r500.join("fraud_latency.csv"),
+            "group,workload,source,rate,stage,count,errors,p50_ms,p95_ms,p99_ms,p999_ms,max_ms,mean_ms\n\
+             f-tuned-kafka,w1,synthetic,500,client,300000,0,1.8,3.0,4.0,8.0,12.0,2.1\n",
+        )
+        .map_err(|e| io(&r500, e))?;
+        fs::write(
+            r500.join("fraud_freshness.csv"),
+            "group,source,rate,probes,timeouts,p50_ms,p95_ms,p99_ms,max_ms\n\
+             f-tuned-kafka,synthetic,500,600,0,15.0,80.0,120.0,200.0\n",
+        )
+        .map_err(|e| io(&r500, e))?;
+
+        // Rate 1000 failed with ERROR before writing fraud_throughput.csv.
+        let r1000 = root.join("f-tuned-kafka").join("w1").join("rate_1000");
+        fs::create_dir_all(&r1000).map_err(|e| io(&r1000, e))?;
+        fs::write(
+            r1000.join("manifest.json"),
+            r#"{"kind":"fraud","group":{"name":"f-tuned-kafka"},"workload":"w1","source":"synthetic","tiers":[{"rate":1000,"check":"ERROR","offline_decisions":"skipped","error":"Redis error: Connection refused (os error 111)","sustainable":false,"unsustainable_reasons":["tier failed: Redis error: Connection refused (os error 111)"]}]}"#,
+        )
+        .map_err(|e| io(&r1000, e))?;
+
+        let ds = load_dataset(root);
+        let sust = compute_max_sustainable(&ds, "synthetic");
+        assert_eq!(sust.len(), 1);
+        assert_eq!(sust[0].max_sustainable_rate, 500);
+        assert_eq!(sust[0].highest_tested_rate, 1000);
+        assert!(sust[0].limiting_reason.contains("@1000"));
+        assert!(sust[0].limiting_reason.contains("check=ERROR"));
+        assert!(sust[0].limiting_reason.contains("Connection refused"));
+        Ok(())
+    }
+
+    #[test]
+    fn w1_offline_mismatch_is_excluded_from_max_sustainable() -> Result<(), BenchError> {
+        let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+            path: "tmp".into(),
+            source,
+        })?;
+        let root = dir.path();
+        let io = |path: &Path, e| BenchError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        };
+
+        for (rate, offline) in [
+            (500u32, "MATCH (10000)"),
+            (1000u32, "MISMATCH (9900/10000)"),
+        ] {
+            let rdir = root.join("r-redis").join("w1").join(format!("rate_{rate}"));
+            fs::create_dir_all(&rdir).map_err(|e| io(&rdir, e))?;
+            fs::write(
+                rdir.join("manifest.json"),
+                r#"{"kind":"fraud","group":{"name":"r-redis"},"workload":"w1","source":"synthetic"}"#,
+            )
+            .map_err(|e| io(&rdir, e))?;
+            fs::write(
+                rdir.join("fraud_throughput.csv"),
+                format!(
+                    "group,workload,source,rate,measure_secs,sent,completed,errors,achieved_rate,ref_late,engine_late,settle_secs,check,offline_decisions\n\
+                     r-redis,w1,synthetic,{rate},600.0,300000,300000,0,{rate}.0,0,0,3.0,MATCH,{offline}\n"
+                ),
+            )
+            .map_err(|e| io(&rdir, e))?;
+            fs::write(
+                rdir.join("fraud_latency.csv"),
+                format!(
+                    "group,workload,source,rate,stage,count,errors,p50_ms,p95_ms,p99_ms,p999_ms,max_ms,mean_ms\n\
+                     r-redis,w1,synthetic,{rate},client,300000,0,2.0,4.0,5.0,10.0,20.0,2.5\n"
+                ),
+            )
+            .map_err(|e| io(&rdir, e))?;
+            fs::write(
+                rdir.join("fraud_freshness.csv"),
+                format!(
+                    "group,source,rate,probes,timeouts,p50_ms,p95_ms,p99_ms,max_ms\n\
+                     r-redis,synthetic,{rate},600,0,100.0,300.0,500.0,800.0\n"
+                ),
+            )
+            .map_err(|e| io(&rdir, e))?;
+        }
+
+        let ds = load_dataset(root);
+        let sust = compute_max_sustainable(&ds, "synthetic");
+        assert_eq!(sust.len(), 1);
+        assert_eq!(sust[0].max_sustainable_rate, 500);
+        assert_eq!(sust[0].highest_tested_rate, 1000);
+        assert!(sust[0].limiting_reason.contains("@1000"));
+        assert!(
+            sust[0]
+                .limiting_reason
+                .contains("offline=MISMATCH (9900/10000)")
+        );
         Ok(())
     }
 }
