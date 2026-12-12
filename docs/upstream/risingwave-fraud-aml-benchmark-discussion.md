@@ -1,6 +1,6 @@
 # `risingwavelabs/risingwave`：银行反欺诈与反洗钱基准对比（Discussions → Show and tell）
 
-- **状态：** 草稿就绪（讨论帖，不是 issue）。由开发者审阅后用自己的账号发到 <https://github.com/risingwavelabs/risingwave/discussions> 的 **Show and tell** 分类。
+- **状态：** 已提交：2026-12-13 发到 Show and tell，[#28407](https://github.com/orgs/risingwavelabs/discussions/28407)。
 - **来源任务：** T37（[报告](../reports/T37.md)、[结果](../../results/fraud/README.md)）。
 - **为什么发讨论帖而不是 issue：** RisingWave 比 Flink 慢、用 CPU 多，主要来自状态存在对象存储上这一架构选择，不是缺陷。这里分享数据并请官方解读和给出建议。能确定的缺陷另起 issue（见 [risingwave-storage-memory-config-ignored.md](risingwave-storage-memory-config-ignored.md)）。
 - **查重（2026-12-13）：** 在 issues 和 Discussions 中搜索 “fraud”、“benchmark flink”、“point lookup”、“serving latency”，没有同类对比帖。相关的 issue 有 [#25914](https://github.com/risingwavelabs/risingwave/issues/25914)（物化视图服务延迟指标）、[#17479](https://github.com/risingwavelabs/risingwave/issues/17479)（块缓存尾延迟），帖子里提到即可。
