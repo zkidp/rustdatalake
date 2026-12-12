@@ -21,6 +21,12 @@ WITH (
     s3.path.style.access = 'true',
     vended_credentials = 'true',
     commit_checkpoint_interval = 10,
+    -- T46 workaround: with this option RisingWave does not shuffle the sink input by the
+    -- precomputed partition value (create_sink.rs get_partition_compute_info_for_iceberg).
+    -- Without it, updates that move a row to another delivery_date were written wrong
+    -- (old row kept, new row lost) in the smoke run; the table itself still exists.
+    create_table_if_not_exists = 'true',
+    partition_by = 'delivery_date',
     enable_compaction = 'true',
     compaction_interval_sec = 60
 );
