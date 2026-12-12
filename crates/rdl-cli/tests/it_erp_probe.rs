@@ -26,6 +26,7 @@
 //! - `RDL_IT_ERP_COMPACT_EVERY_SECS` (default 60): `rdl compact` cadence during step 3c
 //! - `RDL_IT_ERP_WARM_RUNS` (default 5): warm runs per timed query
 //! - `RDL_IT_ERP_MIN_FREE_GB` (default 25): stop when the disk has less free space (card rule)
+//! - `RDL_IT_ERP_SMOKE=1`: small smoke run; continue past 3b without a >= 96 MiB file
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -2401,8 +2402,10 @@ fn it_erp_probe() -> Result<()> {
         .as_u64()
         .unwrap_or(0);
     hns.record(&["step3b", "A", "big_files_before"], json!(big_files))?;
+    // Smoke runs (small RDL_IT_ERP_ROWS) set RDL_IT_ERP_SMOKE=1 to exercise the later steps;
+    // their 3b result does not answer the card's question.
     ensure!(
-        big_files > 0,
+        big_files > 0 || env_u64("RDL_IT_ERP_SMOKE", 0) == 1,
         "STOP: no data file >= 96 MiB after 3a; rerun with more RDL_IT_ERP_ROWS"
     );
     let mut changes_3b = Vec::new();
