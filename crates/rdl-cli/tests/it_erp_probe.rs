@@ -2258,6 +2258,8 @@ fn it_erp_probe() -> Result<()> {
     );
     let catalog = hns.catalog()?;
     hns.rt.block_on(create_tables(&catalog))?;
+    // The Kafka source refuses a missing topic: create it (8 partitions) first.
+    hns.rt.block_on(Producer::connect(note_len))?;
     hns.rw_exec(SOURCE_SQL)?;
     hns.rw_exec(VIEWS_SQL)?;
     hns.rw_exec(SINK_MOR_SQL)?;
