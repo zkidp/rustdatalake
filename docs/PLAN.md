@@ -57,6 +57,7 @@
 | **M12 实时入湖** | INGEST 设计 | 无 | 协调者写设计 | [`docs/INGEST.md`](INGEST.md)（2026-12-13 设计稿 v2，已按第一轮评审修改）：只追加的交易流水入湖，在 1 秒、10 秒、60 秒三档新鲜度下，比写入、存储、目录、合并、查询的总资源；阶段 A 各写入程序写同一套 R 湖层，阶段 B 用同一速率浸泡比较 R 湖层和 J 湖层；正式运行在 rdl-dev3；拆为 T52–T55，T55 依赖 T47 补齐过滤下推；第 8 节问题开发者 2026-12-13 全部确定 |
 |  | T52 可行性验证 | 无 | 代理在 `rdl-dev2` 上运行 | [卡](tasks/T52-ingest-probe.md)：每秒提交加并发合并 1 小时、快照过期与文件清理、Iceberg Java 经 Lakekeeper 写 RustFS、Kafka Connect sink 源码构建、对象存储请求计数、写放大；只验证不实现 |
 |  | T53–T55 | T52（T55 还依赖 T47） | 代理 | `rdl ingest` 与测量程序、JVM 对照组、在 `rdl-dev3` 正式运行；卡在 T52 之后写 |
+| **M13 展示与推广** | T56 示例展示页面 | 无 | 代理（开发者本机即可） | [卡](tasks/T56-showcase-site.md)：GitHub Pages 单页，架构图、可交互的批量与实时基准图表、终端演示、上游贡献；数据由新子命令 `rdl bench site` 从 `results/` 生成并在 CI 中校验一致；派发前开发者确认浏览器 JavaScript、开启 Pages、默认地址 |
 
 ## 依赖与并行
 
@@ -166,6 +167,7 @@ graph LR
 | T32 | 已合并：纯 Rust `hdfs-native` 0.15.1 作为 HDFS 源（HA nameservice、委托 token、只读 `Storage`），`--source-hdfs-conf-dir`，HDFS 表经映射改写迁到 S3；`it_migrate_hdfs` 11 项通过（80 MiB 单文件、HA 切换日志、双 NN 不可达 0.09 s 快速失败、续跑、resync、源 HDFS 只读），T27/T28/T31 回归通过，6 个平台编译通过；Kerberos token 路径未端到端验证（无 KDC，README 给手动步骤）；绕过 `read_range` 越界 panic。原始输出 `/mnt/nas/rustdatalake/T32/4557ac7/` | [#47](https://github.com/zkidp/rustdatalake/pull/47) `4d66716` | [T32](reports/T32.md) |
 | T46 | 已写卡，待派发（2026-12-12） | `task/T46-erp-probe` |  |
 | T52 | 已写卡，待派发（2026-12-13） | `task/T52-ingest-probe` |  |
+| T56 | 已写卡，待开发者确认 3 个问题后派发（2026-12-13） | `task/T56-showcase-site` |  |
 
 ## 目标仓库结构
 
