@@ -65,6 +65,7 @@ use rskafka::{
 };
 use serde_json::{Value, json};
 
+const SYSTEM_SQL: &str = include_str!("../../../bench/erp/probe/00_system.sql");
 const SOURCE_SQL: &str = include_str!("../../../bench/erp/probe/01_source.sql");
 const VIEWS_SQL: &str = include_str!("../../../bench/erp/probe/02_views.sql");
 const SINK_MOR_SQL: &str = include_str!("../../../bench/erp/probe/03_sink_mor.sql");
@@ -2229,6 +2230,7 @@ fn erp_probe_assets_match_requirements() -> Result<()> {
             );
         }
     }
+    ensure!(SYSTEM_SQL.contains("time_travel_retention_ms = 0"));
     ensure!(SOURCE_SQL.contains("topic = 'erp.online_order_item'"));
     ensure!(
         VIEWS_SQL.contains("ORDER BY change_seq DESC") && VIEWS_SQL.contains("WHERE op <> 'D'")
@@ -2324,6 +2326,7 @@ fn it_erp_probe() -> Result<()> {
     hns.rt.block_on(create_tables(&catalog))?;
     // The Kafka source refuses a missing topic: create it (8 partitions) first.
     hns.rt.block_on(Producer::connect(note_len))?;
+    hns.rw_exec(SYSTEM_SQL)?;
     hns.rw_exec(SOURCE_SQL)?;
     hns.rw_exec(VIEWS_SQL)?;
     hns.rw_exec(SINK_MOR_SQL)?;
