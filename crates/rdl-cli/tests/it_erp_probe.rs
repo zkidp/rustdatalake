@@ -1093,32 +1093,42 @@ impl Harness {
     }
 
     /// Card stop rule: free disk below the limit (default 25 GB).
+    /// Checks the results disk and the disk holding Docker volumes (they may differ).
     fn check_disk(&mut self, step: &str) -> Result<()> {
-        let output = Command::new("df")
-            .args(["-B1", "--output=avail"])
-            .arg(&self.out)
-            .output();
-        let Ok(output) = output else {
-            return Ok(());
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let Some(avail) = text
-            .lines()
-            .nth(1)
-            .and_then(|l| l.trim().parse::<u64>().ok())
-        else {
-            return Ok(());
-        };
         let mut disk = self
             .summary
             .get("disk_free_bytes")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        disk[step] = json!(avail);
+        let mut lowest: Option<(u64, String)> = None;
+        for path in [self.out.clone(), PathBuf::from("/var/lib/docker")] {
+            let Ok(output) = Command::new("df")
+                .args(["-B1", "--output=avail"])
+                .arg(&path)
+                .output()
+            else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&output.stdout);
+            let Some(avail) = text
+                .lines()
+                .nth(1)
+                .and_then(|l| l.trim().parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let label = path.display().to_string();
+            disk[step][&label] = json!(avail);
+            if lowest.as_ref().is_none_or(|(a, _)| avail < *a) {
+                lowest = Some((avail, label));
+            }
+        }
         self.record(&["disk_free_bytes"], disk)?;
-        if avail < self.min_free_bytes {
+        if let Some((avail, label)) = lowest
+            && avail < self.min_free_bytes
+        {
             bail!(
-                "STOP (card rule): free disk {:.1} GB < {:.0} GB at step {step}",
+                "STOP (card rule): free disk {:.1} GB < {:.0} GB on {label} at step {step}",
                 avail as f64 / 1e9,
                 self.min_free_bytes as f64 / 1e9
             );
