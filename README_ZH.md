@@ -6,6 +6,55 @@
 
 > **安全提示：** 本栈默认**鉴权已关闭，仅限开发环境使用**。所有宿主机暴露端口均绑定 `127.0.0.1`，首次启动时自动生成随机凭据写入 `deploy/.env`（已加入 `.gitignore`），请勿暴露到公网或用于生产环境。
 
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph sources["Sources"]
+        K["Kafka / Redpanda topics"]
+        HMS["Existing Hive Metastore<br/>+ S3 / HDFS tables"]
+    end
+
+    subgraph rdl["rdl CLI (single Rust binary)"]
+        UP["rdl up / init / seed"]
+        SQL["rdl sql<br/>(DataFusion)"]
+        MIG["rdl migrate"]
+        CMP["rdl compact"]
+    end
+
+    subgraph lake["Lakehouse (Docker Compose)"]
+        RW["RisingWave<br/>streaming ingestion"]
+        LK["Lakekeeper<br/>Iceberg REST catalog"]
+        PG[("Postgres<br/>catalog metadata")]
+        FS[("RustFS<br/>S3 object store")]
+        IC["iceberg-compaction<br/>small-file compaction"]
+    end
+
+    K --> RW
+    RW -- "Iceberg sink" --> LK
+    HMS -- "plan / run / validate" --> MIG
+    MIG --> LK
+    UP -. "bootstrap + TPC-H seed" .-> LK
+    SQL -- "REST catalog" --> LK
+    LK --- PG
+    LK -- "STS credentials" --> FS
+    SQL -- "Parquet reads" --> FS
+    RW -- "data files + state" --> FS
+    CMP --> IC
+    IC --> LK
+```
+
+除 Postgres 外，所有服务都用 Rust 编写，不需要 JVM。`rdl sql` 也可以连接任意外部 Iceberg REST catalog（见[连接外部 Iceberg catalog](#连接外部-iceberg-catalog)）。
+
+### 适用场景
+
+| 负载 | 适合程度 | 依据 |
+| --- | --- | --- |
+| 湖上批量分析（每日作业、TPC-H 类查询） | **强项**：比 Spark 快 2.8–4.8 倍，CPU 约为其四分之一 | [基准结论](#基准结论) |
+| 准实时入湖（秒级到分钟级） | 已支持；专项基准进行中（[docs/INGEST.md](docs/INGEST.md)） | — |
+| 毫秒级流式判定（刷卡反欺诈） | **不如 Flink**：内存更少，但引擎 CPU 约为 3 倍、特征延迟更高 | [实时反欺诈与反洗钱基准](#实时反欺诈与反洗钱基准) |
+| 把现有 Hive + Spark 表迁到 Iceberg REST | 已支持（`rdl migrate`） | [从 Hive Metastore + Spark 迁移](#从-hive-metastore--spark-迁移migrating-from-hive-metastore--spark) |
+
 ## 基准结论
 
 下表数字均来自 Google Cloud `c3-standard-8`（8 vCPU、32 GiB 内存；每套栈 8.00 CPU / 28 GiB cgroup 限额）主运行（`gcp-manual-20261206`，commit `87c04d5`，1 轮冷查 + 5 轮热查，22 条 TPC-H 查询）。经第二台独立虚拟机（`20261207t000351z-repeat`）复跑核验，7/7 组可比热轮中位数偏差均在 ±15% 以内。完整数据表、SVG 图表、原始 CSV 与方法说明见 [results/README.md](results/README.md)。
@@ -21,11 +70,51 @@
 | SF1 峰值内存中位数 | `1,083.8 MiB` | `1,345.6 MiB` | `9,443.6 MiB` | `3,457.8 MiB` |
 | 正确性 SF1 / SF10（`MATCH/MISMATCH/FAIL`） | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `118/0/14` |
 
+![TPC-H SF10 逐条查询耗时](results/charts/tpch_latency_sf10.svg)
+
+| 峰值内存 | 冷启动 |
+| --- | --- |
+| ![各栈峰值内存](results/charts/memory.svg) | ![各栈冷启动时间](results/charts/cold_start.svg) |
+
 来自 [results/README.md](results/README.md) 的关键说明：
 
 - **R 栈比 M 栈慢 `1.22×–1.38×`：** 按热轮总中位数，R 栈（RustFS `1.0.7`）在 SF1 上比 M 栈（MinIO）慢 `1.32×`（主运行）/ `1.22×`（复跑）（`6.06 s` vs `4.59 s`；`6.08 s` vs `4.97 s`），在 SF10 上慢 `1.37×`（主运行）/ `1.38×`（复跑）（`68.65 s` vs `50.23 s`；`68.30 s` vs `49.39 s`）。经调查（[docs/reports/T20.md](docs/reports/T20.md)、[docs/reports/T23.md](docs/reports/T23.md)、[docs/reports/T24.md](docs/reports/T24.md)），页缓存命中的 1–4 MiB range GET 内核态 CPU 偏高 `2.4×–3.25×` 的主因是 RustFS 在 Linux 上将 mimalloc `purge_delay` 强制设为 `0`，详见 [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059)。上游已在 [rustfs/rustfs#10124](https://github.com/rustfs/rustfs/pull/10124) 修复，待 RustFS 发版后复测。
 - **SF10 峰值内存三套完成栈接近（`~13.7–14.1 GiB`）：** SF10 下 R 栈（`13.76 GiB`）、M 栈（`14.11 GiB`）与 `j/tuned`（`13.67 GiB`）峰值内存中位数接近；R 栈的内存优势主要体现在 SF1 峰值（`1,083.8 MiB` 对 `j/tuned` 的 `9,443.6 MiB`）和空闲内存（SF1 `487.3 MiB` 对 `1,082.0 MiB`；SF10 `3,117.0 MiB` 对 `3,738.0 MiB`）。
 - **制品体积口径：** 容器镜像体积采用 `linux/amd64` OCI/Docker manifest 压缩下载体积（栈内按 blob digest 去重；J 栈为 4 个固定基础镜像加 3 个固定 Maven JAR）。R 栈和 M 栈的总制品体积额外计入了未压缩的 `203.8 MiB` 宿主机 `rdl` release 二进制，口径对 R 和 M 偏保守（[docs/reports/T22.md](docs/reports/T22.md)）。
+
+## 实时反欺诈与反洗钱基准
+
+取银行的两类流处理负载，结果与参考实现逐行核对：
+
+- **W1 刷卡反欺诈（同步）：** 按账户计算 10 秒分桶特征，判定服务对每笔交易读取特征。达标线：判定 p99 ≤ 100 毫秒，特征新鲜度 p99 ≤ 2 秒。
+- **W2 反洗钱（异步）：** 计算集中转入、分散转出、拆分交易三类告警。达标线：告警 p99 ≤ 10 秒。
+
+9 个组对比 RisingWave v3.1.2、Flink 2.3.1 和 Spark 4.1.4 Structured Streaming（各有默认和调优配置，消息队列为 Redpanda 或 Kafka）。所有被测栈都固定在一台 8 vCPU 云主机的同样 **2 个物理核**上；每个速率档 300 秒预热、600 秒测量，逐档加速直到不达标。完整结果见 [results/fraud/README.md](results/fraud/README.md)，报告见 [docs/reports/T37.md](docs/reports/T37.md)。
+
+| 最高可持续速率 | RisingWave + Redis | Flink 调优 | Spark 调优 |
+| --- | ---: | ---: | ---: |
+| W1 刷卡反欺诈（笔/秒） | 500 | **2,000** | 1,000 |
+| W2 反洗钱（事件/秒） | 1,000 | **5,000** | **5,000** |
+
+| 1,000 事件/秒时 | RisingWave + Redis | Flink 调优 | Spark 调优 |
+| --- | ---: | ---: | ---: |
+| W1 特征新鲜度 p99 | 2,114 毫秒 | **33 毫秒** | 1,606 毫秒 |
+| W1 整栈 CPU | 3.41 核 | **1.54 核** | 3.59 核 |
+| W1 整栈内存（中位数） | **3.1 GiB** | 4.5 GiB | 4.6 GiB |
+| 空闲时整栈内存 | **0.7–0.8 GiB** | 2.1–2.6 GiB | 1.6–2.0 GiB |
+
+| W1 最高可持续吞吐 | W2 最高可持续吞吐 |
+| --- | --- |
+| ![W1 最高可持续吞吐](results/fraud/charts/max_sustainable_throughput_w1.svg) | ![W2 最高可持续吞吐](results/fraud/charts/max_sustainable_throughput_w2.svg) |
+
+![每 1,000 TPS 的 CPU 与内存](results/fraud/charts/resource_per_1k_tps.svg)
+
+结论：
+
+- **毫秒级流式判定选 Flink 更合适。** RisingWave 的状态存在对象存储上，在这么小的资源下引擎 CPU 约为 Flink 的 3 倍。加大状态缓存后对象存储读取量降了 88%，积压仍未消除。
+- **RisingWave 内存更少、运维更简单：** 整条流水线约 390 行 SQL，结果通过 Postgres 接口直接查询，并逐行一致地落进 Iceberg。
+- **一部分差距来自我们的对象存储：** RustFS 在 768 MiB 内存上限下被 OOM 杀掉。总预算不变、给 RustFS 1,152 MiB 后，RisingWave 在 W1 1,000 笔/秒下达标，新鲜度 p99 为 392 毫秒（敏感性测试，不计入主表）。
+- 这些结果已在 [RisingWave 讨论 #28407](https://github.com/orgs/risingwavelabs/discussions/28407) 分享给 RisingWave 团队。
 
 ## 组件列表
 
@@ -522,10 +611,13 @@ rdl bench report results/cloud/gcp-manual-20261206 --compare results/cloud/20261
 
 ## 上游贡献
 
-v1.0 开发期间已公开提交的上游 issue 与评论（跟踪记录见 [docs/upstream/README.md](docs/upstream/README.md) 与 [docs/PLAN.md](docs/PLAN.md)）：
+开发期间已公开提交的上游 issue、PR 与评论（跟踪记录见 [docs/upstream/README.md](docs/upstream/README.md) 与 [docs/PLAN.md](docs/PLAN.md)）：
 
 | 上游仓库 | Issue / 评论 | 问题摘要 | 状态 |
 | --- | --- | --- | --- |
+| `rustfs/rustfs` | [#10309](https://github.com/rustfs/rustfs/pull/10309) | PR：会话策略接受标准六段式 KMS 密钥 ARN，并禁止存储桶策略中的 KMS 资源授予 S3 访问 | 已合并（2026-12-12） |
+| `ArroyoSystems/arroyo` | [#1247](https://github.com/ArroyoSystems/arroyo/pull/1247) | PR：Iceberg sink 的 path-style 读取与固定密钥下的 STS token 处理（修复 #1244） | 已提交（2026-12-10），等待审查 |
+| `risingwavelabs/risingwave` | [讨论 #28407](https://github.com/orgs/risingwavelabs/discussions/28407) | 在 2 核预算下与 Flink、Spark 对比的实时反欺诈与反洗钱基准，并向官方请教 | 已发布（2026-12-13） |
 | `rustfs/rustfs` | [#10059](https://github.com/rustfs/rustfs/issues/10059) | 页缓存命中的 1–4 MiB range GET 内核态 CPU 为 MinIO 的 2.4×–3.25×、TTFB 约 2.3×，并附 T23 mimalloc `purge_delay` A/B 数据 | 已提交（2026-12-07；跟进评论 2026-12-08）；上游已在 [#10124](https://github.com/rustfs/rustfs/pull/10124) 修复，TTFB 跟进见 [#10126](https://github.com/rustfs/rustfs/pull/10126) |
 | `apache/iceberg-rust` | [#3847](https://github.com/apache/iceberg-rust/issues/3847) | `ArrowReader` 无条件启用 Parquet `RowFilter`（每个行组 S3 range GET 翻倍）且缺少 Parquet footer 缓存 | 已提交（2026-12-07） |
 | `apache/iceberg-rust` | [#3868](https://github.com/apache/iceberg-rust/pull/3868) | PR：新增可选的 `ArrowReaderOptions::row_filter_enabled`，自行再过滤的调用方可省掉每个行组的第二次 range GET（#3847 的一部分） | 已提交 PR（2026-12-09），待评审 |

@@ -6,6 +6,55 @@ A zero-JVM lakehouse in a box: a single Rust CLI (`rustdatalake` / `rdl`) brings
 
 > **Security notice:** By default, **authentication is disabled — development only**. All host ports bind to `127.0.0.1`, and random credentials are generated on first run into `deploy/.env` (gitignored). Do not expose this stack to public networks or use it in production.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph sources["Sources"]
+        K["Kafka / Redpanda topics"]
+        HMS["Existing Hive Metastore<br/>+ S3 / HDFS tables"]
+    end
+
+    subgraph rdl["rdl CLI (single Rust binary)"]
+        UP["rdl up / init / seed"]
+        SQL["rdl sql<br/>(DataFusion)"]
+        MIG["rdl migrate"]
+        CMP["rdl compact"]
+    end
+
+    subgraph lake["Lakehouse (Docker Compose)"]
+        RW["RisingWave<br/>streaming ingestion"]
+        LK["Lakekeeper<br/>Iceberg REST catalog"]
+        PG[("Postgres<br/>catalog metadata")]
+        FS[("RustFS<br/>S3 object store")]
+        IC["iceberg-compaction<br/>small-file compaction"]
+    end
+
+    K --> RW
+    RW -- "Iceberg sink" --> LK
+    HMS -- "plan / run / validate" --> MIG
+    MIG --> LK
+    UP -. "bootstrap + TPC-H seed" .-> LK
+    SQL -- "REST catalog" --> LK
+    LK --- PG
+    LK -- "STS credentials" --> FS
+    SQL -- "Parquet reads" --> FS
+    RW -- "data files + state" --> FS
+    CMP --> IC
+    IC --> LK
+```
+
+Every service is written in Rust except Postgres; no JVM is required. `rdl sql` can also point at any external Iceberg REST catalog (see [Connecting to an External Iceberg REST Catalog](#connecting-to-an-external-iceberg-rest-catalog)).
+
+### Where RustDataLake fits
+
+| Workload | Fit | Evidence |
+| --- | --- | --- |
+| Batch analytics on the lake (daily jobs, TPC-H style) | **Strong**: 2.8–4.8× faster than Spark with about a quarter of the CPU | [Benchmark Summary](#benchmark-summary) |
+| Near-real-time ingestion into the lake (seconds to minutes) | Supported; a dedicated benchmark is in progress ([docs/INGEST.md](docs/INGEST.md)) | — |
+| Millisecond-level streaming decisions (card fraud) | **Weaker than Flink**: lower memory, but about 3× the engine CPU and higher feature latency | [Real-time Fraud & AML Benchmark](#real-time-fraud--aml-benchmark) |
+| Moving existing Hive + Spark tables onto Iceberg REST | Supported (`rdl migrate`) | [Migrating from Hive Metastore + Spark](#migrating-from-hive-metastore--spark) |
+
 ## Benchmark Summary
 
 Figures below come from the primary Google Cloud `c3-standard-8` (8 vCPU, 32 GiB RAM; 8.00 CPUs / 28 GiB per-stack cgroup budget) run (`gcp-manual-20261206`, commit `87c04d5`, 1 cold + 5 warm rounds, 22 TPC-H queries). Reproducibility was checked against a second independent VM (`20261207t000351z-repeat`): 7/7 comparable warm-round medians are within ±15%. Full tables, SVG charts, raw CSVs, and methodology are published in [results/README.md](results/README.md).
@@ -21,11 +70,51 @@ Figures below come from the primary Google Cloud `c3-standard-8` (8 vCPU, 32 GiB
 | SF1 peak memory median | `1,083.8 MiB` | `1,345.6 MiB` | `9,443.6 MiB` | `3,457.8 MiB` |
 | Correctness SF1 / SF10 (`MATCH/MISMATCH/FAIL`) | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `132/0/0` | `132/0/0` / `118/0/14` |
 
+![TPC-H SF10 per-query latency](results/charts/tpch_latency_sf10.svg)
+
+| Peak memory | Cold start |
+| --- | --- |
+| ![Peak memory by stack](results/charts/memory.svg) | ![Cold start time by stack](results/charts/cold_start.svg) |
+
 Key caveats from [results/README.md](results/README.md):
 
 - **Stack R is `1.22×–1.38×` slower than Stack M:** On warm-round medians, Stack R (RustFS `1.0.7`) is `1.32×` (primary) / `1.22×` (repeat) slower than Stack M (MinIO) at SF1 (`6.06 s` vs `4.59 s`; `6.08 s` vs `4.97 s`) and `1.37×` (primary) / `1.38×` (repeat) slower at SF10 (`68.65 s` vs `50.23 s`; `68.30 s` vs `49.39 s`). Investigation ([docs/reports/T20.md](docs/reports/T20.md), [docs/reports/T23.md](docs/reports/T23.md), [docs/reports/T24.md](docs/reports/T24.md)) traced the extra `2.4×–3.25×` kernel CPU on cached 1–4 MiB range GETs to RustFS forcing mimalloc `purge_delay = 0` on Linux, reported in [rustfs/rustfs#10059](https://github.com/rustfs/rustfs/issues/10059). Upstream fixed this in [rustfs/rustfs#10124](https://github.com/rustfs/rustfs/pull/10124); re-benchmarking awaits a new RustFS release.
 - **SF10 peak memory is similar across completed stacks (`~13.7–14.1 GiB`):** At SF10, median peak memory for Stack R (`13.76 GiB`), Stack M (`14.11 GiB`), and `j/tuned` (`13.67 GiB`) is close; Stack R's lower memory footprint shows primarily at SF1 (`1,083.8 MiB` vs `9,443.6 MiB` for `j/tuned`) and at idle (`487.3 MiB` vs `1,082.0 MiB` at SF1; `3,117.0 MiB` vs `3,738.0 MiB` at SF10).
 - **Artifact volume accounting:** Container image volumes use `linux/amd64` compressed download sizes from OCI/Docker manifests (deduplicated by blob digest per stack; Stack J sums 4 pinned base images plus 3 pinned Maven JARs). Total artifact size for Stacks R and M additionally counts the uncompressed `203.8 MiB` host `rdl` release binary, which is conservative against R and M ([docs/reports/T22.md](docs/reports/T22.md)).
+
+## Real-time Fraud & AML Benchmark
+
+Two streaming workloads from banking, each checked row by row against a reference implementation:
+
+- **W1, card fraud (synchronous):** per-account features in 10-second buckets; a decision service reads them for every transaction. Targets: decision p99 ≤ 100 ms, feature freshness p99 ≤ 2 s.
+- **W2, anti-money laundering (asynchronous):** fan-in, fan-out and structuring alerts. Target: alert p99 ≤ 10 s.
+
+Nine groups compare RisingWave v3.1.2, Flink 2.3.1 and Spark 4.1.4 Structured Streaming, each in default and tuned variants, with Redpanda or Kafka. Every system under test is pinned to the same **2 physical cores** of an 8 vCPU cloud VM. Each rate tier runs 300 s of warm-up and 600 s of measurement, and the rate steps up until a tier fails. Full results: [results/fraud/README.md](results/fraud/README.md); report (Chinese): [docs/reports/T37.md](docs/reports/T37.md).
+
+| Max sustainable rate | RisingWave + Redis | Flink tuned | Spark tuned |
+| --- | ---: | ---: | ---: |
+| W1 card fraud (tx/s) | 500 | **2,000** | 1,000 |
+| W2 AML (events/s) | 1,000 | **5,000** | **5,000** |
+
+| At 1,000 events/s | RisingWave + Redis | Flink tuned | Spark tuned |
+| --- | ---: | ---: | ---: |
+| W1 feature freshness p99 | 2,114 ms | **33 ms** | 1,606 ms |
+| W1 CPU, whole stack | 3.41 cores | **1.54 cores** | 3.59 cores |
+| W1 memory, whole stack (median) | **3.1 GiB** | 4.5 GiB | 4.6 GiB |
+| Idle memory, whole stack | **0.7–0.8 GiB** | 2.1–2.6 GiB | 1.6–2.0 GiB |
+
+| W1 max sustainable throughput | W2 max sustainable throughput |
+| --- | --- |
+| ![W1 max sustainable throughput](results/fraud/charts/max_sustainable_throughput_w1.svg) | ![W2 max sustainable throughput](results/fraud/charts/max_sustainable_throughput_w2.svg) |
+
+![CPU and memory per 1,000 TPS](results/fraud/charts/resource_per_1k_tps.svg)
+
+What we learned:
+
+- **Flink is the better choice for millisecond-level streaming decisions.** RisingWave keeps its state in object storage, which costs about 3× the engine CPU on this small budget. A larger state cache cut object-store reads by 88% but did not remove the backlog.
+- **RisingWave uses less memory and is simpler to run**: the whole pipeline is about 390 lines of SQL, and results are served over a Postgres endpoint and landed in Iceberg row for row.
+- **Part of the gap was our object store**: RustFS was OOM-killed at 768 MiB. Giving it 1,152 MiB within the same total budget let RisingWave sustain W1 at 1,000 tx/s with freshness p99 392 ms (sensitivity run, not part of the main table).
+- We shared these results with the RisingWave team in [risingwavelabs discussion #28407](https://github.com/orgs/risingwavelabs/discussions/28407).
 
 ## Components
 
@@ -522,10 +611,13 @@ See [results/README.md](results/README.md) for the exact commit, pinned image di
 
 ## Upstream Contributions
 
-Public issues and PR comments submitted upstream during v1.0 development (tracked in [docs/upstream/README.md](docs/upstream/README.md) and [docs/PLAN.md](docs/PLAN.md)):
+Public issues, pull requests and comments submitted upstream during development (tracked in [docs/upstream/README.md](docs/upstream/README.md) and [docs/PLAN.md](docs/PLAN.md)):
 
 | Upstream repository | Issue / Comment | Summary | Status |
 | --- | --- | --- | --- |
+| `rustfs/rustfs` | [#10309](https://github.com/rustfs/rustfs/pull/10309) | Pull request: accept standard six-part KMS key ARNs in session policies, and keep KMS resources from granting S3 access in bucket policies | Merged (2026-12-12) |
+| `ArroyoSystems/arroyo` | [#1247](https://github.com/ArroyoSystems/arroyo/pull/1247) | Pull request: Iceberg sink path-style lookup and static-credential STS token handling (fixes #1244) | PR opened (2026-12-10), awaiting review |
+| `risingwavelabs/risingwave` | [Discussion #28407](https://github.com/orgs/risingwavelabs/discussions/28407) | Real-time fraud & AML benchmark against Flink and Spark on a 2-core budget, with questions for the RisingWave team | Posted (2026-12-13) |
 | `rustfs/rustfs` | [#10059](https://github.com/rustfs/rustfs/issues/10059) | 2.4×–3.25× higher kernel CPU and ~2.3× higher TTFB than MinIO on cached 1–4 MiB range GETs, with follow-up T23 mimalloc `purge_delay` A/B data | Submitted (2026-12-07; follow-up 2026-12-08); fixed upstream in [#10124](https://github.com/rustfs/rustfs/pull/10124), TTFB follow-up in [#10126](https://github.com/rustfs/rustfs/pull/10126) |
 | `apache/iceberg-rust` | [#3847](https://github.com/apache/iceberg-rust/issues/3847) | `ArrowReader` unconditionally enables Parquet `RowFilter` (doubling S3 range GETs per row group) and lacks Parquet footer caching | Submitted (2026-12-07) |
 | `apache/iceberg-rust` | [#3868](https://github.com/apache/iceberg-rust/pull/3868) | Pull request: opt-in `ArrowReaderOptions::row_filter_enabled`, so callers that re-apply the predicate avoid the second range GET per row group (part of #3847) | PR opened (2026-12-09), awaiting review |
