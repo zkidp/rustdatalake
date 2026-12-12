@@ -2186,6 +2186,10 @@ fn erp_probe_assets_match_requirements() -> Result<()> {
     ensure!(SINK_MOR_SQL.contains("enable_compaction = 'false'"));
     ensure!(SINK_COW_SQL.contains("enable_compaction = 'true'"));
     ensure!(SINK_PLAIN_SQL.contains("force_append_only = 'true'"));
+    for sql in [SINK_MOR_SQL, SINK_COW_SQL, SINK_PLAIN_SQL] {
+        // Without it RisingWave shuffles by partition and loses cross-partition updates (T46).
+        ensure!(sql.contains("create_table_if_not_exists = 'true'"));
+    }
     for name in [
         "summary",
         "success",
