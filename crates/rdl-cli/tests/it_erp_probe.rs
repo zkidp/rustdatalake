@@ -27,6 +27,7 @@
 //! - `RDL_IT_ERP_WARM_RUNS` (default 5): warm runs per timed query
 //! - `RDL_IT_ERP_MIN_FREE_GB` (default 25): stop when the disk has less free space (card rule)
 //! - `RDL_IT_ERP_SMOKE=1`: small smoke run; continue past 3b without a >= 96 MiB file
+//! - `RDL_IT_ERP_PRODUCE_RATE` (default 0 = unlimited): cap on events per second sent to Redpanda
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -984,6 +985,12 @@ impl Drop for Teardown {
                 let _ = fs::write(logs.join(format!("{service}.log")), text);
             }
         }
+        // RustFS writes its logs to /logs inside the container (RUSTFS_OBS_LOG_DIRECTORY).
+        let _ = self
+            .compose()
+            .args(["cp", "rustfs:/logs"])
+            .arg(logs.join("rustfs-files"))
+            .status();
         let _ = self
             .compose()
             .args(["down", "-v", "--remove-orphans"])
@@ -1282,6 +1289,9 @@ struct Producer {
     sent: u64,
     bytes: u64,
     note_len: usize,
+    /// Optional cap in events per second (`RDL_IT_ERP_PRODUCE_RATE`), measured from connect.
+    rate: Option<u64>,
+    started: Instant,
 }
 
 impl Producer {
@@ -1307,6 +1317,8 @@ impl Producer {
         }
         Ok(Self {
             bufs: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            rate: Some(env_u64("RDL_IT_ERP_PRODUCE_RATE", 0)).filter(|r| *r > 0),
+            started: Instant::now(),
             parts,
             buffered: 0,
             sent: 0,
@@ -1351,6 +1363,10 @@ impl Producer {
             .context("produce to Redpanda")?;
         self.sent += self.buffered as u64;
         self.buffered = 0;
+        if let Some(rate) = self.rate {
+            let due = self.started + Duration::from_secs_f64(self.sent as f64 / rate as f64);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+        }
         Ok(())
     }
 }
